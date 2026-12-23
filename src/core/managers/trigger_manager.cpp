@@ -15,11 +15,13 @@
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
 #include <utility>
 
+#include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/managers/log_manager.hpp"
 
 namespace ros2_medkit_gateway {
@@ -28,6 +30,24 @@ namespace {
 /// The item name of a data resource path: "/speed" is "speed".
 std::string data_item_name(const std::string & resource_path) {
   return (!resource_path.empty() && resource_path.front() == '/') ? resource_path.substr(1) : resource_path;
+}
+
+/// The entity type a trigger's `entity_type` ("apps", "components", "areas",
+/// "functions") names, UNKNOWN for anything else.
+SovdEntityType trigger_entity_type(const std::string & entity_type) {
+  if (entity_type == "apps") {
+    return SovdEntityType::APP;
+  }
+  if (entity_type == "components") {
+    return SovdEntityType::COMPONENT;
+  }
+  if (entity_type == "areas") {
+    return SovdEntityType::AREA;
+  }
+  if (entity_type == "functions") {
+    return SovdEntityType::FUNCTION;
+  }
+  return SovdEntityType::UNKNOWN;
 }
 }  // namespace
 
@@ -122,6 +142,16 @@ void TriggerManager::set_entity_children_fn(EntityChildrenFn fn) {
   entity_children_fn_ = std::move(fn);
 }
 
+void TriggerManager::set_collection_scope_fn(const std::string & collection, CollectionScopeFn fn) {
+  std::lock_guard<std::mutex> lock(hierarchy_mutex_);
+  collection_scope_fns_[collection] = std::move(fn);
+}
+
+void TriggerManager::set_restore_replay_fn(const std::string & collection, RestoreReplayFn fn) {
+  std::lock_guard<std::mutex> lock(hierarchy_mutex_);
+  restore_replay_fns_[collection] = std::move(fn);
+}
+
 void TriggerManager::set_log_manager(LogManager * log_manager) {
   log_manager_ = log_manager;
 }
@@ -208,7 +238,7 @@ void TriggerManager::retry_unresolved_triggers() {
                            "cannot fire until that entity is discovered.");
       }
 
-      std::string topic_name = resolve_topic_fn_(entry.entity_id, entry.resource_path);
+      std::string topic_name = resolve_topic_fn_(entry.entity_id, entry.entity_type, entry.resource_path);
       if (!topic_name.empty()) {
         // Update the trigger's resolved_topic_name + register a transport
         // handle whose lifetime is tied to the trigger entry (cleared on
@@ -219,10 +249,11 @@ void TriggerManager::retry_unresolved_triggers() {
         }
         const std::string trigger_id = entry.trigger_id;
         const std::string entity_id = entry.entity_id;
+        const SovdEntityType entity_type = trigger_entity_type(entry.entity_type);
         const std::string resource_path = entry.resource_path;
         auto handle = topic_transport_->subscribe(
-            topic_name, /*msg_type=*/"", [this, entity_id, resource_path](const nlohmann::json & sample) {
-              notifier_.notify("data", entity_id, resource_path, sample, ChangeType::UPDATED);
+            topic_name, /*msg_type=*/"", [this, entity_type, entity_id, resource_path](const nlohmann::json & sample) {
+              notifier_.notify("data", entity_type, entity_id, resource_path, sample, ChangeType::UPDATED);
             });
         if (handle) {
           topic_handles_[trigger_id] = std::move(handle);
@@ -262,9 +293,15 @@ void TriggerManager::set_entity_exists_fn(EntityExistsFn fn) {
   entity_exists_fn_ = std::move(fn);
 }
 
+bool TriggerManager::entity_exists(const TriggerState & state) const {
+  std::lock_guard<std::mutex> lock(entity_exists_mutex_);
+  return entity_exists_fn_ && entity_exists_fn_(state.info.entity_id, state.info.entity_type);
+}
+
 void TriggerManager::sweep_orphaned_triggers() {
   // Phase 1: collect orphaned triggers under lock
   std::vector<std::pair<std::string, std::string>> orphaned;  // trigger id, entity id
+  std::vector<std::pair<std::string, std::shared_ptr<TriggerState>>> to_replay;
   WarnLogFn warn_fn;
   {
     std::lock_guard<std::mutex> lock(triggers_mutex_);
@@ -280,6 +317,9 @@ void TriggerManager::sweep_orphaned_triggers() {
       }
       if (entity_exists_fn_(state->info.entity_id, state->info.entity_type)) {
         state->entity_seen.store(true);
+        if (state->replay_pending.load()) {
+          to_replay.emplace_back(id, state);
+        }
         continue;
       }
       // An entity this gateway has never seen has not disappeared from its
@@ -308,22 +348,69 @@ void TriggerManager::sweep_orphaned_triggers() {
               "' is not in the discovery cache.");
     }
   }
+
+  // Phase 3: restored triggers whose entity is now discovered replay what it
+  // lists, unless a live change already made them do so.
+  for (const auto & [id, state] : to_replay) {
+    if (shutdown_flag_.load()) {
+      return;
+    }
+    const ReplayFetch fetch = fetch_restore_replay(*state);
+    ReplayOutcome outcome;
+    bool ended = false;
+    {
+      std::lock_guard<std::mutex> lock(state->mtx);
+      if (state->info.status != TriggerStatus::ACTIVE || !state->active.load()) {
+        continue;
+      }
+      ended = replay_restored_locked(*state, fetch, outcome);
+      state->cv.notify_all();
+    }
+    finish_restore_replay(outcome);
+    if (ended) {
+      remove(id);
+    }
+  }
 }
 
-bool TriggerManager::matches_entity(const TriggerState & state, const std::string & notification_entity_id) const {
+bool TriggerManager::matches_entity(const TriggerState & state, const ResourceChange & change) const {
+  {
+    std::lock_guard<std::mutex> lock(hierarchy_mutex_);
+    auto scope_it = collection_scope_fns_.find(change.collection);
+    if (scope_it != collection_scope_fns_.end() && scope_it->second) {
+      return scope_it->second(state.info.entity_type, state.info.entity_id, change.value);
+    }
+  }
+
+  // An id names an entity within its type only: an Area and a Function may
+  // share one, and by id alone a change of the Area fired the Function's
+  // triggers. A change of several entities that share the id lists their
+  // types, and is one change: a trigger it matches directly and through the
+  // hierarchy fires once. A change that names no type (an update's status, by
+  // its update id) is matched by its id.
+  const bool untyped = change.entity_type == SovdEntityType::UNKNOWN && change.entity_types.empty();
+  const auto is_of = [&change](SovdEntityType type) {
+    return change.entity_type == type ||
+           std::find(change.entity_types.begin(), change.entity_types.end(), type) != change.entity_types.end();
+  };
+
   // Direct match
-  if (state.info.entity_id == notification_entity_id) {
+  if ((untyped || is_of(trigger_entity_type(state.info.entity_type))) && state.info.entity_id == change.entity_id) {
     return true;
   }
 
-  // Hierarchy match: check if notification entity is a descendant
+  // Hierarchy match: check if the changed entity is a descendant. The
+  // descendants are the Apps under the trigger's entity.
+  if (!untyped && !is_of(SovdEntityType::APP)) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(hierarchy_mutex_);
   if (!entity_children_fn_) {
     return false;
   }
 
   auto children = entity_children_fn_(state.info.entity_id, state.info.entity_type);
-  return std::find(children.begin(), children.end(), notification_entity_id) != children.end();
+  return std::find(children.begin(), children.end(), change.entity_id) != children.end();
 }
 
 // ---------------------------------------------------------------------------
@@ -430,9 +517,10 @@ tl::expected<TriggerInfo, TriggerCreateError> TriggerManager::create(const Trigg
   // no item source, deferred resolution waits for the topic (retry_unresolved_triggers() picks it up).
   if (req.collection == "data") {
     const std::string entity_id = req.entity_id;
+    const SovdEntityType entity_type = trigger_entity_type(req.entity_type);
     const std::string resource_path = req.resource_path;
-    const auto notify_sample = [this, entity_id, resource_path](const nlohmann::json & sample) {
-      notifier_.notify("data", entity_id, resource_path, sample, ChangeType::UPDATED);
+    const auto notify_sample = [this, entity_type, entity_id, resource_path](const nlohmann::json & sample) {
+      notifier_.notify("data", entity_type, entity_id, resource_path, sample, ChangeType::UPDATED);
     };
     // A failed subscribe rolls the trigger back, so the caller does not get a 201 for a trigger that will never
     // deliver. A persisted record goes too, so a restart does not bring a doomed trigger back.
@@ -456,7 +544,7 @@ tl::expected<TriggerInfo, TriggerCreateError> TriggerManager::create(const Trigg
       std::lock_guard<std::mutex> lock(triggers_mutex_);
       topic_handles_[info_copy.id] = std::move(handle);
     } else if (data_source_ && !req.resource_path.empty()) {
-      auto handle = data_source_->watch(req.entity_id, data_item_name(req.resource_path), notify_sample);
+      auto handle = data_source_->watch(entity_type, req.entity_id, data_item_name(req.resource_path), notify_sample);
       if (!handle) {
         return roll_back("Failed to watch data item '" + req.resource_path + "' of entity '" + req.entity_id + "'");
       }
@@ -467,8 +555,8 @@ tl::expected<TriggerInfo, TriggerCreateError> TriggerManager::create(const Trigg
       // The entity was validated to exist before this request was accepted, so
       // it counts as seen and the give-up budget runs from now.
       const auto queued_at = std::chrono::steady_clock::now();
-      unresolved_data_triggers_.push_back(
-          {info_copy.id, req.entity_id, req.resource_path, queued_at, queued_at, /*waiting_reported=*/false});
+      unresolved_data_triggers_.push_back({info_copy.id, req.entity_id, req.entity_type, req.resource_path, queued_at,
+                                           queued_at, /*waiting_reported=*/false});
     }
   }
 
@@ -489,12 +577,12 @@ std::optional<TriggerInfo> TriggerManager::get(const std::string & trigger_id) {
   return state->info;
 }
 
-std::vector<TriggerInfo> TriggerManager::list(const std::string & entity_id) {
+std::vector<TriggerInfo> TriggerManager::list(const std::string & entity_type, const std::string & entity_id) {
   std::lock_guard<std::mutex> lock(triggers_mutex_);
   std::vector<TriggerInfo> result;
   for (const auto & [id, state] : triggers_) {
     std::lock_guard<std::mutex> sub_lock(state->mtx);
-    if (state->info.entity_id == entity_id) {
+    if (state->info.entity_type == entity_type && state->info.entity_id == entity_id) {
       result.push_back(state->info);
     }
   }
@@ -589,22 +677,33 @@ bool TriggerManager::remove(const std::string & trigger_id) {
 // SSE synchronization
 // ---------------------------------------------------------------------------
 
-bool TriggerManager::wait_for_event(const std::string & trigger_id, std::chrono::milliseconds timeout) {
-  std::shared_ptr<TriggerState> state;
-  {
-    std::lock_guard<std::mutex> lock(triggers_mutex_);
-    auto it = triggers_.find(trigger_id);
-    if (it == triggers_.end()) {
-      return true;  // Already removed - signal caller to stop
-    }
-    state = it->second;
-  }
+std::shared_ptr<TriggerManager::TriggerState> TriggerManager::find_state(const std::string & trigger_id) const {
+  std::lock_guard<std::mutex> lock(triggers_mutex_);
+  auto it = triggers_.find(trigger_id);
+  return it == triggers_.end() ? nullptr : it->second;
+}
 
+bool TriggerManager::wait_for_stream_event(const std::string & trigger_id, uint64_t cursor,
+                                           std::chrono::milliseconds timeout) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return true;  // Already removed - signal caller to stop
+  }
   std::unique_lock<std::mutex> sub_lock(state->mtx);
-  bool woken = state->cv.wait_for(sub_lock, timeout, [&]() {
-    return !state->pending_events.empty() || !state->active.load() || shutdown_flag_.load();
+  return state->cv.wait_for(sub_lock, timeout, [&]() {
+    return state->newest_stream_id != cursor || !state->active.load() || shutdown_flag_.load();
   });
-  return woken;
+}
+
+bool TriggerManager::wait_for_event(const std::string & trigger_id, std::chrono::milliseconds timeout) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return true;  // Already removed - signal caller to stop
+  }
+  std::unique_lock<std::mutex> sub_lock(state->mtx);
+  return state->cv.wait_for(sub_lock, timeout, [&]() {
+    return state->newest_stream_id != state->reader_cursor || !state->active.load() || shutdown_flag_.load();
+  });
 }
 
 void TriggerManager::cleanup_expired_trigger(const std::string & trigger_id,
@@ -695,25 +794,91 @@ bool TriggerManager::is_active(const std::string & trigger_id) {
   return false;
 }
 
-std::optional<nlohmann::json> TriggerManager::consume_pending_event(const std::string & trigger_id) {
-  std::shared_ptr<TriggerState> state;
-  {
-    std::lock_guard<std::mutex> lock(triggers_mutex_);
-    auto it = triggers_.find(trigger_id);
-    if (it == triggers_.end()) {
-      return std::nullopt;
-    }
-    state = it->second;
-  }
-
-  std::lock_guard<std::mutex> sub_lock(state->mtx);
-  if (state->pending_events.empty()) {
+std::optional<TriggerManager::StreamRead> TriggerManager::read_stream_events(const std::string & trigger_id,
+                                                                             uint64_t cursor) {
+  auto state = find_state(trigger_id);
+  if (!state) {
     return std::nullopt;
   }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  StreamRead read;
+  // Ids are consecutive: the cursor is unread events below the newest.
+  const uint64_t unread = state->newest_stream_id - cursor;
+  const uint64_t held = std::min<uint64_t>(unread, state->events.size());
+  read.lost = unread - held;
+  for (auto it = state->events.end() - static_cast<std::ptrdiff_t>(held); it != state->events.end(); ++it) {
+    read.events.push_back(*it);
+  }
+  return read;
+}
 
-  auto event = std::move(state->pending_events.front());
-  state->pending_events.pop_front();
-  return event;
+std::optional<TriggerManager::StreamCursorRange> TriggerManager::stream_cursor_range(const std::string & trigger_id) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return std::nullopt;
+  }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  const uint64_t lowest = state->newest_stream_id - state->events.size();
+  return StreamCursorRange{state->first_stream_cursor, lowest, state->newest_stream_id, state->delivered_stream_id};
+}
+
+std::optional<TriggerManager::StreamStart>
+TriggerManager::open_stream(const std::string & trigger_id, const std::optional<std::string> & last_event_id) {
+  auto range = stream_cursor_range(trigger_id);
+  if (!range) {
+    return std::nullopt;
+  }
+  // No clamp to `lowest`: read_stream_events counts the events after the
+  // cursor that the log dropped and reports them as lost.
+  if (!last_event_id) {
+    return StreamStart{range->delivered, false};
+  }
+  const uint64_t resume_at = parse_last_event_id(*last_event_id);
+  if (resume_at < range->first || resume_at > range->newest) {
+    return StreamStart{range->newest, true};
+  }
+  return StreamStart{resume_at, false};
+}
+
+void TriggerManager::mark_delivered(const std::string & trigger_id, uint64_t id) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return;
+  }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  state->delivered_stream_id = std::max(state->delivered_stream_id, id);
+}
+
+std::optional<uint64_t> TriggerManager::newest_stream_id(const std::string & trigger_id) {
+  auto range = stream_cursor_range(trigger_id);
+  if (!range) {
+    return std::nullopt;
+  }
+  return range->newest;
+}
+
+std::optional<nlohmann::json> TriggerManager::consume_pending_event(const std::string & trigger_id) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return std::nullopt;
+  }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  const uint64_t unread = state->newest_stream_id - state->reader_cursor;
+  if (unread == 0) {
+    return std::nullopt;
+  }
+  // The oldest unread event the log still holds.
+  const uint64_t held = std::min<uint64_t>(unread, state->events.size());
+  const auto & event = state->events[state->events.size() - held];
+  state->reader_cursor = event.id;
+  return std::optional<nlohmann::json>(std::in_place, event.frame);
+}
+
+nlohmann::json TriggerManager::events_lost_frame(const std::string & message) {
+  nlohmann::json frame;
+  frame["timestamp"] = to_iso8601(std::chrono::system_clock::now());
+  frame["error"] = {{"error_code", ERR_VENDOR_ERROR}, {"vendor_code", ERR_X_MEDKIT_EVENTS_LOST}, {"message", message}};
+  return frame;
 }
 
 // ---------------------------------------------------------------------------
@@ -757,13 +922,46 @@ size_t TriggerManager::load_persistent_triggers() {
     return 0;
   }
 
+  // Oldest first, so that when the rows outnumber max_triggers the triggers
+  // restored are the ones created first. The store returns rows in no set order.
+  auto & rows = load_result.value();
+  std::stable_sort(rows.begin(), rows.end(), [](const TriggerInfo & a, const TriggerInfo & b) {
+    return a.created_at < b.created_at;
+  });
+
   size_t restored = 0;
+  size_t over_limit = 0;
+  std::string over_limit_ids;
   {
     std::lock_guard<std::mutex> lock(triggers_mutex_);
-    for (auto & info : load_result.value()) {
+    for (auto & info : rows) {
+      // Every row in the store holds its id, restored or not: one skipped below
+      // (not supported here, terminated, expired) is still in the store, and
+      // SqliteTriggerStore::save replaces a row with the same id. So next_id_
+      // goes past each loaded id before any row is skipped. IDs are "trig_N".
+      if (const auto underscore_pos = info.id.find('_'); underscore_pos != std::string::npos) {
+        try {
+          const auto loaded_id = std::stoull(info.id.substr(underscore_pos + 1));
+          uint64_t current = next_id_.load();
+          while (current <= loaded_id && !next_id_.compare_exchange_weak(current, loaded_id + 1)) {
+          }
+        } catch (...) {
+          // Non-numeric suffix - skip ID adjustment
+        }
+      }
+
       // A TERMINATED row is a trigger that already ran its course; the store
       // keeps it as a record, and not restoring it is what TERMINATED means.
       if (info.status != TriggerStatus::ACTIVE) {
+        continue;
+      }
+
+      if (config_.off_collections.count(info.collection) > 0) {
+        // The resource is not served. The row stays ACTIVE in the store, unlike
+        // an expired one, so the trigger comes back once it is served again.
+        warnings.push_back("persistent trigger restore: trigger '" + info.id + "' on entity '" + info.entity_id +
+                           "' watches '" + info.collection +
+                           "', which is not supported on this gateway; it is not restored and stays in the store.");
         continue;
       }
 
@@ -784,12 +982,29 @@ size_t TriggerManager::load_persistent_triggers() {
         continue;
       }
 
+      // create() refuses a trigger past max_triggers; restore keeps the same
+      // limit. A row can be over it when it was skipped above on an earlier
+      // run (resource not served) while new triggers filled the limit. The row
+      // stays ACTIVE in the store, like one on a resource not served, so it is
+      // restored on a later start once there is room.
+      if (triggers_.size() >= static_cast<size_t>(config_.max_triggers)) {
+        if (over_limit < 10) {
+          over_limit_ids += (over_limit == 0 ? "'" : ", '") + info.id + "'";
+        }
+        ++over_limit;
+        continue;
+      }
+
       auto state = std::make_shared<TriggerState>();
       state->info = std::move(info);
       // This process has never discovered the entity, so the orphan sweep must
       // not read "missing from the cache" as "gone" until discovery has had
       // its say.
       state->entity_seen.store(false);
+      {
+        std::lock_guard<std::mutex> replay_lock(hierarchy_mutex_);
+        state->replay_pending.store(restore_replay_fns_.count(state->info.collection) > 0);
+      }
 
       // Restore previous value state if available
       auto state_result = store_.load_state(state->info.id);
@@ -798,33 +1013,22 @@ size_t TriggerManager::load_persistent_triggers() {
         state->has_previous_value = true;
       }
 
-      // Update next_id_ to avoid collisions
-      // IDs are "trig_N" - extract N and ensure next_id_ is beyond it
-      auto underscore_pos = state->info.id.find('_');
-      if (underscore_pos != std::string::npos) {
-        try {
-          auto loaded_id = std::stoull(state->info.id.substr(underscore_pos + 1));
-          uint64_t current = next_id_.load();
-          while (current <= loaded_id && !next_id_.compare_exchange_weak(current, loaded_id + 1)) {
-          }
-        } catch (...) {
-          // Non-numeric suffix - skip ID adjustment
-        }
-      }
-
       add_to_dispatch_index(state->info.id, state->info.collection, state->info.entity_id);
 
       const std::string trigger_id = state->info.id;
       const std::string entity_id = state->info.entity_id;
+      const std::string entity_type_name = state->info.entity_type;
+      const SovdEntityType entity_type = trigger_entity_type(entity_type_name);
       const std::string resource_path = state->info.resource_path;
       // With an item source, a stored trigger that had no topic is read from its item. A reader that cannot answer yet
       // delivers nothing and is asked again, so it needs no deferred resolution.
       if (data_source_ && state->info.collection == "data" && !resource_path.empty() &&
           (!topic_transport_ || state->info.resolved_topic_name.empty())) {
-        auto handle = data_source_->watch(
-            entity_id, data_item_name(resource_path), [this, entity_id, resource_path](const nlohmann::json & sample) {
-              notifier_.notify("data", entity_id, resource_path, sample, ChangeType::UPDATED);
-            });
+        auto handle = data_source_->watch(entity_type, entity_id, data_item_name(resource_path),
+                                          [this, entity_type, entity_id, resource_path](const nlohmann::json & sample) {
+                                            notifier_.notify("data", entity_type, entity_id, resource_path, sample,
+                                                             ChangeType::UPDATED);
+                                          });
         if (handle) {
           topic_handles_[trigger_id] = std::move(handle);
         } else {
@@ -848,18 +1052,18 @@ size_t TriggerManager::load_persistent_triggers() {
         // parked on a clock that starts now and runs out long before a late
         // entity arrives.
         if (!resource_path.empty()) {
-          unresolved_data_triggers_.push_back({trigger_id, entity_id, resource_path, std::chrono::steady_clock::now(),
-                                               std::nullopt,
+          unresolved_data_triggers_.push_back({trigger_id, entity_id, entity_type_name, resource_path,
+                                               std::chrono::steady_clock::now(), std::nullopt,
                                                /*waiting_reported=*/false});
         } else if (!state->info.resolved_topic_name.empty()) {
           // A stored row carrying a topic but no resource_path has nothing for
           // the entity cache to re-resolve, so the persisted topic is all there
           // is to go on.
-          auto handle = topic_transport_->subscribe(state->info.resolved_topic_name, /*msg_type=*/"",
-                                                    [this, entity_id, resource_path](const nlohmann::json & sample) {
-                                                      notifier_.notify("data", entity_id, resource_path, sample,
-                                                                       ChangeType::UPDATED);
-                                                    });
+          auto handle = topic_transport_->subscribe(
+              state->info.resolved_topic_name, /*msg_type=*/"",
+              [this, entity_type, entity_id, resource_path](const nlohmann::json & sample) {
+                notifier_.notify("data", entity_type, entity_id, resource_path, sample, ChangeType::UPDATED);
+              });
           if (handle) {
             topic_handles_[trigger_id] = std::move(handle);
           } else {
@@ -876,6 +1080,14 @@ size_t TriggerManager::load_persistent_triggers() {
     }
   }
 
+  if (over_limit > 0) {
+    warnings.push_back("persistent trigger restore: " + std::to_string(over_limit) +
+                       " trigger(s) not restored because triggers.max_triggers (" +
+                       std::to_string(config_.max_triggers) + ") is reached: " + over_limit_ids +
+                       (over_limit > 10 ? " and more" : "") +
+                       ". They stay in the store and are restored on a later start if there is room.");
+  }
+
   if (warn_fn) {
     for (const auto & w : warnings) {
       warn_fn(w);
@@ -889,15 +1101,154 @@ size_t TriggerManager::load_persistent_triggers() {
 // Resource change evaluation
 // ---------------------------------------------------------------------------
 
-void TriggerManager::on_resource_change(const ResourceChange & change) {
-  if (shutdown_flag_.load()) {
-    return;
+std::optional<bool> TriggerManager::evaluate_locked(TriggerState & state, const nlohmann::json & value) {
+  // Extract value via JSON Pointer - skip evaluation if pointer doesn't match
+  nlohmann::json extracted_value;
+  if (state.info.path.empty()) {
+    extracted_value = value;
+  } else {
+    try {
+      auto ptr = nlohmann::json::json_pointer(state.info.path);
+      if (!value.contains(ptr)) {
+        return std::nullopt;
+      }
+      extracted_value = value[ptr];
+    } catch (...) {
+      return std::nullopt;  // Malformed pointer - skip evaluation
+    }
   }
 
-  // I5 fix: prevent recursive trigger evaluation. The notifier worker is
-  // single-threaded, so if log_manager_->add_log_entry() triggers a notification
-  // that re-enters on_resource_change(), we break the cycle here.
-  if (evaluating_trigger_) {
+  auto evaluator = conditions_.get(state.info.condition_type);
+  if (!evaluator) {
+    return std::nullopt;
+  }
+
+  std::optional<nlohmann::json> prev_opt;
+  if (state.has_previous_value) {
+    prev_opt = state.previous_value;
+  }
+  const bool fired = evaluator->evaluate(prev_opt, extracted_value, state.info.condition_params);
+  state.previous_value = std::move(extracted_value);
+  state.has_previous_value = true;
+
+  if (fired) {
+    // Event counter feeds the SSE id: field for reconnection.
+    state.event_counter.fetch_add(1);
+    nlohmann::json envelope;
+    envelope["timestamp"] = to_iso8601(std::chrono::system_clock::now());
+    envelope["payload"] = value;
+    // Every stream reads the log at its own cursor. It keeps the newest
+    // kMaxPendingEvents: a stream that falls further behind is told how
+    // many it lost (read_stream_events).
+    state.events.push_back(StreamEvent{++state.newest_stream_id, std::move(envelope)});
+    if (state.events.size() > TriggerState::kMaxPendingEvents) {
+      state.events.pop_front();
+    }
+  }
+  return fired;
+}
+
+TriggerManager::ReplayFetch TriggerManager::fetch_restore_replay(const TriggerState & state) {
+  ReplayFetch fetch;
+  RestoreReplayFn replay_fn;
+  {
+    std::lock_guard<std::mutex> lock(hierarchy_mutex_);
+    auto it = restore_replay_fns_.find(state.info.collection);
+    if (it != restore_replay_fns_.end()) {
+      replay_fn = it->second;
+    }
+  }
+  if (!replay_fn) {
+    fetch.no_replay_fn = true;
+    return fetch;
+  }
+  fetch.items = replay_fn(state.info.entity_type, state.info.entity_id);
+  return fetch;
+}
+
+bool TriggerManager::replay_restored_locked(TriggerState & state, const ReplayFetch & fetch, ReplayOutcome & outcome) {
+  // The sweep and the dispatch worker both fetch; the first one under the lock replays.
+  if (!state.replay_pending.load()) {
+    return false;
+  }
+  if (fetch.no_replay_fn) {
+    state.replay_pending.store(false);
+    return false;
+  }
+  if (!fetch.items) {
+    return false;  // Entity not in the cache yet.
+  }
+  state.replay_pending.store(false);
+
+  outcome.trigger_id = state.info.id;
+  outcome.entity_id = state.info.entity_id;
+  outcome.log_settings = state.info.log_settings;
+  outcome.condition_type = state.info.condition_type;
+  outcome.resource_uri = state.info.resource_uri;
+
+  bool evaluated_any = false;
+  bool ended = false;
+  for (const auto & item : *fetch.items) {
+    if (item.is_object()) {
+      auto id_it = item.find("id");
+      if (id_it != item.end() && id_it->is_string()) {
+        state.replayed_ids.insert(id_it->get<std::string>());
+      }
+    }
+    auto evaluated = evaluate_locked(state, item);
+    if (!evaluated) {
+      continue;
+    }
+    evaluated_any = true;
+    if (!*evaluated) {
+      continue;
+    }
+    ++outcome.log_entries;
+    if (!state.info.multishot) {
+      state.info.status = TriggerStatus::TERMINATED;
+      state.active.store(false);
+      ended = true;
+      break;
+    }
+  }
+
+  if (evaluated_any && config_.on_restart_behavior == "restore" && state.info.persistent) {
+    outcome.saved_state = state.previous_value;
+  }
+  outcome.persist_terminated = ended && state.info.persistent;
+  return ended;
+}
+
+void TriggerManager::finish_restore_replay(const ReplayOutcome & outcome) {
+  // The rule of on_resource_change: the data was captured under state.mtx, the I/O runs after it is
+  // released, so a slow plugin or store blocks no stream or evaluation of the trigger.
+  if (outcome.log_settings.has_value() && log_manager_) {
+    const auto & ls = *outcome.log_settings;
+    for (size_t i = 0; i < outcome.log_entries; ++i) {
+      try {
+        log_manager_->add_log_entry(outcome.entity_id, ls.value("severity", "info"),
+                                    ls.value("marker", "Trigger fired"),
+                                    {{"trigger_id", outcome.trigger_id},
+                                     {"condition_type", outcome.condition_type},
+                                     {"resource", outcome.resource_uri}},
+                                    notifier_sub_id_);
+      } catch (...) {
+        // Don't let log entry failure prevent trigger delivery
+      }
+    }
+  }
+  if (outcome.saved_state) {
+    (void)store_.save_state(outcome.trigger_id, *outcome.saved_state);
+  }
+  if (outcome.persist_terminated) {
+    nlohmann::json fields;
+    fields["status"] = "TERMINATED";
+    (void)store_.update(outcome.trigger_id, fields);
+  }
+}
+
+void TriggerManager::on_resource_change(const ResourceChange & change) {
+  if (shutdown_flag_.load()) {
     return;
   }
 
@@ -958,8 +1309,20 @@ void TriggerManager::on_resource_change(const ResourceChange & change) {
     // Release sub_lock before calling matches_entity (it acquires hierarchy_mutex_)
     sub_lock.unlock();
 
-    if (!matches_entity(*state, change.entity_id)) {
+    if (!matches_entity(*state, change)) {
       continue;
+    }
+
+    // A pending restore replay reads what the entity lists before state->mtx is taken.
+    ReplayFetch replay_fetch;
+    if (state->replay_pending.load()) {
+      replay_fetch = fetch_restore_replay(*state);
+    }
+
+    // A restored trigger whose entity a live change finds has seen it, as it
+    // would at the next sweep; the sweep can then remove it once it is gone.
+    if (!state->entity_seen.load() && entity_exists(*state)) {
+      state->entity_seen.store(true);
     }
 
     sub_lock.lock();
@@ -969,62 +1332,47 @@ void TriggerManager::on_resource_change(const ResourceChange & change) {
       continue;
     }
 
-    // Extract value via JSON Pointer - skip evaluation if pointer doesn't match
-    nlohmann::json extracted_value;
-    if (state->info.path.empty()) {
-      extracted_value = change.value;
-    } else {
-      try {
-        auto ptr = nlohmann::json::json_pointer(state->info.path);
-        if (change.value.contains(ptr)) {
-          extracted_value = change.value[ptr];
-        } else {
-          continue;  // Path not found in this change - skip evaluation
-        }
-      } catch (...) {
-        continue;  // Malformed pointer - skip evaluation
+    // A restored trigger replays what its entity lists before its first live
+    // change, and skips the live changes it replayed. While the replay stays
+    // pending the live change is not judged: the replay that succeeds lists
+    // it, after the entries logged before it.
+    if (state->replay_pending.load()) {
+      ReplayOutcome outcome;
+      const bool ended = replay_restored_locked(*state, replay_fetch, outcome);
+      state->cv.notify_all();
+      sub_lock.unlock();
+      finish_restore_replay(outcome);
+      if (ended) {
+        terminated_triggers.push_back(trigger_id);
+        continue;
+      }
+      sub_lock.lock();
+      if (state->info.status != TriggerStatus::ACTIVE || !state->active.load() || state->replay_pending.load()) {
+        continue;
+      }
+    }
+    if (!state->replayed_ids.empty() && change.value.is_object()) {
+      auto id_it = change.value.find("id");
+      if (id_it != change.value.end() && id_it->is_string() && state->replayed_ids.count(id_it->get<std::string>())) {
+        continue;
       }
     }
 
-    // Get the evaluator
-    auto evaluator = conditions_.get(state->info.condition_type);
-    if (!evaluator) {
+    auto evaluated = evaluate_locked(*state, change.value);
+    if (!evaluated) {
       continue;
     }
-
-    // Build optional previous value
-    std::optional<nlohmann::json> prev_opt;
-    if (state->has_previous_value) {
-      prev_opt = state->previous_value;
+    const bool fired = *evaluated;
+    const bool should_persist_state = (config_.on_restart_behavior == "restore" && state->info.persistent);
+    nlohmann::json previous_value_copy;
+    if (should_persist_state) {
+      previous_value_copy = state->previous_value;
     }
 
-    // Evaluate condition
-    bool fired = evaluator->evaluate(prev_opt, extracted_value, state->info.condition_params);
-
-    // Update previous value
-    state->previous_value = extracted_value;
-    state->has_previous_value = true;
-
     if (fired) {
-      // Build EventEnvelope
-      // Increment event counter (used by SSE id: field for reconnection)
-      state->event_counter.fetch_add(1);
-      nlohmann::json envelope;
-      envelope["timestamp"] = to_iso8601(std::chrono::system_clock::now());
-      envelope["payload"] = change.value;
-
-      // C2 fix: push to bounded deque instead of overwriting single optional.
-      // Drop oldest events when queue is full to prevent unbounded growth.
-      state->pending_events.push_back(std::move(envelope));
-      if (state->pending_events.size() > TriggerState::kMaxPendingEvents) {
-        state->pending_events.pop_front();
-      }
-
       // I6 fix: capture data under lock, then release before doing I/O.
       // This prevents store_.save_state() and log_manager_->add_log_entry()
       // from blocking SSE consumers that need state->mtx.
-      bool should_persist_state = (config_.on_restart_behavior == "restore" && state->info.persistent);
-      const auto & previous_value_copy = extracted_value;
       bool should_terminate = !state->info.multishot;
       auto tid_copy = state->info.id;
       auto log_settings_copy = state->info.log_settings;
@@ -1059,23 +1407,20 @@ void TriggerManager::on_resource_change(const ResourceChange & change) {
         (void)store_.update(tid_copy, fields);
       }
 
-      // I5 fix: RAII guard prevents recursive notification from log triggers
+      // The marker skips this manager's subscription, so it fires no trigger.
       if (log_settings_copy.has_value() && log_manager_) {
         auto & ls = *log_settings_copy;
-        evaluating_trigger_ = true;
         try {
           log_manager_->add_log_entry(
               entity_id_copy, ls.value("severity", "info"), ls.value("marker", "Trigger fired"),
-              {{"trigger_id", tid_copy}, {"condition_type", condition_type_copy}, {"resource", resource_uri_copy}});
+              {{"trigger_id", tid_copy}, {"condition_type", condition_type_copy}, {"resource", resource_uri_copy}},
+              notifier_sub_id_);
         } catch (...) {
           // Don't let log entry failure prevent trigger delivery
         }
-        evaluating_trigger_ = false;
       }
     } else {
       // Condition didn't fire - persist state if needed (I6: still move I/O outside lock)
-      bool should_persist_state = (config_.on_restart_behavior == "restore" && state->info.persistent);
-      const auto & previous_value_copy = extracted_value;
       auto tid_copy = trigger_id;
       sub_lock.unlock();
 

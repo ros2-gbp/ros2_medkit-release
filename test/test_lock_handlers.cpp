@@ -14,19 +14,16 @@
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
 #include <httplib.h>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
-#include <sys/socket.h>
 #include <unistd.h>
 
-#include <cstring>
 #include <fstream>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
 #include <regex>
 #include <string>
+#include <utility>
 
 #include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -45,6 +42,7 @@ using ros2_medkit_gateway::ERR_INVALID_REQUEST;
 using ros2_medkit_gateway::GatewayNode;
 using ros2_medkit_gateway::LockConfig;
 using ros2_medkit_gateway::LockManager;
+using ros2_medkit_gateway::SovdEntityType;
 using ros2_medkit_gateway::ThreadSafeEntityCache;
 using ros2_medkit_gateway::TlsConfig;
 using ros2_medkit_gateway::handlers::HandlerContext;
@@ -71,31 +69,6 @@ apps:
     name: "Planner"
     is_located_on: "ecu1"
 )";
-
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-  int opt = 1;
-  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    close(sock);
-    return 0;
-  }
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
 
 // PR-403 commit 18: typed handlers take TypedRequest, which wraps an
 // httplib::Request. Populate the request's `path` + `matches` via
@@ -155,16 +128,11 @@ TEST(LockHandlersStaticTest, LockingDisabledReturns501) {
 class LockHandlersTest : public ::testing::Test {
  protected:
   static inline std::shared_ptr<GatewayNode> suite_node_;
-  static inline int suite_server_port_ = 0;
-
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0);
-
     std::vector<std::string> args = {"test_lock_handlers",
                                      "--ros-args",
                                      "-p",
-                                     "server.port:=" + std::to_string(suite_server_port_),
+                                     "server.port:=0",
                                      "-p",
                                      "refresh_interval_ms:=60000",
                                      "-p",
@@ -233,12 +201,14 @@ class LockHandlersTest : public ::testing::Test {
     // Clean up any locks from previous test
     if (lock_manager_) {
       // Release locks by acquiring and releasing for known entities
-      for (const auto & eid : {"ecu1", "planner"}) {
-        auto lock = lock_manager_->get_lock(eid);
+      const std::pair<SovdEntityType, const char *> known[] = {{SovdEntityType::COMPONENT, "ecu1"},
+                                                               {SovdEntityType::APP, "planner"}};
+      for (const auto & [type, eid] : known) {
+        auto lock = lock_manager_->get_lock(type, eid);
         if (lock) {
           // Force-acquire to take ownership, then release
-          (void)lock_manager_->acquire(eid, "__cleanup__", {}, 1, true);
-          (void)lock_manager_->release(eid, "__cleanup__");
+          (void)lock_manager_->acquire(type, eid, "__cleanup__", {}, 1, true);
+          (void)lock_manager_->release(type, eid, "__cleanup__");
         }
       }
     }
@@ -695,7 +665,7 @@ TEST_F(LockHandlersTest, ReleaseLockReturns204) {
   EXPECT_TRUE(result.has_value());
 
   // Verify lock is gone
-  auto check = lock_manager_->get_lock("ecu1");
+  auto check = lock_manager_->get_lock(SovdEntityType::COMPONENT, "ecu1");
   EXPECT_FALSE(check.has_value());
 }
 

@@ -430,14 +430,15 @@ RouteEntry & RouteEntry::only_status(int code, const std::string & desc) {
   return *this;
 }
 
-RouteEntry & RouteEntry::gated_on(std::function<bool()> available, ErrorInfo unavailable) {
+RouteEntry & RouteEntry::gated_on(std::function<bool()> available, ErrorInfo unavailable,
+                                  std::optional<unsigned int> retry_after_seconds) {
   // Read the status before the move: declaring it is the half of this call the
   // document depends on, and a moved-from ErrorInfo has none.
   const int status = unavailable.http_status;
   // The shared handle is captured by the typed wrapper closure, so assigning
   // through it is what makes a `.gated_on(...)` applied AFTER `reg.get<...>()`
   // reach the already-built handler (same mechanism as `.error_renderer(...)`).
-  *gate_ = RouteGate{std::move(available), std::move(unavailable)};
+  *gate_ = RouteGate{std::move(available), std::move(unavailable), retry_after_seconds};
   // A gate is the only thing that can produce this status on this route, so the
   // route declares it here rather than leaving the document silent about it.
   // Routing it through errors() also means a sub-400 status is rejected and
@@ -462,6 +463,11 @@ RouteEntry & RouteEntry::requires_role(UserRole role) {
 RouteEntry & RouteEntry::public_route() {
   required_role_.reset();
   role_declared_ = true;
+  return *this;
+}
+
+RouteEntry & RouteEntry::basic_client_authentication() {
+  basic_client_authentication_ = true;
   return *this;
 }
 
@@ -554,6 +560,9 @@ bool RouteRegistry::gate_blocked(httplib::Response & res, const GateHandle & gat
     return false;
   }
   write_typed_error(res, g.unavailable, renderer);
+  if (g.retry_after_seconds) {
+    res.set_header("Retry-After", std::to_string(*g.retry_after_seconds));
+  }
   return true;
 }
 
@@ -561,12 +570,30 @@ bool RouteRegistry::gate_blocked(httplib::Response & res, const GateHandle & gat
 // Escape-hatch routes (SSE / binary / static asset / docs)
 // -----------------------------------------------------------------------------
 
+bool RouteRegistry::write_checked(httplib::DataSink & sink, const StreamAuthCheck & check,
+                                  const std::function<bool(httplib::DataSink &)> & body) {
+  if (!check) {
+    return body(sink);
+  }
+  if (!check()) {
+    return false;
+  }
+  httplib::DataSink checked;
+  checked.write = [&sink, &check](const char * data, std::size_t length) {
+    return check() && sink.write(data, length);
+  };
+  checked.is_writable = sink.is_writable;
+  checked.done = sink.done;
+  checked.done_with_trailer = sink.done_with_trailer;
+  return body(checked);
+}
+
 RouteEntry & RouteRegistry::sse(const std::string & openapi_path,
                                 std::function<http::Result<http::SseStream>(http::TypedRequest)> stream_factory) {
   auto renderer = std::make_shared<ErrorRenderer>(ErrorRenderer::kSovdGenericError);
   auto gate = std::make_shared<std::optional<RouteGate>>();
-  HandlerFn fn = [factory = std::move(stream_factory), renderer, gate](const httplib::Request & req,
-                                                                       httplib::Response & res) {
+  HandlerFn fn = [factory = std::move(stream_factory), renderer, gate,
+                  auth_check = stream_auth_check_](const httplib::Request & req, httplib::Response & res) {
     // Install the forwarding scope so SSE factories that call
     // validate_entity_for_route can stream a proxied wire response for entities
     // owned by a remote peer. Without it the validator's Forwarded branch has
@@ -584,6 +611,8 @@ RouteEntry & RouteRegistry::sse(const std::string & openapi_path,
       return;
     }
     auto stream = std::make_shared<http::SseStream>(std::move(outcome.value()));
+    // Checked before every keepalive and event, so revocation or expiry ends the stream at its next write.
+    auto still_authorized = stream_auth_check_for(*auth_check, req);
     // SSE proxy-friendliness headers (no client wants buffered Server-Sent
     // Events). Set BEFORE the chunked content provider takes over; the
     // framework owns these so individual handlers stay free of httplib state.
@@ -591,18 +620,20 @@ RouteEntry & RouteRegistry::sse(const std::string & openapi_path,
     // Content-Type header; never set it on `res` first or it duplicates.
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
-    res.set_chunked_content_provider("text/event-stream",
-                                     [stream](std::size_t /*offset*/, httplib::DataSink & sink) -> bool {
-                                       if (!stream || !stream->next_event) {
-                                         sink.done();
-                                         return false;
-                                       }
-                                       const bool keep_going = stream->next_event(sink);
-                                       if (!keep_going) {
-                                         sink.done();
-                                       }
-                                       return keep_going;
-                                     });
+    res.set_chunked_content_provider(
+        "text/event-stream", [stream, still_authorized](std::size_t /*offset*/, httplib::DataSink & sink) -> bool {
+          if (!stream || !stream->next_event) {
+            sink.done();
+            return false;
+          }
+          const bool keep_going = write_checked(sink, still_authorized, [&stream](httplib::DataSink & checked) {
+            return stream->next_event(checked);
+          });
+          if (!keep_going) {
+            sink.done();
+          }
+          return keep_going;
+        });
   };
   auto & entry = add_route("get", openapi_path, std::move(fn));
   entry.error_renderer_ = renderer;
@@ -633,7 +664,8 @@ RouteRegistry::binary_download(const std::string & openapi_path,
                                const std::vector<std::string> & media_types) {
   auto renderer = std::make_shared<ErrorRenderer>(ErrorRenderer::kSovdGenericError);
   auto gate = std::make_shared<std::optional<RouteGate>>();
-  HandlerFn fn = [handler = std::move(handler), renderer, gate](const httplib::Request & req, httplib::Response & res) {
+  HandlerFn fn = [handler = std::move(handler), renderer, gate,
+                  auth_check = stream_auth_check_](const httplib::Request & req, httplib::Response & res) {
     // Forwarding scope: entity-scoped binary downloads (bulk-data, scripts) on a
     // remote peer must proxy through validate_entity_for_route (see sse / wrap_body_less).
     http::detail::ForwardResponseScope forward_scope(&res);
@@ -656,6 +688,8 @@ RouteRegistry::binary_download(const std::string & openapi_path,
       return;
     }
     auto bin = std::make_shared<http::BinaryResponse>(std::move(outcome.value()));
+    // Checked before every chunk, like the SSE routes.
+    auto still_authorized = stream_auth_check_for(*auth_check, req);
     if (!bin->supports_ranges) {
       // The provider cannot seek, so the Range is ignored (RFC 9110 section 14.2) and
       // the answer is a 200 with the whole body, not a 206 that carries all of it.
@@ -691,18 +725,22 @@ RouteRegistry::binary_download(const std::string & openapi_path,
       // cpp-httplib only fills this in for HEAD, so a GET would otherwise serve
       // partial content no client knew it could ask for.
       res.set_header("Accept-Ranges", "bytes");
-      res.set_content_provider(static_cast<std::size_t>(bin->total_size), bin->content_type,
-                               [bin](std::size_t offset, std::size_t length, httplib::DataSink & sink) -> bool {
-                                 return bin->provider(static_cast<std::uint64_t>(offset),
-                                                      static_cast<std::uint64_t>(length), sink);
-                               });
+      res.set_content_provider(
+          static_cast<std::size_t>(bin->total_size), bin->content_type,
+          [bin, still_authorized](std::size_t offset, std::size_t length, httplib::DataSink & sink) -> bool {
+            return write_checked(sink, still_authorized, [&bin, offset, length](httplib::DataSink & checked) {
+              return bin->provider(static_cast<std::uint64_t>(offset), static_cast<std::uint64_t>(length), checked);
+            });
+          });
     } else {
-      res.set_chunked_content_provider(bin->content_type,
-                                       [bin](std::size_t /*offset*/, httplib::DataSink & sink) -> bool {
-                                         const bool keep = bin->provider(0, bin->total_size, sink);
-                                         sink.done();
-                                         return keep;
-                                       });
+      res.set_chunked_content_provider(
+          bin->content_type, [bin, still_authorized](std::size_t /*offset*/, httplib::DataSink & sink) -> bool {
+            const bool keep = write_checked(sink, still_authorized, [&bin](httplib::DataSink & checked) {
+              return bin->provider(0, bin->total_size, checked);
+            });
+            sink.done();
+            return keep;
+          });
     }
   };
   auto & entry = add_route("get", openapi_path, std::move(fn));
@@ -899,6 +937,31 @@ bool RouteRegistry::entity_scoped(const std::string & openapi_path) {
 // -----------------------------------------------------------------------------
 // register_all - register all routes with cpp-httplib server
 // -----------------------------------------------------------------------------
+
+void RouteRegistry::turn_off_resources(const ResourceSwitches & switches) {
+  if (!switches.any_off()) {
+    return;
+  }
+  for (auto & route : routes_) {
+    const auto resource = ResourceSwitches::resource_of_path(route.path_);
+    if (!resource || switches.on(*resource)) {
+      continue;
+    }
+    ErrorInfo err;
+    err.code = ERR_X_MEDKIT_RESOURCE_NOT_SUPPORTED;
+    err.message = "Resource '" + *resource + "' is not supported on this gateway";
+    err.http_status = 404;
+    err.params = nlohmann::json{{"resource", *resource}};
+    // Replaces the handler: nothing behind it runs, so a request is refused
+    // before any peer forwarding, plugin dispatch or body parsing.
+    route.handler_ = [err, renderer = route.error_renderer_](const httplib::Request & /*req*/,
+                                                             httplib::Response & res) {
+      write_typed_error(res, err, renderer);
+    };
+    route.hidden();
+    route.not_supported_ = true;
+  }
+}
 
 void RouteRegistry::register_all(httplib::Server & server, const std::string & api_prefix) const {
   for (const auto & route : routes_) {
@@ -1443,6 +1506,9 @@ nlohmann::json RouteRegistry::to_openapi_paths() const {
       if (route.required_role_.has_value()) {
         operation["security"] =
             nlohmann::json::array({{{"bearerAuth", nlohmann::json::array({role_to_string(*route.required_role_)})}}});
+      } else if (route.basic_client_authentication_) {
+        operation["security"] =
+            nlohmann::json::array({{{kBasicClientAuthScheme, nlohmann::json::array()}}, nlohmann::json::object()});
       } else {
         operation["security"] = nlohmann::json::array();
       }
@@ -1655,6 +1721,10 @@ std::vector<std::string> RouteRegistry::to_endpoint_list(const std::string & api
   std::vector<std::string> endpoints;
   endpoints.reserve(routes_.size());
   for (const auto & route : routes_) {
+    // Mounted, but only to say the resource is not supported: not advertised.
+    if (route.not_supported_) {
+      continue;
+    }
     // Uppercase the method
     std::string method = route.method_;
     std::transform(method.begin(), method.end(), method.begin(), [](unsigned char c) {

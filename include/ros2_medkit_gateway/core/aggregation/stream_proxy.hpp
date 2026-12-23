@@ -24,6 +24,8 @@
 #include <thread>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/aggregation/peer_resolver.hpp"
+
 namespace ros2_medkit_gateway {
 
 /**
@@ -130,9 +132,16 @@ class SSEStreamProxy : public StreamProxy {
    *
    * @param raw Raw SSE text data
    * @param peer Peer name to set on each parsed event
+   * @param last_id If given, set to the value of the last `id:` field in raw,
+   *        also of a block with no `data:` (which yields no event). Left
+   *        unchanged when raw has no `id:` field. Per the SSE spec such a
+   *        block still sets the stream's last event id: a gateway opens a
+   *        stream without Last-Event-ID with one, so the relay has a cursor
+   *        before the peer sends any event.
    * @return Vector of parsed StreamEvent objects
    */
-  static std::vector<StreamEvent> parse_sse_data(const std::string & raw, const std::string & peer);
+  static std::vector<StreamEvent> parse_sse_data(const std::string & raw, const std::string & peer,
+                                                 std::string * last_id = nullptr);
 
  private:
   /// Background thread loop that connects and reads SSE events
@@ -142,6 +151,10 @@ class SSEStreamProxy : public StreamProxy {
   std::string path_;
   std::string peer_name_;
   httplib::Headers headers_;
+  /// The peer's host name, resolved by the reader with a bound before each
+  /// connect, never by cpp-httplib inside one: a resolver that does not answer
+  /// would park the reader where close() cannot reach it.
+  PeerResolver resolver_;
   std::atomic<bool> connected_{false};
   std::atomic<bool> should_stop_{false};
   std::atomic<bool> non_sse_content_type_{false};
@@ -183,13 +196,11 @@ class SSEStreamProxy : public StreamProxy {
 
   /// Guarded because the reader thread publishes it and close() reads it.
   ///
-  /// The socket, NOT the httplib::Client. Calling Client::stop() while another
-  /// thread is inside Get() unlocks one of cpp-httplib's own mutexes from a
-  /// thread that never locked it; TSan reports "unlock of an unlocked mutex
-  /// (or by a wrong thread)" and glibc's pthread debug mode treats it as fatal.
-  /// That is the same hazard PeerClient documents when it explains why it never
-  /// stops its health-check client. Shutting the socket down instead wakes the
-  /// blocked read through the kernel and touches none of the library's state.
+  /// The socket, NOT the httplib::Client. Client::stop() takes the client's
+  /// socket lock, which the reader holds while it connects, so close() could
+  /// wait on it; shutting the socket down wakes the blocked read through the
+  /// kernel, takes no lock the reader holds and touches none of the library's
+  /// state.
   std::mutex socket_mutex_;
   int active_socket_{-1};
 };

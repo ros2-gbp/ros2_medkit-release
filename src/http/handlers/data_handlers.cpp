@@ -84,7 +84,11 @@ tl::expected<std::string, ErrorInfo> read_topic_id(const http::TypedRequest & re
 struct AddressedDataItem {
   std::string full_topic_path;
   std::string item_id;
-  std::string member_id;                 ///< Empty when the id carried no member half.
+  std::string member_id;  ///< Empty when the id carried no member half.
+  /// The type of the member the id named. A member half names an entity the
+  /// aggregation lists among its contributors; an App wins over a Component
+  /// sharing its id, because a topic is an App's.
+  SovdEntityType member_type{SovdEntityType::APP};
   bool provided_by_named_member{false};  ///< Meaningful only when member_id is set.
   std::string owner_member_id;           ///< The member a bare id is dispatched through; empty means serve here.
 };
@@ -96,7 +100,7 @@ struct AddressedDataItem {
 /// qualification follows ambiguity, not aggregation - so the bare form is the id
 /// a client is handed back, and it has to reach the gateway that has the topic.
 /// That is what the owners record makes possible, exactly as
-/// `AggregatedOperations::owner_by_path` makes a bare operation id routable.
+/// `AggregatedOperations::owners_of` makes a bare operation id routable.
 ///
 /// What is settled here is WHERE, and the owner COUNT does not settle it: a
 /// topic is one topic on one ROS graph, and its owners are the members that
@@ -123,7 +127,7 @@ std::string serving_member_for_topic(const ThreadSafeEntityCache & cache, const 
   }
   std::string peer;
   for (const auto & owner : owners->second) {
-    const std::string owner_peer = peer_source_of_member(cache, owner);
+    const std::string owner_peer = peer_source_of_member(cache, MemberRef{SovdEntityType::APP, owner});
     if (owner_peer.empty() || (!peer.empty() && owner_peer != peer)) {
       return {};
     }
@@ -152,7 +156,7 @@ std::string serving_member_for_topic(const ThreadSafeEntityCache & cache, const 
 /// can change where the request is served. Walking the entity is not free, so a
 /// gateway with no peers - where every member is served here anyway - skips it.
 tl::expected<AddressedDataItem, ErrorInfo> address_data_item(const ThreadSafeEntityCache & cache,
-                                                             const std::string & entity_id,
+                                                             SovdEntityType entity_type, const std::string & entity_id,
                                                              const std::string & topic_name, bool resolve_owner) {
   AddressedDataItem addressed;
   addressed.full_topic_path = to_full_topic_path(topic_name);
@@ -161,12 +165,12 @@ tl::expected<AddressedDataItem, ErrorInfo> address_data_item(const ThreadSafeEnt
   if (topic_name.find(':') == std::string::npos) {
     if (resolve_owner) {
       addressed.owner_member_id =
-          serving_member_for_topic(cache, cache.get_entity_data(entity_id), addressed.full_topic_path);
+          serving_member_for_topic(cache, cache.get_entity_data(entity_type, entity_id), addressed.full_topic_path);
     }
     return addressed;
   }
 
-  auto aggregated = cache.get_entity_data(entity_id);
+  auto aggregated = cache.get_entity_data(entity_type, entity_id);
   auto parsed = http::parse_member_qualified_id(topic_name, aggregated.is_aggregated);
   if (!parsed.has_member) {
     if (resolve_owner) {
@@ -175,8 +179,14 @@ tl::expected<AddressedDataItem, ErrorInfo> address_data_item(const ThreadSafeEnt
     return addressed;
   }
 
-  if (std::find(aggregated.source_ids.begin(), aggregated.source_ids.end(), parsed.member_id) ==
-      aggregated.source_ids.end()) {
+  std::optional<SovdEntityType> named_type;
+  for (size_t i = 0; i < aggregated.source_ids.size() && i < aggregated.source_types.size(); ++i) {
+    if (aggregated.source_ids[i] == parsed.member_id &&
+        (!named_type || aggregated.source_types[i] == SovdEntityType::APP)) {
+      named_type = aggregated.source_types[i];
+    }
+  }
+  if (!named_type) {
     return tl::make_unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Member not found in entity",
                    json{{"entity_id", entity_id}, {"id", topic_name}, {"member_id", parsed.member_id}}));
@@ -193,6 +203,7 @@ tl::expected<AddressedDataItem, ErrorInfo> address_data_item(const ThreadSafeEnt
   }
 
   addressed.member_id = parsed.member_id;
+  addressed.member_type = *named_type;
   addressed.full_topic_path = to_full_topic_path(parsed.item_id);
   auto owners = aggregated.owners_by_topic.find(addressed.full_topic_path);
   addressed.provided_by_named_member =
@@ -229,7 +240,12 @@ std::string member_data_resource_path(const std::string & full_topic_path) {
 std::optional<ErrorInfo> dispatch_data_item(const HandlerContext & ctx, const http::TypedRequest & req,
                                             const std::string & entity_id, const std::string & topic_name,
                                             const AddressedDataItem & addressed) {
-  const std::string & serving_member = addressed.member_id.empty() ? addressed.owner_member_id : addressed.member_id;
+  // The member the id named, by the type it was resolved to, or else the owner
+  // the tree records for the topic, which is an App: topics are collected from
+  // Apps.
+  const MemberRef serving_member = addressed.member_id.empty()
+                                       ? MemberRef{SovdEntityType::APP, addressed.owner_member_id}
+                                       : MemberRef{addressed.member_type, addressed.member_id};
   auto dispatch = ctx.dispatch_to_member(req, serving_member, member_data_resource_path(addressed.full_topic_path),
                                          json{{"entity_id", entity_id}, {"id", topic_name}});
   if (!dispatch) {
@@ -375,7 +391,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
   // Delegate to plugin DataProvider for plugin-owned entities.
   if (entity_info.is_plugin) {
     auto * pmgr = ctx_.services().plugin_manager();
-    auto * data_prov = pmgr ? pmgr->get_data_provider_for_entity(entity_id) : nullptr;
+    auto * data_prov = pmgr ? pmgr->get_data_provider_for_entity(entity_info.sovd_type(), entity_id) : nullptr;
     if (data_prov == nullptr) {
       // PLC bridges serve live values through their own x-plc-data route
       // instead of a DataProvider - dispatch it in-process (same path the
@@ -384,7 +400,9 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
       // category), and SOVD requires id on every item - normalize here so
       // /data items always carry id/name/category regardless of which plugin
       // path produced them; vendor extras pass through untouched.
-      if (auto via_route = pmgr ? pmgr->fetch_entity_data_via_route(entity_id) : std::nullopt) {
+      if (auto via_route = pmgr
+                               ? pmgr->fetch_entity_data_via_route(entity_info.sovd_type(), entity_id, "", req.caller())
+                               : std::nullopt) {
         if (via_route->contains("items") && (*via_route)["items"].is_array()) {
           for (auto & item : (*via_route)["items"]) {
             if (!item.is_object()) {
@@ -430,7 +448,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
   try {
     // Use unified cache method to get aggregated data.
     const auto & cache = ctx_.services().entity_cache();
-    auto aggregated = cache.get_entity_data(entity_id);
+    auto aggregated = cache.get_entity_data(entity_info.sovd_type(), entity_id);
 
     auto & type_schemas = *ctx_.services().type_schemas();
 
@@ -444,7 +462,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
         return false;
       }
       return std::all_of(owners->second.begin(), owners->second.end(), [&cache](const std::string & member_id) {
-        return member_is_peer_contributed(cache, member_id);
+        return member_is_peer_contributed(cache, MemberRef{SovdEntityType::APP, member_id});
       });
     };
 
@@ -494,7 +512,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // knows what it declared.
     const bool fan_out_suppressed = raw_req.has_header("X-Medkit-No-Fan-Out");
     auto * agg = ctx_.aggregation_manager();
-    auto fan_out = fan_out_collection<dto::DataItem>(agg, raw_req);
+    auto fan_out = fan_out_collection<dto::DataItem>(agg, raw_req, &entity_info.peer_targets);
 
     // The ROS topic an item names. Empty when the item names none, which is
     // what a peer's malformed item - or a plugin's data point - looks like.
@@ -510,15 +528,37 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // the peer sends names the LOCAL leaf here. Re-emitted verbatim it
     // attributes the peer's topic to a member that does not publish it, and
     // every id built from that attribution - by this gateway or by a client
-    // reading the list - is resolved against the wrong member.
+    // reading the list - is resolved against the wrong member: the member half
+    // of a qualified id (`x:/topic`) is read against this gateway's members, so
+    // a write to it would publish on the local member's topic.
     std::unordered_set<std::string> topics_from_peers;
     for (size_t index = 0; index < fan_out.items.size(); ++index) {
       auto & item = fan_out.items[index];
       const std::string peer_name = index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{};
-      if (agg != nullptr && !peer_name.empty() && item.x_medkit.has_value() && item.x_medkit->member_ids.has_value()) {
-        for (auto & member_id : *item.x_medkit->member_ids) {
-          member_id = agg->local_member_id(peer_name, member_id);
+      if (agg != nullptr && !peer_name.empty()) {
+        // A member the merge dropped, or one the peer never declared, is not
+        // served here, and its id names whatever holds it here: it is removed,
+        // not re-addressed, and an item none of whose members is served here
+        // is left out, as is one whose id is qualified by such a member. Read
+        // against the index of the generation the request was validated
+        // against, which is the one the fan-out targeted.
+        if (item.x_medkit.has_value() && item.x_medkit->member_ids.has_value()) {
+          std::vector<std::string> members;
+          for (const auto & member_id : *item.x_medkit->member_ids) {
+            if (auto served = served_member_id(entity_info.peer_ids, peer_name, member_id)) {
+              members.push_back(std::move(*served));
+            }
+          }
+          if (members.empty() && !item.x_medkit->member_ids->empty()) {
+            continue;
+          }
+          item.x_medkit->member_ids = std::move(members);
         }
+        auto id = served_member_qualified_id(entity_info.peer_ids, peer_name, item.id);
+        if (!id) {
+          continue;
+        }
+        item.id = std::move(*id);
       }
       if (auto topic = topic_of(item); !topic.empty()) {
         topics_from_peers.insert(std::move(topic));
@@ -548,7 +588,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
         if (auto owners = aggregated.owners_by_topic.find(topic); owners != aggregated.owners_by_topic.end()) {
           const bool any_unreachable =
               std::any_of(owners->second.begin(), owners->second.end(), [this](const std::string & member_id) {
-                return !ctx_.is_entity_available(member_id);
+                return !ctx_.is_member_available(MemberRef{SovdEntityType::APP, member_id});
               });
           if (any_unreachable) {
             item.x_medkit->available = false;
@@ -614,12 +654,13 @@ http::Result<dto::DataValue> DataHandlers::get_data_item(const http::TypedReques
 
   // Delegate to plugin DataProvider for plugin-owned entities.
   if (entity_info.is_plugin) {
-    return read_plugin_data_item(ctx_.services().plugin_manager(), entity_id, topic_name);
+    return read_plugin_data_item(ctx_.services().plugin_manager(), entity_info.sovd_type(), entity_id, topic_name,
+                                 req.caller());
   }
 
   try {
-    auto addressed =
-        address_data_item(ctx_.services().entity_cache(), entity_id, topic_name, ctx_.aggregation_manager() != nullptr);
+    auto addressed = address_data_item(ctx_.services().entity_cache(), entity_info.sovd_type(), entity_id, topic_name,
+                                       ctx_.aggregation_manager() != nullptr);
     if (!addressed) {
       return tl::make_unexpected(addressed.error());
     }
@@ -715,7 +756,7 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
   // Delegate to plugin DataProvider for plugin-owned entities.
   if (entity_info.is_plugin) {
     auto * pmgr = ctx_.services().plugin_manager();
-    auto * data_prov = pmgr ? pmgr->get_data_provider_for_entity(entity_id) : nullptr;
+    auto * data_prov = pmgr ? pmgr->get_data_provider_for_entity(entity_info.sovd_type(), entity_id) : nullptr;
     if (data_prov == nullptr) {
       return tl::make_unexpected(
           make_error(404, ERR_RESOURCE_NOT_FOUND, "No data provider for plugin entity '" + entity_id + "'"));
@@ -791,8 +832,8 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
     // A write addresses the same item a read does, so it resolves the same way -
     // including which gateway publishes it. Publishing here for a member another
     // gateway runs would create a publisher on a graph that member is not on.
-    auto addressed =
-        address_data_item(ctx_.services().entity_cache(), entity_id, topic_name, ctx_.aggregation_manager() != nullptr);
+    auto addressed = address_data_item(ctx_.services().entity_cache(), entity_info.sovd_type(), entity_id, topic_name,
+                                       ctx_.aggregation_manager() != nullptr);
     if (!addressed) {
       return tl::make_unexpected(addressed.error());
     }
@@ -806,6 +847,14 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
     auto data_access_mgr = ctx_.services().data_access_manager();
     json publish_result = data_access_mgr->publish_to_topic(full_topic_path, msg_type, data);
     return build_write_response(addressed->item_id, full_topic_path, msg_type, entity_id, data, publish_result);
+  } catch (const InvalidMessageDataException & e) {
+    // `data` does not fit `type`; nothing was published. `fields` names every
+    // field, as for a body that fails the DTO check (`make_body_parse_error`);
+    // InvalidMessageError cut the message at 512 bytes and escaped the control
+    // characters in it.
+    return tl::make_unexpected(make_error(
+        400, ERR_INVALID_PARAMETER, e.what(),
+        json{{"fields", e.errors()}, {"type", body.type}, {"entity_id", entity_id}, {"topic_name", topic_name}}));
   } catch (const std::exception & e) {
     MEDKIT_LOG_ERROR(HandlerContext::logger(), "Error in put_data_item for entity '%s', topic '%s': %s",
                      entity_id.c_str(), topic_name.c_str(), e.what());

@@ -26,6 +26,7 @@
 #include "openapi_spec_builder.hpp"
 #include "path_builder.hpp"
 
+#include "ros2_medkit_gateway/core/http/handlers/capability_builder.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/http/member_qualified_id.hpp"
 #include "ros2_medkit_gateway/core/http/operation_item_id.hpp"
@@ -33,9 +34,11 @@
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/openapi/document_checks.hpp"
+#include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 
 namespace ros2_medkit_gateway {
 namespace openapi {
@@ -64,6 +67,28 @@ nlohmann::json bearer_scheme() {
                          "`auth.enabled` off the document drops per-operation requirements and the document-level "
                          "one alike. Re-read the document after changing either setting - it is generated per "
                          "gateway, not per release."}};
+}
+
+nlohmann::json basic_scheme() {
+  return nlohmann::json{{"type", "http"},
+                        {"scheme", "basic"},
+                        {"description",
+                         "Client credentials of the `/auth/*` operations (RFC 6749 section 2.3.1): "
+                         "`Basic base64(client_id:client_secret)`, the id and the secret form-urlencoded first. The "
+                         "empty requirement next to it is the other method, `client_id` and `client_secret` in the "
+                         "body; sending both is `invalid_request`. An `Authorization` header of another scheme is "
+                         "ignored."}};
+}
+
+/// True when the operation takes client credentials: its requirement names the Basic scheme.
+bool takes_client_credentials(const nlohmann::json & operation) {
+  const auto security = operation.find("security");
+  if (security == operation.end() || !security->is_array()) {
+    return false;
+  }
+  return std::any_of(security->begin(), security->end(), [](const nlohmann::json & requirement) {
+    return requirement.is_object() && requirement.contains(kBasicClientAuthScheme);
+  });
 }
 
 /// The five verbs an OpenAPI Path Item Object can carry that this gateway
@@ -106,6 +131,11 @@ void for_each_operation(nlohmann::json & document, Visitor && visit) {
   }
 }
 
+/// Set by generate_serialized for the document being built on this thread.
+thread_local const std::string * tl_peer_auth_header = nullptr;
+/// Whether building it asked a peer, so its answer must not be cached.
+thread_local bool tl_asked_a_peer = false;
+
 }  // namespace
 
 CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginManager * plugin_mgr,
@@ -121,25 +151,43 @@ CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginM
   , identity_(std::move(identity)) {
 }
 
-// TODO(#272): Fix TOCTOU race - use compare-and-swap when storing cached specs
-// TODO(#273): Use cache.snapshot() for consistent reads across multiple queries
-std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path) const {
-  auto cache_key = get_cache_key(base_path);
+std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path,
+                                                                    const std::string & auth_header) const {
+  const auto [cache_key, generation] = get_cache_key(base_path);
   auto cached = lookup_cache(cache_key);
   if (cached.has_value()) {
     return cached;
   }
 
+  // Read by entity_capabilities, on this thread, while this document is built.
+  struct PeerQueryScope {
+    explicit PeerQueryScope(const std::string & auth) {
+      tl_peer_auth_header = &auth;
+      tl_asked_a_peer = false;
+    }
+    ~PeerQueryScope() {
+      tl_peer_auth_header = nullptr;
+    }
+    PeerQueryScope(const PeerQueryScope &) = delete;
+    PeerQueryScope & operator=(const PeerQueryScope &) = delete;
+    PeerQueryScope(PeerQueryScope &&) = delete;
+    PeerQueryScope & operator=(PeerQueryScope &&) = delete;
+  } scope(auth_header);
+
   auto result = generate_impl(base_path);
   if (!result.has_value()) {
     return std::nullopt;
+  }
+  if (tl_asked_a_peer) {
+    // Built from a peer's answer, which the cache generation does not track.
+    return result->dump(2);
   }
 
   // `dump(2)` is exactly what `http::detail::write_json_body` applies to a
   // document, so serializing here rather than at the writer leaves the bytes
   // on the wire unchanged - and lets the cache hold them instead of a DOM.
   auto document = result->dump(2);
-  store_cache(cache_key, document);
+  store_cache(cache_key, generation, document);
   return document;
 }
 
@@ -189,7 +237,8 @@ void CapabilityGenerator::project_security_onto_enforcement(nlohmann::json & doc
   // document carries no document-level `security` (`openapi_spec_builder`
   // only adds one when auth is on), so an operation that publishes nothing
   // already reads as "no token needed" - erasing is enough, and is what a
-  // reader of the scheme description expects.
+  // reader of the scheme description expects. The `/auth/*` client-credentials
+  // requirement goes too: those routes answer 404 with authentication off.
   if (!ctx_.auth_config().enabled) {
     for_each_operation(document, [](const std::string &, const std::string &, nlohmann::json & operation) {
       operation.erase("security");
@@ -200,10 +249,9 @@ void CapabilityGenerator::project_security_onto_enforcement(nlohmann::json & doc
   // With it on the document *does* carry `security: [{bearerAuth: []}]`, and
   // an operation that publishes nothing inherits it - so erasing here would
   // say the opposite of the intent. OpenAPI's override for "reachable with no
-  // token" is the explicit empty list, which is also exactly what
-  // `RouteEntry::public_route()` already emits for `/auth/*`; writing it on
-  // every operation the policy admits puts those routes and the ones a
-  // permissive `require_auth_for` opens on the same footing.
+  // token" is the explicit empty list, written on every operation the policy
+  // admits. The `/auth/*` operations keep their client-credentials requirement,
+  // which the handler checks and whose `{}` alternative needs no token.
   const auto * auth_manager = ctx_.auth_manager();
   if (auth_manager == nullptr) {
     return;
@@ -222,7 +270,8 @@ void CapabilityGenerator::project_security_onto_enforcement(nlohmann::json & doc
                        // from `require_auth_for`, which has exactly three values. That is also
                        // what makes `test_auth_policy_contract`'s three gateways a *complete*
                        // sweep of the policy input space rather than a sample of it.
-                       if (!auth_manager->requires_authentication(method, std::string(API_BASE_PATH) + path)) {
+                       if (!takes_client_credentials(operation) &&
+                           !auth_manager->requires_authentication(method, std::string(API_BASE_PATH) + path)) {
                          operation["security"] = nlohmann::json::array();
                        }
                      });
@@ -239,22 +288,32 @@ std::optional<nlohmann::json> CapabilityGenerator::build_document(const std::str
       return generate_entity_collection(resolved);
 
     case PathCategory::kSpecificEntity:
-      if (!validate_entity_hierarchy(resolved)) {
-        return std::nullopt;
-      }
-      return generate_specific_entity(resolved);
-
     case PathCategory::kResourceCollection:
-      if (!validate_entity_hierarchy(resolved)) {
+    case PathCategory::kSpecificResource: {
+      // Reject missing ids using cheap indexed lookups before copying the
+      // graph. This is only a preflight: discovery may change the cache after
+      // these checks, so the snapshot must still validate every id and link.
+      const auto & live_cache = ctx_.services().entity_cache();
+      if (!entity_ids_exist(resolved, live_cache)) {
         return std::nullopt;
       }
-      return generate_resource_collection(resolved);
-
-    case PathCategory::kSpecificResource:
-      if (!validate_entity_hierarchy(resolved)) {
+      // Capture only on a scoped document cache miss. Validation, capability
+      // selection, peer attribution and resource enrichment all use this view.
+      const auto cache = live_cache.snapshot();
+      if (!validate_entity_hierarchy(resolved, *cache)) {
         return std::nullopt;
       }
-      return generate_specific_resource(resolved);
+      if (resolved.category == PathCategory::kSpecificEntity) {
+        return generate_specific_entity(resolved, *cache);
+      }
+      if (!lists_collection(resolved, *cache)) {
+        return std::nullopt;
+      }
+      if (resolved.category == PathCategory::kResourceCollection) {
+        return generate_resource_collection(resolved, *cache);
+      }
+      return generate_specific_resource(resolved, *cache);
+    }
 
     case PathCategory::kUnresolved: {
       auto plugin_spec = generate_plugin_docs(base_path);
@@ -368,11 +427,18 @@ nlohmann::json CapabilityGenerator::generate_root() const {
   // The *document-level* requirement - "every request needs a token" - is the
   // part that would be untrue with `auth.enabled` off, so that stays gated.
   builder.security_scheme("bearerAuth", bearer_scheme(), ctx_.auth_config().enabled);
+  // Named by the `/auth/*` operations only, so never a document-level requirement.
+  builder.security_scheme(kBasicClientAuthScheme, basic_scheme(), false);
 
   // Register named schemas in components/schemas for $ref usage.
   // Generated clients use these as named types (e.g., FaultDetail, Lock, Trigger).
-  nlohmann::json named_schemas;
-  for (const auto & [name, schema] : SchemaBuilder::component_schemas()) {
+  // Only the ones the documented paths reach: a resource this gateway does not
+  // serve has no paths here, and its types would be schemas no
+  // operation can return. With every resource served this is all of
+  // `dto::AllDtos`.
+  nlohmann::json named_schemas = nlohmann::json::object();
+  const nlohmann::json documented_paths = {{"registry", registry_paths}, {"extensions", extension_paths}};
+  for (const auto & [name, schema] : referenced_schemas(documented_paths, SchemaBuilder::component_schemas())) {
     named_schemas[name] = schema;
   }
   builder.add_schemas(named_schemas);
@@ -565,24 +631,62 @@ nlohmann::json CapabilityGenerator::generate_entity_collection(const ResolvedPat
 // Specific entity spec (e.g., /apps/my_app)
 // -----------------------------------------------------------------------------
 
-nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath & resolved) const {
+namespace {
+
+/// The paths of `paths` an entity serves. A path under a collection that is a
+/// capability of the entity's type (core or registered by a plugin with
+/// register_capability()) is kept only when the entity lists it, so for those
+/// the entity's `/docs` is the same set of resources as its `capabilities`.
+/// Every other path is kept: the entity itself, its `/docs`, and a plugin route
+/// the plugin describes without registering a capability, which answers
+/// whatever the capability list says.
+nlohmann::json keep_served(const nlohmann::json & paths, const std::string & entity_path,
+                           const std::vector<dto::EntityCapability> & capabilities,
+                           const std::vector<std::string> & governed) {
+  nlohmann::json kept = nlohmann::json::object();
+  for (const auto & [path, item] : paths.items()) {
+    if (path.size() > entity_path.size() && path.compare(0, entity_path.size(), entity_path) == 0 &&
+        path[entity_path.size()] == '/') {
+      const size_t begin = entity_path.size() + 1;
+      const size_t end = path.find('/', begin);
+      const std::string segment = path.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+      const bool is_capability = std::find(governed.begin(), governed.end(), segment) != governed.end();
+      if (is_capability && !handlers::has_capability(capabilities, segment)) {
+        continue;
+      }
+    }
+    kept[path] = item;
+  }
+  return kept;
+}
+
+}  // namespace
+
+nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath & resolved,
+                                                             const ThreadSafeEntityCache & cache) const {
   const auto [prefix, bindings] = entity_template(resolved, true);
   const nlohmann::json served = served_paths();
-  return build_subtree_document(resolved.entity_id, project(served, prefix, bindings));
+  const auto type = entity_type_from_keyword(resolved.entity_type);
+  const auto capabilities = entity_capabilities(type, resolved.entity_id, cache);
+  const auto governed = capability_collections(type);
+  return build_subtree_document(
+      resolved.entity_id,
+      keep_served(project(served, prefix, bindings), concrete_path(prefix, bindings), capabilities, governed));
 }
 
 // -----------------------------------------------------------------------------
 // Resource collection spec (e.g., /apps/my_app/data)
 // -----------------------------------------------------------------------------
 
-nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedPath & resolved) const {
+nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedPath & resolved,
+                                                                 const ThreadSafeEntityCache & cache) const {
   auto [prefix, bindings] = entity_template(resolved, true);
   const std::string entity_path = concrete_path(prefix, bindings);
   prefix += "/" + resolved.resource_collection;
 
   const nlohmann::json served = served_paths();
   auto paths = project(served, prefix, bindings);
-  add_cache_derived_items(paths, resolved, entity_path);
+  add_cache_derived_items(paths, resolved, entity_path, cache);
 
   return build_subtree_document(resolved.entity_id + "/" + resolved.resource_collection, paths);
 }
@@ -591,7 +695,8 @@ nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedP
 // Specific resource spec (e.g., /apps/my_app/data/temperature)
 // -----------------------------------------------------------------------------
 
-nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPath & resolved) const {
+nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPath & resolved,
+                                                               const ThreadSafeEntityCache & cache) const {
   auto [prefix, bindings] = entity_template(resolved, true);
   const std::string entity_path = concrete_path(prefix, bindings);
   const std::string collection_prefix = prefix + "/" + resolved.resource_collection;
@@ -612,7 +717,7 @@ nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPat
   }
 
   auto paths = project(served, prefix, bindings);
-  add_cache_derived_items(paths, resolved, entity_path);
+  add_cache_derived_items(paths, resolved, entity_path, cache);
 
   return build_subtree_document(resolved.resource_id, paths);
 }
@@ -724,9 +829,9 @@ bool CapabilityGenerator::adopt_projected_framework(nlohmann::json & item, const
 }
 
 void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved,
-                                                  const std::string & entity_path) const {
+                                                  const std::string & entity_path,
+                                                  const ThreadSafeEntityCache & cache) const {
   const std::string collection_path = entity_path + "/" + resolved.resource_collection;
-  const auto & cache = ctx_.services().entity_cache();
   const PathBuilder path_builder(schema_builder_);
   const bool one_item = !resolved.resource_id.empty();
 
@@ -785,7 +890,7 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
   // Only a resource the cache *does* know gains anything, and what it gains is
   // the ROS type.
   if (resolved.resource_collection == "data") {
-    auto data = cache.get_entity_data(resolved.entity_id);
+    auto data = cache.get_entity_data(entity_type_from_keyword(resolved.entity_type), resolved.entity_id);
     for (const auto & topic : data.topics) {
       if (one_item && !names_match(topic.name, resolved.resource_id)) {
         continue;
@@ -801,25 +906,27 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
   }
 
   // Operations aggregate upward: an app owns its services directly, while a
-  // component, area or function collects the ones its apps expose.
-  auto ops = cache.get_app_operations(resolved.entity_id);
-  if (ops.empty()) {
-    switch (entity_type_from_keyword(resolved.entity_type)) {
-      case SovdEntityType::COMPONENT:
-        ops = cache.get_component_operations(resolved.entity_id);
-        break;
-      case SovdEntityType::AREA:
-        ops = cache.get_area_operations(resolved.entity_id);
-        break;
-      case SovdEntityType::FUNCTION:
-        ops = cache.get_function_operations(resolved.entity_id);
-        break;
-      case SovdEntityType::APP:
-      case SovdEntityType::SERVER:
-      case SovdEntityType::UNKNOWN:
-      default:
-        break;
-    }
+  // component, area or function collects the ones its apps expose. Looked up by
+  // the route's type: an App sharing the id of the documented entity is
+  // another entity.
+  AggregatedOperations ops;
+  switch (entity_type_from_keyword(resolved.entity_type)) {
+    case SovdEntityType::APP:
+      ops = cache.get_app_operations(resolved.entity_id);
+      break;
+    case SovdEntityType::COMPONENT:
+      ops = cache.get_component_operations(resolved.entity_id);
+      break;
+    case SovdEntityType::AREA:
+      ops = cache.get_area_operations(resolved.entity_id);
+      break;
+    case SovdEntityType::FUNCTION:
+      ops = cache.get_function_operations(resolved.entity_id);
+      break;
+    case SovdEntityType::SERVER:
+    case SovdEntityType::UNKNOWN:
+    default:
+      break;
   }
 
   // The id documented for an item has to be the id the collection emits, or the
@@ -834,33 +941,36 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
   // Matching the bare half alone would document one member's operation under
   // the other member's id.
   const auto requested = http::parse_member_qualified_id(resolved.resource_id, ops.is_aggregated);
-  const auto owned_by_requested = [&ops, &requested](const std::string & full_path) {
-    if (!requested.has_member) {
-      return true;
-    }
-    auto owner = ops.owner_by_path.find(full_path);
-    return owner != ops.owner_by_path.end() && owner->second == requested.member_id;
-  };
 
   // Consumed in the order `operation_item_ids` filled it: services, then
-  // actions, matching the two loops below.
-  const auto emit_operation = [&](const auto & op) {
-    const std::string item_id = item_ids.ids[next_index++];
-    if (one_item && !(names_match(op.name, requested.item_id) && owned_by_requested(op.full_path))) {
-      return;
+  // actions, each once per owner, matching the two loops below.
+  const auto emit_operation = [&](const auto & op, OperationKind kind) {
+    const std::size_t copies = std::max<std::size_t>(1u, ops.owners_of(kind, op.full_path).size());
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+      const std::string & item_id = item_ids.ids[next_index];
+      const MemberRef & owner = item_ids.owners[next_index];
+      ++next_index;
+      if (one_item &&
+          !(names_match(op.name, requested.item_id) && (!requested.has_member || owner.id == requested.member_id))) {
+        continue;
+      }
+      // An id that names two operations answers 400, and the second write would
+      // silently replace the first, so no concrete item is published for it.
+      if (item_ids.ambiguous(item_id)) {
+        continue;
+      }
+      std::string key = one_item ? sibling_key : collection_path;
+      if (!one_item) {
+        key.append("/").append(item_id);
+      }
+      emit(key, path_builder.build_operation_item(entity_path, op));
     }
-    // An id that names two operations answers 400, and the second write would
-    // silently replace the first, so no concrete item is published for it.
-    if (item_ids.ambiguous(item_id)) {
-      return;
-    }
-    emit(one_item ? sibling_key : collection_path + "/" + item_id, path_builder.build_operation_item(entity_path, op));
   };
   for (const auto & svc : ops.services) {
-    emit_operation(svc);
+    emit_operation(svc, OperationKind::SERVICE);
   }
   for (const auto & action : ops.actions) {
-    emit_operation(action);
+    emit_operation(action, OperationKind::ACTION);
   }
 }
 
@@ -968,69 +1078,89 @@ nlohmann::json CapabilityGenerator::generate_plugin_docs(const std::string & pat
 // Entity hierarchy validation
 // -----------------------------------------------------------------------------
 
-bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved) const {
-  const auto & cache = ctx_.services().entity_cache();
+bool CapabilityGenerator::lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const {
+  const auto type = entity_type_from_keyword(resolved.entity_type);
+  const auto governed = capability_collections(type);
+  if (std::find(governed.begin(), governed.end(), resolved.resource_collection) == governed.end()) {
+    return true;
+  }
+  const auto capabilities = entity_capabilities(type, resolved.entity_id, cache);
+  return handlers::has_capability(capabilities, resolved.resource_collection);
+}
 
-  // Validate the main entity exists
-  if (!resolved.entity_id.empty()) {
-    auto entity_type = entity_type_from_keyword(resolved.entity_type);
-    switch (entity_type) {
-      case SovdEntityType::AREA:
-        if (!cache.has_area(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::COMPONENT:
-        if (!cache.has_component(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::APP:
-        if (!cache.has_app(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::FUNCTION:
-        if (!cache.has_function(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::SERVER:
-      case SovdEntityType::UNKNOWN:
-      default:
-        return false;
+std::vector<dto::EntityCapability> CapabilityGenerator::entity_capabilities(SovdEntityType type, const std::string & id,
+                                                                            const ThreadSafeEntityCache & cache) const {
+  auto capabilities = handlers::served_capabilities(type, id, ctx_, cache);
+  const auto entity = ctx_.get_entity_info(id, type, cache);
+  if (!entity.is_remote) {
+    return capabilities;
+  }
+  tl_asked_a_peer = true;
+  // A request for one of its resources is forwarded to the peer, so a resource
+  // is served only when both gateways serve it. When the peer does not answer,
+  // this gateway's own list is kept.
+  const auto on_peer =
+      ctx_.peer_capability_names(entity, tl_peer_auth_header != nullptr ? *tl_peer_auth_header : std::string{});
+  if (on_peer.has_value()) {
+    capabilities.erase(std::remove_if(capabilities.begin(), capabilities.end(),
+                                      [&on_peer](const dto::EntityCapability & cap) {
+                                        return std::find(on_peer->begin(), on_peer->end(), cap.name) == on_peer->end();
+                                      }),
+                       capabilities.end());
+  } else {
+    MEDKIT_LOG_DEBUG(handlers::HandlerContext::logger(),
+                     "/docs of '%s': its peer did not list its capabilities, so this gateway's own list is used",
+                     id.c_str());
+  }
+  return capabilities;
+}
+
+std::vector<std::string> CapabilityGenerator::capability_collections(SovdEntityType type) const {
+  // Every core capability of every type: a core route under an entity is
+  // governed by the capability list even where the type has no such capability.
+  std::vector<std::string> names;
+  for (const auto any_type :
+       {SovdEntityType::AREA, SovdEntityType::COMPONENT, SovdEntityType::APP, SovdEntityType::FUNCTION}) {
+    for (const auto cap : handlers::CapabilityBuilder::type_capabilities(any_type)) {
+      auto name = handlers::CapabilityBuilder::capability_to_name(cap);
+      if (std::find(names.begin(), names.end(), name) == names.end()) {
+        names.push_back(std::move(name));
+      }
     }
   }
-
-  // Validate each parent in the chain
-  for (const auto & parent : resolved.parent_chain) {
-    auto parent_type = entity_type_from_keyword(parent.entity_type);
-    switch (parent_type) {
-      case SovdEntityType::AREA:
-        if (!cache.has_area(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::COMPONENT:
-        if (!cache.has_component(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::APP:
-        if (!cache.has_app(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::FUNCTION:
-        if (!cache.has_function(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::SERVER:
-      case SovdEntityType::UNKNOWN:
-      default:
-        return false;
+  if (auto * plugin_ctx = plugin_mgr_ ? plugin_mgr_->get_context() : nullptr) {
+    for (const auto & name : plugin_ctx->get_type_capabilities(type)) {
+      names.push_back(name);
     }
+    // A collection a plugin registered for some entities only is served by those.
+    if (const auto * core_ctx = dynamic_cast<const CorePluginContext *>(plugin_ctx)) {
+      for (auto & name : core_ctx->entity_capability_names(type)) {
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+          names.push_back(std::move(name));
+        }
+      }
+    }
+  }
+  return names;
+}
+
+bool CapabilityGenerator::entity_ids_exist(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) {
+  if (!resolved.entity_id.empty() &&
+      !cache.has_entity(entity_type_from_keyword(resolved.entity_type), resolved.entity_id)) {
+    return false;
+  }
+  for (const auto & parent : resolved.parent_chain) {
+    if (!cache.has_entity(entity_type_from_keyword(parent.entity_type), parent.entity_id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved,
+                                                    const ThreadSafeEntityCache & cache) const {
+  if (!entity_ids_exist(resolved, cache)) {
+    return false;
   }
 
   // Validate parent-child relationships
@@ -1108,7 +1238,7 @@ bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolve
 
 std::string CapabilityGenerator::build_server_url() const {
   std::string host = server_host_;
-  const int port = static_cast<int>(server_port_);
+  const int port = static_cast<int>(server_port_.load());
 
   // Use localhost for display if bound to all interfaces
   if (host == "0.0.0.0") {
@@ -1159,17 +1289,17 @@ size_t CapabilityGenerator::cache_byte_size() const {
   return cache_bytes_;
 }
 
-std::string CapabilityGenerator::get_cache_key(const std::string & path) const {
-  auto & cache = ctx_.services().entity_cache();
-  auto generation = cache.generation();
-  {
-    std::unique_lock lock(cache_mutex_);
-    if (generation != cached_generation_) {
-      clear_cache_locked();
-      cached_generation_ = generation;
-    }
+std::pair<std::string, uint64_t> CapabilityGenerator::get_cache_key(const std::string & path) const {
+  const auto & cache = ctx_.services().entity_cache();
+  std::unique_lock lock(cache_mutex_);
+  // Read under the document cache lock so a delayed request cannot reset the
+  // cache to a generation older than another request has already observed.
+  const auto generation = cache.generation();
+  if (generation != cached_generation_) {
+    clear_cache_locked();
+    cached_generation_ = generation;
   }
-  return std::to_string(generation) + ":" + path;
+  return {std::to_string(generation) + ":" + path, generation};
 }
 
 std::optional<std::string> CapabilityGenerator::lookup_cache(const std::string & key) const {
@@ -1181,7 +1311,8 @@ std::optional<std::string> CapabilityGenerator::lookup_cache(const std::string &
   return std::nullopt;
 }
 
-void CapabilityGenerator::store_cache(const std::string & key, const std::string & document) const {
+void CapabilityGenerator::store_cache(const std::string & key, uint64_t generation,
+                                      const std::string & document) const {
   const size_t entry_bytes = key.size() + document.size();
   // A document that cannot fit the budget by itself is served but not cached;
   // storing it would put the cache over its bound for as long as it is held.
@@ -1189,10 +1320,17 @@ void CapabilityGenerator::store_cache(const std::string & key, const std::string
     return;
   }
 
+  const auto & cache = ctx_.services().entity_cache();
   std::unique_lock lock(cache_mutex_);
+  // Generation can change while the document is being built, even without
+  // another /docs request. Do not insert obsolete documents or let them evict
+  // entries that a newer request has already cached.
+  if (generation != cached_generation_ || generation != cache.generation()) {
+    return;
+  }
 
   // Replacing an existing key: swap the accounting rather than adding to it.
-  // Two threads can miss on the same key concurrently (TODO(#272)), so this
+  // Two threads can miss on the same generation and key concurrently, so this
   // path is reachable and double-counting here would leak budget until the
   // next generation change.
   auto it = spec_cache_.find(key);

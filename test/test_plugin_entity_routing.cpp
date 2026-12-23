@@ -14,6 +14,10 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <stdexcept>
+
+#include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/data_provider.hpp"
 #include "ros2_medkit_gateway/core/providers/fault_provider.hpp"
@@ -21,6 +25,7 @@
 #include "ros2_medkit_gateway/dto/data.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
 #include "ros2_medkit_gateway/dto/operations.hpp"
+#include "ros2_medkit_gateway/entity_freeze_frame_capture.hpp"
 
 using namespace ros2_medkit_gateway;
 // json alias already available via ros2_medkit_gateway namespace headers
@@ -129,39 +134,271 @@ class MockMixedFitnessPlugin : public GatewayPlugin, public DataProvider, public
   }
 };
 
+// A plugin that serves /data ONLY through its DataProvider: no vendor route,
+// which is what an in-tree plugin looks like.
+class ProviderOnlyPlugin : public GatewayPlugin, public DataProvider {
+ public:
+  std::string name() const override {
+    return "provider_only";
+  }
+  void configure(const json & /*config*/) override {
+  }
+  void shutdown() override {
+  }
+
+  tl::expected<dto::DataListResult, DataProviderErrorInfo> list_data(const std::string & entity_id) override {
+    if (throws_) {
+      throw std::runtime_error("provider exploded");
+    }
+    return dto::DataListResult{
+        json{{"connected", true}, {"items", json::array({{{"id", "level"}, {"value", 7.5}, {"entity", entity_id}}})}}};
+  }
+  tl::expected<dto::DataValue, DataProviderErrorInfo> read_data(const std::string & /*entity_id*/,
+                                                                const std::string & resource) override {
+    return dto::DataValue{json{{"value", resource}}};
+  }
+  tl::expected<dto::DataWriteResult, DataProviderErrorInfo>
+  write_data(const std::string & /*entity_id*/, const std::string & /*resource*/, const json & /*payload*/) override {
+    return dto::DataWriteResult{json{{"status", "ok"}}};
+  }
+
+  bool throws_ = false;
+};
+
+// A plugin that serves the SAME entity through BOTH a DataProvider and its own
+// data route, with different values in each. Without this fixture the
+// provider-first order is unpinned: every provider-only and route-only case
+// passes under either order, so restoring route-first breaks nothing and is
+// caught by nothing.
+class ProviderAndRoutePlugin : public GatewayPlugin, public DataProvider {
+ public:
+  static constexpr double kProviderLevel = 11.0;
+  static constexpr double kRouteLevel = 99.0;
+
+  std::string name() const override {
+    return "provider_and_route";
+  }
+  void configure(const json & /*config*/) override {
+  }
+  void shutdown() override {
+  }
+
+  std::vector<PluginRoute> get_routes() override {
+    return {
+        {"GET", R"(apps/([^/]+)/x-plc-data)",
+         [this](const PluginRequest & /*req*/, PluginResponse & res) {
+           ++route_calls;
+           res.send_json(json{{"connected", route_connected},
+                              {"items", json::array({{{"id", "level"}, {"value", kRouteLevel}}})}});
+         }},
+    };
+  }
+
+  tl::expected<dto::DataListResult, DataProviderErrorInfo> list_data(const std::string & /*entity_id*/) override {
+    ++provider_calls;
+    // A provider envelope carries the link state in its x-medkit block.
+    return dto::DataListResult{json{{"x-medkit", {{"connected", provider_connected}}},
+                                    {"items", json::array({{{"id", "level"}, {"value", kProviderLevel}}})}}};
+  }
+  tl::expected<dto::DataValue, DataProviderErrorInfo> read_data(const std::string & /*entity_id*/,
+                                                                const std::string & resource) override {
+    return dto::DataValue{json{{"value", resource}}};
+  }
+  tl::expected<dto::DataWriteResult, DataProviderErrorInfo>
+  write_data(const std::string & /*entity_id*/, const std::string & /*resource*/, const json & /*payload*/) override {
+    return dto::DataWriteResult{json{{"status", "ok"}}};
+  }
+
+  int provider_calls = 0;
+  int route_calls = 0;
+  bool provider_connected = true;
+  bool route_connected = true;
+};
+
+// The same both-sources shape, with a provider that throws. Used to show the
+// route really is reachable on this fixture, so the order test above is about
+// the order and not about an unreachable route.
+class ThrowingProviderAndRoutePlugin : public ProviderAndRoutePlugin {
+ public:
+  std::string name() const override {
+    return "throwing_provider_and_route";
+  }
+  tl::expected<dto::DataListResult, DataProviderErrorInfo> list_data(const std::string & /*entity_id*/) override {
+    ++provider_calls;
+    throw std::runtime_error("provider exploded");
+  }
+};
+
+// A plugin that exposes no DataProvider at all and registers no route either,
+// which is every grouping-only plugin.
+class NoDataPlugin : public GatewayPlugin {
+ public:
+  std::string name() const override {
+    return "no_data";
+  }
+  void configure(const json & /*config*/) override {
+  }
+  void shutdown() override {
+  }
+};
+
+// =============================================================================
+// fetch_entity_data_content - which source an entity's /data comes from
+//
+// Provider first, the plugin's own vendor route only when it exposes no
+// provider. The fault-trigger engine reads rule values through this and
+// enumerates a rule's data points through it, so reading the route first meant
+// a rule on a provider-served app evaluated to nothing every tick and sat
+// there silently.
+// =============================================================================
+
+TEST(PluginEntityDataContent, ProviderServesAnEntityWithNoVendorRoute) {
+  PluginManager mgr;
+  auto plugin = std::make_unique<ProviderOnlyPlugin>();
+  mgr.add_plugin(std::move(plugin));
+  mgr.register_entity_ownership("provider_only", {{SovdEntityType::APP, "tank"}});
+
+  auto content = mgr.fetch_entity_data_content(SovdEntityType::APP, "tank");
+
+  ASSERT_TRUE(content.has_value()) << "an entity served by a DataProvider must not read as having no data";
+  ASSERT_TRUE(content->contains("items"));
+  EXPECT_EQ((*content)["items"][0]["id"], "level");
+  EXPECT_DOUBLE_EQ((*content)["items"][0]["value"].get<double>(), 7.5);
+}
+
+TEST(PluginEntityDataContent, AThrowingProviderFallsThroughInsteadOfEscaping) {
+  // The fault-trigger engine calls this on its own evaluation loop, and a
+  // plugin exception must not leave that loop.
+  PluginManager mgr;
+  auto plugin = std::make_unique<ProviderOnlyPlugin>();
+  plugin->throws_ = true;
+  mgr.add_plugin(std::move(plugin));
+  mgr.register_entity_ownership("provider_only", {{SovdEntityType::APP, "tank"}});
+
+  std::optional<json> content;
+  EXPECT_NO_THROW(content = mgr.fetch_entity_data_content(SovdEntityType::APP, "tank"));
+  // No vendor route behind it, so there is nothing left to answer with.
+  EXPECT_FALSE(content.has_value());
+}
+
+TEST(PluginEntityDataContent, NeitherProviderNorRouteIsNullopt) {
+  PluginManager mgr;
+  mgr.add_plugin(std::make_unique<NoDataPlugin>());
+  mgr.register_entity_ownership("no_data", {{SovdEntityType::APP, "grouping"}});
+
+  EXPECT_FALSE(mgr.fetch_entity_data_content(SovdEntityType::APP, "grouping").has_value());
+}
+
+TEST(PluginEntityDataContent, AnUnownedEntityIsNullopt) {
+  PluginManager mgr;
+  EXPECT_FALSE(mgr.fetch_entity_data_content(SovdEntityType::APP, "nobody").has_value());
+}
+
+// One entity, both sources, different values in each. This is the only fixture
+// in which the ORDER is observable at all.
+TEST(PluginEntityDataContent, TheProviderIsReadBeforeTheVendorRoute) {
+  PluginManager mgr;
+  auto plugin = std::make_unique<ProviderAndRoutePlugin>();
+  auto * raw = plugin.get();
+  mgr.add_plugin(std::move(plugin));
+  mgr.register_entity_ownership("provider_and_route", {{SovdEntityType::APP, "tank"}});
+
+  auto content = mgr.fetch_entity_data_content(SovdEntityType::APP, "tank");
+
+  ASSERT_TRUE(content.has_value());
+  EXPECT_DOUBLE_EQ((*content)["items"][0]["value"].get<double>(), ProviderAndRoutePlugin::kProviderLevel)
+      << "the route answered first, so a provider-served entity reads its vendor route instead";
+  EXPECT_EQ(raw->provider_calls, 1);
+  EXPECT_EQ(raw->route_calls, 0) << "the route must not be dispatched when the provider answered";
+}
+
+// The route is the fallback, not the second opinion. On the same both-sources
+// fixture, a provider that throws hands over and the value then comes from the
+// route, which is what makes the previous test about ORDER rather than about the
+// route being unreachable.
+TEST(PluginEntityDataContent, TheVendorRouteAnswersWhenTheProviderThrows) {
+  PluginManager mgr;
+  auto plugin = std::make_unique<ThrowingProviderAndRoutePlugin>();
+  auto * raw = plugin.get();
+  mgr.add_plugin(std::move(plugin));
+  mgr.register_entity_ownership("throwing_provider_and_route", {{SovdEntityType::APP, "tank"}});
+
+  auto content = mgr.fetch_entity_data_content(SovdEntityType::APP, "tank");
+
+  ASSERT_TRUE(content.has_value());
+  EXPECT_DOUBLE_EQ((*content)["items"][0]["value"].get<double>(), ProviderAndRoutePlugin::kRouteLevel);
+  EXPECT_EQ(raw->route_calls, 1) << "the route is the fallback and must have been dispatched";
+}
+
+// The trigger fetcher's link-down guard reads `x-medkit.connected` off a provider
+// envelope. Without it the guard cannot fire for a provider-served entity, and a
+// rule evaluates on frozen last-known values for a whole outage.
+TEST(PluginEntityDataContent, ADisconnectedProviderEnvelopeReportsDisconnected) {
+  PluginManager mgr;
+  auto plugin = std::make_unique<ProviderAndRoutePlugin>();
+  auto * raw = plugin.get();
+  mgr.add_plugin(std::move(plugin));
+  mgr.register_entity_ownership("provider_and_route", {{SovdEntityType::APP, "tank"}});
+  raw->provider_connected = false;
+
+  auto content = mgr.fetch_entity_data_content(SovdEntityType::APP, "tank");
+
+  ASSERT_TRUE(content.has_value());
+  EXPECT_TRUE(EntityFreezeFrameCapture::content_has_live_data(*content));
+  EXPECT_TRUE(EntityFreezeFrameCapture::content_reports_disconnected(*content))
+      << "a provider envelope reporting a down link must read as disconnected, "
+         "or the trigger fetcher evaluates on frozen values";
+}
+
+// The control on the same harness: a connected provider envelope must NOT read
+// as disconnected, so the assertion above is about the flag and not about the
+// guard answering true for everything.
+TEST(PluginEntityDataContent, AConnectedProviderEnvelopeReportsConnected) {
+  PluginManager mgr;
+  auto plugin = std::make_unique<ProviderAndRoutePlugin>();
+  mgr.add_plugin(std::move(plugin));
+  mgr.register_entity_ownership("provider_and_route", {{SovdEntityType::APP, "tank"}});
+
+  auto content = mgr.fetch_entity_data_content(SovdEntityType::APP, "tank");
+
+  ASSERT_TRUE(content.has_value());
+  EXPECT_FALSE(EntityFreezeFrameCapture::content_reports_disconnected(*content));
+}
+
 // =============================================================================
 // Entity Ownership Tests
 // =============================================================================
 
 TEST(PluginEntityRouting, UnknownEntityReturnsNullopt) {
   PluginManager mgr;
-  EXPECT_FALSE(mgr.get_entity_owner("nonexistent").has_value());
-  EXPECT_EQ(mgr.get_data_provider_for_entity("nonexistent"), nullptr);
-  EXPECT_EQ(mgr.get_operation_provider_for_entity("nonexistent"), nullptr);
+  EXPECT_FALSE(mgr.get_entity_owner(SovdEntityType::COMPONENT, "nonexistent").has_value());
+  EXPECT_EQ(mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "nonexistent"), nullptr);
+  EXPECT_EQ(mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "nonexistent"), nullptr);
 }
 
 TEST(PluginEntityRouting, RegisteredEntityReturnsOwner) {
   PluginManager mgr;
-  mgr.register_entity_ownership("uds_gateway", {"ecu1", "ecu2"});
+  mgr.register_entity_ownership("uds_gateway",
+                                {{SovdEntityType::COMPONENT, "ecu1"}, {SovdEntityType::COMPONENT, "ecu2"}});
 
-  auto owner1 = mgr.get_entity_owner("ecu1");
+  auto owner1 = mgr.get_entity_owner(SovdEntityType::COMPONENT, "ecu1");
   ASSERT_TRUE(owner1.has_value());
   EXPECT_EQ(*owner1, "uds_gateway");
 
-  auto owner2 = mgr.get_entity_owner("ecu2");
+  auto owner2 = mgr.get_entity_owner(SovdEntityType::COMPONENT, "ecu2");
   ASSERT_TRUE(owner2.has_value());
   EXPECT_EQ(*owner2, "uds_gateway");
 
-  EXPECT_FALSE(mgr.get_entity_owner("ecu3").has_value());
+  EXPECT_FALSE(mgr.get_entity_owner(SovdEntityType::COMPONENT, "ecu3").has_value());
 }
 
 TEST(PluginEntityRouting, MultiplePluginsOwnDifferentEntities) {
   PluginManager mgr;
-  mgr.register_entity_ownership("uds_gateway", {"ecu1"});
-  mgr.register_entity_ownership("opcua_gateway", {"plc1"});
+  mgr.register_entity_ownership("uds_gateway", {{SovdEntityType::COMPONENT, "ecu1"}});
+  mgr.register_entity_ownership("opcua_gateway", {{SovdEntityType::COMPONENT, "plc1"}});
 
-  EXPECT_EQ(*mgr.get_entity_owner("ecu1"), "uds_gateway");
-  EXPECT_EQ(*mgr.get_entity_owner("plc1"), "opcua_gateway");
+  EXPECT_EQ(*mgr.get_entity_owner(SovdEntityType::COMPONENT, "ecu1"), "uds_gateway");
+  EXPECT_EQ(*mgr.get_entity_owner(SovdEntityType::COMPONENT, "plc1"), "opcua_gateway");
 }
 
 // =============================================================================
@@ -176,10 +413,10 @@ TEST(PluginEntityRouting, DataProviderResolvedForOwnedEntity) {
   mgr.add_plugin(std::move(plugin));
 
   // Register ownership
-  mgr.register_entity_ownership("test_plugin", {"my_ecu"});
+  mgr.register_entity_ownership("test_plugin", {{SovdEntityType::COMPONENT, "my_ecu"}});
 
   // Should resolve to the plugin's DataProvider
-  auto * dp = mgr.get_data_provider_for_entity("my_ecu");
+  auto * dp = mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "my_ecu");
   ASSERT_NE(dp, nullptr);
   EXPECT_EQ(dp, static_cast<DataProvider *>(raw));
 
@@ -196,9 +433,9 @@ TEST(PluginEntityRouting, OperationProviderResolvedForOwnedEntity) {
   auto * raw = plugin.get();
   mgr.add_plugin(std::move(plugin));
 
-  mgr.register_entity_ownership("test_plugin", {"my_ecu"});
+  mgr.register_entity_ownership("test_plugin", {{SovdEntityType::COMPONENT, "my_ecu"}});
 
-  auto * op = mgr.get_operation_provider_for_entity("my_ecu");
+  auto * op = mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "my_ecu");
   ASSERT_NE(op, nullptr);
   EXPECT_EQ(op, static_cast<OperationProvider *>(raw));
 
@@ -213,15 +450,15 @@ TEST(PluginEntityRouting, BarePluginReturnsNullProviders) {
   auto plugin = std::make_unique<MockBarePlugin>();
   mgr.add_plugin(std::move(plugin));
 
-  mgr.register_entity_ownership("bare_plugin", {"entity1"});
+  mgr.register_entity_ownership("bare_plugin", {{SovdEntityType::COMPONENT, "entity1"}});
 
   // Entity is owned, but plugin doesn't implement providers
-  auto owner = mgr.get_entity_owner("entity1");
+  auto owner = mgr.get_entity_owner(SovdEntityType::COMPONENT, "entity1");
   ASSERT_TRUE(owner.has_value());
   EXPECT_EQ(*owner, "bare_plugin");
 
-  EXPECT_EQ(mgr.get_data_provider_for_entity("entity1"), nullptr);
-  EXPECT_EQ(mgr.get_operation_provider_for_entity("entity1"), nullptr);
+  EXPECT_EQ(mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "entity1"), nullptr);
+  EXPECT_EQ(mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "entity1"), nullptr);
 }
 
 TEST(PluginEntityRouting, UnownedEntityReturnsNullProviders) {
@@ -231,8 +468,8 @@ TEST(PluginEntityRouting, UnownedEntityReturnsNullProviders) {
   mgr.add_plugin(std::move(plugin));
 
   // Don't register ownership - entity is not owned by any plugin
-  EXPECT_EQ(mgr.get_data_provider_for_entity("unowned"), nullptr);
-  EXPECT_EQ(mgr.get_operation_provider_for_entity("unowned"), nullptr);
+  EXPECT_EQ(mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "unowned"), nullptr);
+  EXPECT_EQ(mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "unowned"), nullptr);
 }
 
 // =============================================================================
@@ -252,10 +489,11 @@ TEST(PluginEntityRouting, DataProviderWithheldForEntityWithoutData) {
   auto plugin = std::make_unique<MockMixedFitnessPlugin>();
   auto * raw = plugin.get();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("mixed_plugin", {"data_entity", "group_entity"});
+  mgr.register_entity_ownership(
+      "mixed_plugin", {{SovdEntityType::COMPONENT, "data_entity"}, {SovdEntityType::COMPONENT, "group_entity"}});
 
   // Owned and data-bearing: provider resolves.
-  auto * dp = mgr.get_data_provider_for_entity("data_entity");
+  auto * dp = mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "data_entity");
   ASSERT_NE(dp, nullptr);
   EXPECT_EQ(dp, static_cast<DataProvider *>(raw));
 
@@ -263,7 +501,7 @@ TEST(PluginEntityRouting, DataProviderWithheldForEntityWithoutData) {
   // though the plugin owns the entity, so the /data route (and capability
   // advertisement built on this same lookup) both see "no provider" instead
   // of delegating into a plugin call that would 404 anyway.
-  EXPECT_EQ(mgr.get_data_provider_for_entity("group_entity"), nullptr);
+  EXPECT_EQ(mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "group_entity"), nullptr);
 }
 
 TEST(PluginEntityRouting, OperationProviderWithheldForEntityWithoutOperations) {
@@ -271,13 +509,14 @@ TEST(PluginEntityRouting, OperationProviderWithheldForEntityWithoutOperations) {
   auto plugin = std::make_unique<MockMixedFitnessPlugin>();
   auto * raw = plugin.get();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("mixed_plugin", {"data_entity", "group_entity"});
+  mgr.register_entity_ownership(
+      "mixed_plugin", {{SovdEntityType::COMPONENT, "data_entity"}, {SovdEntityType::COMPONENT, "group_entity"}});
 
-  auto * op = mgr.get_operation_provider_for_entity("data_entity");
+  auto * op = mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "data_entity");
   ASSERT_NE(op, nullptr);
   EXPECT_EQ(op, static_cast<OperationProvider *>(raw));
 
-  EXPECT_EQ(mgr.get_operation_provider_for_entity("group_entity"), nullptr);
+  EXPECT_EQ(mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "group_entity"), nullptr);
 }
 
 TEST(PluginEntityRouting, EntityOwnershipUnaffectedByFitnessGating) {
@@ -289,9 +528,9 @@ TEST(PluginEntityRouting, EntityOwnershipUnaffectedByFitnessGating) {
   PluginManager mgr;
   auto plugin = std::make_unique<MockMixedFitnessPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("mixed_plugin", {"group_entity"});
+  mgr.register_entity_ownership("mixed_plugin", {{SovdEntityType::COMPONENT, "group_entity"}});
 
-  auto owner = mgr.get_entity_owner("group_entity");
+  auto owner = mgr.get_entity_owner(SovdEntityType::COMPONENT, "group_entity");
   ASSERT_TRUE(owner.has_value());
   EXPECT_EQ(*owner, "mixed_plugin");
 }
@@ -330,9 +569,9 @@ TEST(PluginEntityRouting, FaultProviderResolvedForOwnedEntity) {
   auto * raw = plugin.get();
   mgr.add_plugin(std::move(plugin));
 
-  mgr.register_entity_ownership("fault_plugin", {"my_ecu"});
+  mgr.register_entity_ownership("fault_plugin", {{SovdEntityType::COMPONENT, "my_ecu"}});
 
-  auto * fp = mgr.get_fault_provider_for_entity("my_ecu");
+  auto * fp = mgr.get_fault_provider_for_entity(SovdEntityType::COMPONENT, "my_ecu");
   ASSERT_NE(fp, nullptr);
   EXPECT_EQ(fp, static_cast<FaultProvider *>(raw));
 
@@ -350,9 +589,9 @@ TEST(PluginEntityRouting, FaultProviderFallbackServesPluginOwnedPayload) {
   PluginManager mgr;
   auto plugin = std::make_unique<MockFaultPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("fault_plugin", {"my_ecu"});
+  mgr.register_entity_ownership("fault_plugin", {{SovdEntityType::COMPONENT, "my_ecu"}});
 
-  auto * fp = mgr.get_fault_provider_for_entity("my_ecu");
+  auto * fp = mgr.get_fault_provider_for_entity(SovdEntityType::COMPONENT, "my_ecu");
   ASSERT_NE(fp, nullptr);
 
   auto result = fp->get_fault("my_ecu", "DTC_042");
@@ -367,8 +606,8 @@ TEST(PluginEntityRouting, BarePluginReturnsNullFaultProvider) {
   auto plugin = std::make_unique<MockBarePlugin>();
   mgr.add_plugin(std::move(plugin));
 
-  mgr.register_entity_ownership("bare_plugin", {"entity1"});
-  EXPECT_EQ(mgr.get_fault_provider_for_entity("entity1"), nullptr);
+  mgr.register_entity_ownership("bare_plugin", {{SovdEntityType::COMPONENT, "entity1"}});
+  EXPECT_EQ(mgr.get_fault_provider_for_entity(SovdEntityType::COMPONENT, "entity1"), nullptr);
 }
 
 TEST(PluginEntityRouting, UnownedEntityReturnsNullFaultProvider) {
@@ -377,7 +616,7 @@ TEST(PluginEntityRouting, UnownedEntityReturnsNullFaultProvider) {
   auto plugin = std::make_unique<MockFaultPlugin>();
   mgr.add_plugin(std::move(plugin));
 
-  EXPECT_EQ(mgr.get_fault_provider_for_entity("unowned"), nullptr);
+  EXPECT_EQ(mgr.get_fault_provider_for_entity(SovdEntityType::COMPONENT, "unowned"), nullptr);
 }
 
 // =============================================================================
@@ -424,9 +663,9 @@ TEST(PluginEntityRouting, DataProviderErrorPropagation) {
 
   auto plugin = std::make_unique<MockErrorPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("error_plugin", {"bad_ecu"});
+  mgr.register_entity_ownership("error_plugin", {{SovdEntityType::COMPONENT, "bad_ecu"}});
 
-  auto * dp = mgr.get_data_provider_for_entity("bad_ecu");
+  auto * dp = mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "bad_ecu");
   ASSERT_NE(dp, nullptr);
 
   auto result = dp->list_data("bad_ecu");
@@ -441,9 +680,9 @@ TEST(PluginEntityRouting, FaultProviderErrorPropagation) {
 
   auto plugin = std::make_unique<MockErrorPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("error_plugin", {"bad_ecu"});
+  mgr.register_entity_ownership("error_plugin", {{SovdEntityType::COMPONENT, "bad_ecu"}});
 
-  auto * fp = mgr.get_fault_provider_for_entity("bad_ecu");
+  auto * fp = mgr.get_fault_provider_for_entity(SovdEntityType::COMPONENT, "bad_ecu");
   ASSERT_NE(fp, nullptr);
 
   auto result = fp->get_fault("bad_ecu", "DTC_999");
@@ -458,25 +697,25 @@ TEST(PluginEntityRouting, FaultProviderErrorPropagation) {
 
 TEST(PluginEntityRouting, OwnershipConflictLastWins) {
   PluginManager mgr;
-  mgr.register_entity_ownership("plugin_a", {"shared_entity"});
-  mgr.register_entity_ownership("plugin_b", {"shared_entity"});
+  mgr.register_entity_ownership("plugin_a", {{SovdEntityType::COMPONENT, "shared_entity"}});
+  mgr.register_entity_ownership("plugin_b", {{SovdEntityType::COMPONENT, "shared_entity"}});
 
-  auto owner = mgr.get_entity_owner("shared_entity");
+  auto owner = mgr.get_entity_owner(SovdEntityType::COMPONENT, "shared_entity");
   ASSERT_TRUE(owner.has_value());
   EXPECT_EQ(*owner, "plugin_b");
 }
 
 TEST(PluginEntityRouting, ClearEntityOwnership) {
   PluginManager mgr;
-  mgr.register_entity_ownership("plugin_a", {"ent1", "ent2"});
-  mgr.register_entity_ownership("plugin_b", {"ent3"});
+  mgr.register_entity_ownership("plugin_a", {{SovdEntityType::COMPONENT, "ent1"}, {SovdEntityType::COMPONENT, "ent2"}});
+  mgr.register_entity_ownership("plugin_b", {{SovdEntityType::COMPONENT, "ent3"}});
 
   mgr.clear_entity_ownership("plugin_a");
 
-  EXPECT_FALSE(mgr.get_entity_owner("ent1").has_value());
-  EXPECT_FALSE(mgr.get_entity_owner("ent2").has_value());
+  EXPECT_FALSE(mgr.get_entity_owner(SovdEntityType::COMPONENT, "ent1").has_value());
+  EXPECT_FALSE(mgr.get_entity_owner(SovdEntityType::COMPONENT, "ent2").has_value());
   // plugin_b's entity should be unaffected
-  EXPECT_EQ(*mgr.get_entity_owner("ent3"), "plugin_b");
+  EXPECT_EQ(*mgr.get_entity_owner(SovdEntityType::COMPONENT, "ent3"), "plugin_b");
 }
 
 // =============================================================================
@@ -511,9 +750,9 @@ TEST(PluginEntityRouting, OperationProviderErrorPropagation) {
   PluginManager mgr;
   auto plugin = std::make_unique<MockErrorOpPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("error_op_plugin", {"bad_ecu"});
+  mgr.register_entity_ownership("error_op_plugin", {{SovdEntityType::COMPONENT, "bad_ecu"}});
 
-  auto * op = mgr.get_operation_provider_for_entity("bad_ecu");
+  auto * op = mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "bad_ecu");
   ASSERT_NE(op, nullptr);
 
   auto list_result = op->list_operations("bad_ecu");
@@ -535,9 +774,9 @@ TEST(PluginEntityRouting, GetOperationDefaultFindsMatch) {
   PluginManager mgr;
   auto plugin = std::make_unique<MockDataOpPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("test_plugin", {"my_ecu"});
+  mgr.register_entity_ownership("test_plugin", {{SovdEntityType::COMPONENT, "my_ecu"}});
 
-  auto * op = mgr.get_operation_provider_for_entity("my_ecu");
+  auto * op = mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "my_ecu");
   ASSERT_NE(op, nullptr);
 
   auto result = op->get_operation("my_ecu", "test_op");
@@ -552,9 +791,9 @@ TEST(PluginEntityRouting, GetOperationDefaultReturnsNotFound) {
   PluginManager mgr;
   auto plugin = std::make_unique<MockDataOpPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("test_plugin", {"my_ecu"});
+  mgr.register_entity_ownership("test_plugin", {{SovdEntityType::COMPONENT, "my_ecu"}});
 
-  auto * op = mgr.get_operation_provider_for_entity("my_ecu");
+  auto * op = mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "my_ecu");
   ASSERT_NE(op, nullptr);
 
   auto result = op->get_operation("my_ecu", "nonexistent_op");
@@ -567,9 +806,9 @@ TEST(PluginEntityRouting, GetOperationPropagatesListError) {
   PluginManager mgr;
   auto plugin = std::make_unique<MockErrorOpPlugin>();
   mgr.add_plugin(std::move(plugin));
-  mgr.register_entity_ownership("error_op_plugin", {"bad_ecu"});
+  mgr.register_entity_ownership("error_op_plugin", {{SovdEntityType::COMPONENT, "bad_ecu"}});
 
-  auto * op = mgr.get_operation_provider_for_entity("bad_ecu");
+  auto * op = mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "bad_ecu");
   ASSERT_NE(op, nullptr);
 
   auto result = op->get_operation("bad_ecu", "any_op");
@@ -579,26 +818,26 @@ TEST(PluginEntityRouting, GetOperationPropagatesListError) {
 
 TEST(PluginEntityRouting, OwnershipForNonLoadedPluginReturnsNullProviders) {
   PluginManager mgr;
-  mgr.register_entity_ownership("ghost_plugin", {"entity1"});
+  mgr.register_entity_ownership("ghost_plugin", {{SovdEntityType::COMPONENT, "entity1"}});
 
-  auto owner = mgr.get_entity_owner("entity1");
+  auto owner = mgr.get_entity_owner(SovdEntityType::COMPONENT, "entity1");
   ASSERT_TRUE(owner.has_value());
   EXPECT_EQ(*owner, "ghost_plugin");
 
-  EXPECT_EQ(mgr.get_data_provider_for_entity("entity1"), nullptr);
-  EXPECT_EQ(mgr.get_operation_provider_for_entity("entity1"), nullptr);
-  EXPECT_EQ(mgr.get_fault_provider_for_entity("entity1"), nullptr);
+  EXPECT_EQ(mgr.get_data_provider_for_entity(SovdEntityType::COMPONENT, "entity1"), nullptr);
+  EXPECT_EQ(mgr.get_operation_provider_for_entity(SovdEntityType::COMPONENT, "entity1"), nullptr);
+  EXPECT_EQ(mgr.get_fault_provider_for_entity(SovdEntityType::COMPONENT, "entity1"), nullptr);
 }
 
 TEST(PluginEntityRouting, ClearAndReregisterOwnership) {
   PluginManager mgr;
-  mgr.register_entity_ownership("plugin_a", {"ent1", "ent2"});
+  mgr.register_entity_ownership("plugin_a", {{SovdEntityType::COMPONENT, "ent1"}, {SovdEntityType::COMPONENT, "ent2"}});
 
   // Simulate refresh: entity2 disappeared, entity3 appeared
   mgr.clear_entity_ownership("plugin_a");
-  mgr.register_entity_ownership("plugin_a", {"ent1", "ent3"});
+  mgr.register_entity_ownership("plugin_a", {{SovdEntityType::COMPONENT, "ent1"}, {SovdEntityType::COMPONENT, "ent3"}});
 
-  EXPECT_TRUE(mgr.get_entity_owner("ent1").has_value());
-  EXPECT_FALSE(mgr.get_entity_owner("ent2").has_value());  // removed
-  EXPECT_TRUE(mgr.get_entity_owner("ent3").has_value());   // added
+  EXPECT_TRUE(mgr.get_entity_owner(SovdEntityType::COMPONENT, "ent1").has_value());
+  EXPECT_FALSE(mgr.get_entity_owner(SovdEntityType::COMPONENT, "ent2").has_value());  // removed
+  EXPECT_TRUE(mgr.get_entity_owner(SovdEntityType::COMPONENT, "ent3").has_value());   // added
 }

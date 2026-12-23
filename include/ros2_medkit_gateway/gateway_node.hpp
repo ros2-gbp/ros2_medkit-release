@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <stdexcept>
+
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -28,6 +30,7 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/aggregation_host.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
+#include "ros2_medkit_gateway/core/callback_activity.hpp"
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
@@ -76,8 +79,17 @@
 
 namespace ros2_medkit_gateway {
 
+/// Thrown by the constructor when SIGINT or SIGTERM arrived while it waited for the bind address.
+struct StartStopped : std::runtime_error {
+  StartStopped() : std::runtime_error("stopped during the bind wait") {
+  }
+};
+
 class GatewayNode : public rclcpp::Node, public GatewayServices {
  public:
+  /// The options must leave automatically_declare_parameters_from_overrides and
+  /// allow_undeclared_parameters off; either would serve secrets as parameters. Throws before the node exists
+  /// otherwise.
   explicit GatewayNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions{});
   ~GatewayNode() override;
 
@@ -192,9 +204,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   void set_topic_data_provider(std::shared_ptr<TopicDataProvider> provider);
 
   /// @return Non-owning pointer to the currently attached TopicDataProvider,
-  ///         or nullptr when no provider has been wired up yet.
+  ///         or nullptr when no provider has been wired up yet. HTTP workers
+  ///         call this while main() attaches the provider, so it reads the
+  ///         DataAccessManager's atomic copy, never topic_data_provider_.
   TopicDataProvider * get_topic_data_provider() const {
-    return topic_data_provider_.get();
+    return data_access_mgr_ ? data_access_mgr_->get_topic_data_provider() : nullptr;
   }
 
   /**
@@ -306,6 +320,12 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   void stop_rest_server();
 
+  /// The gateway's timer callbacks running now; main.cpp names them when executor.spin() does not
+  /// return after a shutdown.
+  const CallbackActivity & callback_activity() const {
+    return callback_activity_;
+  }
+
   /**
    * @brief Wire the config-less threshold-rule (fault-trigger) engine and its
    *        evaluation loop. Call once after plugins are loaded (main.cpp).
@@ -315,7 +335,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
 
   /**
    * @brief Get the config-less fault-trigger (threshold-rule) engine.
-   * @return Raw pointer, or nullptr when disabled / no plugins loaded
+   * @return Raw pointer, or nullptr when disabled / no plugins loaded, and
+   *         also before init_fault_trigger_engine() has run: the REST server
+   *         already serves requests from inside the constructor.
    */
   FaultTriggerEngine * get_fault_trigger_engine() const;
 
@@ -361,6 +383,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   AggregationManager * get_aggregation_manager() const;
 
+  /// The port the REST API listens on: server.port, or the port the kernel picked when server.port is 0.
+  int bound_port() const;
+
   /**
    * @brief Handle a plugin's `PluginContext::notify_entities_changed` request.
    *
@@ -395,8 +420,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   /**
    * @brief Test hook: stop the gateway's own discovery refresh.
    *
-   * Cancels the graph-event and backstop refresh timers and drops the graph
-   * event so `refresh_cache()` never runs again after this call. Tests that
+   * Cancels the graph-event, backstop and first-peer-merge refresh timers and
+   * drops the graph event so `refresh_cache()` never runs again after this
+   * call. Tests that
    * inject a known entity-cache state directly (via `get_thread_safe_cache()`)
    * must call this first, otherwise a graph-event-driven `refresh_cache()`
    * reconciles the cache back to the live ROS graph and silently wipes the
@@ -405,8 +431,16 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   void stop_discovery_refresh_for_testing();
 
  private:
+  /// One refresh pass, counted in GET /health's discovery.refresh.
   void refresh_cache();
+  void refresh_cache_pass();
+  /// Binds the REST API socket; throws when it cannot.
+  void bind_rest_server();
   void start_rest_server();
+
+  /// Opens the store at `entity_freeze_frame.storage.path`, else `entity_freeze_frames.db`
+  /// next to `triggers.storage.path`. Null when no path resolves or the file cannot be opened.
+  std::shared_ptr<EntityFreezeFrameStore> open_entity_freeze_frame_store();
 
   /// Log a one-time discovery summary shortly after startup: discovered node /
   /// topic / entity counts, the REST URL and a sample curl. When no application
@@ -414,6 +448,18 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   /// (ROS_DOMAIN_ID / RMW_IMPLEMENTATION / ROS_LOCALHOST_ONLY) and likely causes,
   /// so a misconfigured bringup is not a silent empty tree.
   void log_startup_summary();
+
+  /// Writes the enforced posture into auth.enabled and auth.require_auth_for,
+  /// then refuses every later write to any auth parameter and to
+  /// aggregation.peer_auth_header.
+  void apply_effective_auth_parameters(bool auth_enabled, const std::string & require_auth_for);
+
+  /// Refuses runtime writes to the auth parameters; installed by
+  /// apply_effective_auth_parameters.
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr auth_parameter_guard_;
+
+  // Declared before the timers, so it outlives every callback that marks itself in it.
+  CallbackActivity callback_activity_;
 
   // Configuration parameters
   std::string server_host_;
@@ -503,11 +549,19 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   std::unique_ptr<TriggerFaultSubscriber> trigger_fault_subscriber_;
   // Zero-config freeze-frames for plugin-backed entities (nullptr when disabled)
   std::unique_ptr<EntityFreezeFrameCapture> entity_freeze_frame_capture_;
+  // The capture as HTTP worker threads read it. init_entity_freeze_frame_capture()
+  // runs on the main thread after the REST server is up, so the fault handlers
+  // read this atomic, never entity_freeze_frame_capture_ itself.
+  std::atomic<EntityFreezeFrameCapture *> entity_freeze_frame_capture_ptr_{nullptr};
   // Destroyed after rest_server_, whose SSE fault handler holds a subscription to it.
   std::unique_ptr<Ros2FaultEventSource> fault_event_source_;
   // Threshold-rule engine and its evaluation loop. Reset in ~GatewayNode
   // BEFORE plugin/fault shutdown.
   std::unique_ptr<FaultTriggerHost> fault_trigger_host_;
+  // The engine as HTTP worker threads read it. init_fault_trigger_engine()
+  // runs on the main thread after the REST server is up, so the handlers read
+  // this atomic, never fault_trigger_host_ itself.
+  std::atomic<FaultTriggerEngine *> fault_trigger_engine_{nullptr};
   std::unique_ptr<TriggerTopicSubscriber> trigger_topic_subscriber_;
   // Adapter routing manager-side subscribe() calls onto trigger_topic_subscriber_.
   std::shared_ptr<ros2::Ros2TopicSubscriptionTransport> trigger_topic_transport_;
@@ -516,6 +570,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // The host stops its mDNS threads in ~GatewayNode, before rest_server, to avoid callbacks during shutdown.
   // AggregationManager must outlive rest_server because handlers reference it.
   std::unique_ptr<AggregationHost> aggregation_host_;
+  /// Shuts aggregation_host_ down when the context shuts down (SIGINT, SIGTERM), which is before ~GatewayNode:
+  /// the executor finishes the callback it is in first, and a refresh fetching from peers would otherwise read
+  /// every peer to the end. Registered as the last step of the constructor, deregistered first in the destructor.
+  std::shared_ptr<rclcpp::Context> aggregation_shutdown_context_;
+  rclcpp::PreShutdownCallbackHandle aggregation_pre_shutdown_;
 
   std::unique_ptr<RESTServer> rest_server_;
 
@@ -556,7 +615,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // so this cross-tick state is accessed from more than one thread.
   int refresh_debounce_ms_{1000};
   std::atomic<bool> graph_dirty_{false};
-  std::atomic<std::chrono::steady_clock::time_point> last_graph_refresh_{};
+  // Explicit value: GCC 8 deletes the default constructor of std::atomic<time_point>.
+  std::atomic<std::chrono::steady_clock::time_point> last_graph_refresh_{std::chrono::steady_clock::time_point{}};
+  // Logs one DEBUG line per refresh pass with its number. Tests enable only this
+  // logger (`--log-level <node>.refresh:=debug`) and wait for the line.
+  rclcpp::Logger refresh_logger_ = get_logger().get_child("refresh");
 
   // Serializes `refresh_cache()` across the refresh timer, plugin
   // `notify_entities_changed` calls and any other caller. Required because
@@ -567,6 +630,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // subsequently invokes `refresh_cache()`.
   std::recursive_mutex refresh_mutex_;
 
+  // The cross-type duplicates of plugin introspections the last refresh left
+  // out, as their log lines: one is logged when it first appears and again only
+  // after it has gone away. Guarded by `refresh_mutex_`.
+  std::unordered_set<std::string> logged_plugin_duplicates_;
+
   // Timer for periodic cleanup of old action goals
   rclcpp::TimerBase::SharedPtr cleanup_timer_;
 
@@ -574,8 +642,21 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // log_startup_summary). Reset after it runs.
   rclcpp::TimerBase::SharedPtr startup_summary_timer_;
 
+  // Whether refresh_cache() reads peers. False while the constructor runs its
+  // own refresh, which main runs with SIGINT and SIGTERM blocked, so a slow
+  // peer cannot hold a shutdown requested during startup; set at the end of
+  // the constructor. Atomic because a plugin may refresh from its own thread.
+  std::atomic<bool> peer_merge_enabled_{false};
+
+  // One-shot timer that runs the first peer merge as soon as the executor
+  // spins. Cancelled by its own callback.
+  rclcpp::TimerBase::SharedPtr first_peer_merge_timer_;
+
   // Timer for periodic cleanup of expired cyclic subscriptions
   rclcpp::TimerBase::SharedPtr subscription_cleanup_timer_;
+
+  // Timer for the periodic sweep of expired refresh token records (every 5 minutes)
+  rclcpp::TimerBase::SharedPtr refresh_token_cleanup_timer_;
 
   // REST server thread management
   std::unique_ptr<std::thread> server_thread_;

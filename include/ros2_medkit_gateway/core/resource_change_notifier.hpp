@@ -26,8 +26,11 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "ros2_medkit_gateway/core/models/entity_types.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -36,8 +39,17 @@ enum class ChangeType { CREATED, UPDATED, DELETED };
 
 /// Describes a single resource change event.
 struct ResourceChange {
-  std::string collection;     ///< "faults", "updates", "data", "x-custom"
-  std::string entity_id;      ///< "temp_sensor"
+  std::string collection;  ///< "faults", "updates", "data", "x-custom"
+  /// The type of the entity the change is of. An id names an entity within
+  /// its type only - an Area and a Function may share one - so a change names
+  /// its entity by both. UNKNOWN for a change that names no entity type, such
+  /// as an update's status by its update id, and for a change of several
+  /// entities that share the id, as a filter without a type gets it.
+  SovdEntityType entity_type{SovdEntityType::UNKNOWN};
+  /// For a change of several entities that share the id (notify_shared_id()),
+  /// the types of those entities. Empty for a change of one entity or none.
+  std::vector<SovdEntityType> entity_types;
+  std::string entity_id;      ///< "temp_sensor"; for "logs" the one owning app, or ""
   std::string resource_path;  ///< "fault_003" or "temperature"
   nlohmann::json value;       ///< The changed item (not full collection)
   ChangeType change_type;
@@ -49,6 +61,10 @@ struct NotifierFilter {
   std::string collection;     ///< Optional - empty = all collections (catch-all)
   std::string entity_id;      ///< Optional - empty = all entities
   std::string resource_path;  ///< Optional - empty = all resources
+  /// Optional - UNKNOWN = all types. Set, a change has to be of this type, or
+  /// list it in `entity_types`: an `entity_id` names an entity within its type
+  /// only.
+  SovdEntityType entity_type{SovdEntityType::UNKNOWN};
 };
 
 using NotifierCallback = std::function<void(const ResourceChange &)>;
@@ -85,10 +101,27 @@ class ResourceChangeNotifier {
   /// called again after it returns. The caller must not hold a lock that the callback takes.
   void unsubscribe(NotifierSubscriptionId id);
 
-  /// Report a resource change. Non-blocking - pushes to async work queue.
-  /// After shutdown(), this is a no-op.
-  void notify(const std::string & collection, const std::string & entity_id, const std::string & resource_path,
-              const nlohmann::json & value, ChangeType change_type = ChangeType::UPDATED);
+  /// Report a resource change of the entity of `entity_type` and `entity_id`
+  /// (see ResourceChange::entity_type). Non-blocking - pushes to async work
+  /// queue. After shutdown(), this is a no-op.
+  void notify(const std::string & collection, SovdEntityType entity_type, const std::string & entity_id,
+              const std::string & resource_path, const nlohmann::json & value,
+              ChangeType change_type = ChangeType::UPDATED);
+
+  /// notify() for every subscription except `skipped`. 0 skips none.
+  void notify_except(NotifierSubscriptionId skipped, const std::string & collection, SovdEntityType entity_type,
+                     const std::string & entity_id, const std::string & resource_path, const nlohmann::json & value,
+                     ChangeType change_type = ChangeType::UPDATED);
+
+  /// Report one change of the entities of `entity_types` that share `entity_id`,
+  /// such as a fault reported under a bare id. A subscriber whose filter names
+  /// one of those types gets it once, as a change of that type. A subscriber
+  /// whose filter names no type gets it once: as a change of the one type, or,
+  /// for several, as a change of UNKNOWN that lists them in `entity_types`.
+  /// With no type it is notify() with UNKNOWN. Non-blocking, as notify().
+  void notify_shared_id(const std::string & collection, std::vector<SovdEntityType> entity_types,
+                        const std::string & entity_id, const std::string & resource_path, const nlohmann::json & value,
+                        ChangeType change_type = ChangeType::UPDATED);
 
   /// Shut down the worker thread. After this, notify() is a no-op.
   /// Safe to call multiple times.
@@ -101,14 +134,32 @@ class ResourceChangeNotifier {
   /// Must be called before concurrent use (typically from GatewayNode init).
   void set_max_queue_size(size_t max_size);
 
+  /// Most changes that can wait for dispatch at once: the worker takes the
+  /// whole queue as one batch, and the queue refills while it dispatches.
+  size_t max_in_flight() const;
+
  private:
   struct SubscriptionEntry {
     NotifierFilter filter;
     NotifierCallback callback;
   };
 
-  /// Check if a change matches a filter.
-  static bool matches_filter(const NotifierFilter & filter, const ResourceChange & change);
+  struct QueuedChange {
+    ResourceChange change;
+    NotifierSubscriptionId skipped{0};  ///< Subscription not called; 0 = none.
+  };
+
+  /// The entity type `change` reaches a subscriber of `filter` as, or nullopt when it does not match.
+  static std::optional<SovdEntityType> delivered_type(const NotifierFilter & filter, const ResourceChange & change);
+
+  /// Holds active_notify_count_ for one notify() or notify_shared_id() call,
+  /// so shutdown() waits for the call to finish.
+  class NotifyGuard;
+
+  /// Queues `change` for the worker. The caller holds a NotifyGuard and saw
+  /// the notifier not shut down.
+  /// `skipped` is the subscription not called (0 = none).
+  void push(ResourceChange change, NotifierSubscriptionId skipped = 0);
 
   /// Worker thread loop - processes queued changes.
   void worker_loop();
@@ -126,9 +177,9 @@ class ResourceChangeNotifier {
   std::condition_variable running_cv_;
 
   // Async work queue
-  std::mutex queue_mutex_;
+  mutable std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
-  std::deque<ResourceChange> queue_;
+  std::deque<QueuedChange> queue_;
   size_t max_queue_size_{kDefaultMaxQueueSize};
   size_t overflow_drop_count_{0};  ///< Accumulated drops since last overflow log
 

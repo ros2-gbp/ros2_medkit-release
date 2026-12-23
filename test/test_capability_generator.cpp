@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <thread>
@@ -24,7 +25,11 @@
 
 #include "../src/openapi/capability_generator.hpp"
 #include "../src/openapi/route_registry.hpp"
+#include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
+#include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
+#include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 #include "ros2_medkit_gateway/dto/health.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
@@ -110,6 +115,69 @@ std::string first_component_id(const GatewayNode & node) {
   return components.empty() ? std::string{} : components.front().id;
 }
 
+// No type introspection is needed by the generation-race cases below.
+class EmptySchemaProvider final : public TypeSchemaProvider {
+ public:
+  std::optional<nlohmann::json> message_schema(const std::string & /*type_name*/) override {
+    return std::nullopt;
+  }
+  std::optional<nlohmann::json> type_info(const std::string & /*type_name*/) override {
+    return std::nullopt;
+  }
+  std::shared_ptr<const nlohmann::json> service_type_info(const std::string & /*type_name*/) override {
+    return nullptr;
+  }
+  std::shared_ptr<const nlohmann::json> action_type_info(const std::string & /*type_name*/) override {
+    return nullptr;
+  }
+};
+
+class GenerationChangingServices final : public test_support::NullGatewayServices {
+ public:
+  TypeSchemaProvider * type_schemas() override {
+    return &schemas_;
+  }
+
+  const ThreadSafeEntityCache & entity_cache() const override {
+    if (on_build_ && --reads_until_build_ == 0) {
+      // Disarm before calling, so a second request can read the cache too.
+      auto callback = std::exchange(on_build_, {});
+      callback();
+    }
+    return cache;
+  }
+
+  PluginManager * plugin_manager() override {
+    if (on_capabilities_) {
+      auto callback = std::exchange(on_capabilities_, {});
+      callback();
+    }
+    return plugins;
+  }
+
+  // Change the graph after hierarchy validation and the first capability
+  // read, before the resource paths are built.
+  void on_capability_lookup(std::function<void()> callback) {
+    on_capabilities_ = std::move(callback);
+  }
+
+  // A scoped document first reads the cache for its key, then for hierarchy
+  // validation. Change the graph on that second read, with no timing sleeps.
+  void on_document_build(std::function<void()> callback) {
+    reads_until_build_ = 2;
+    on_build_ = std::move(callback);
+  }
+
+  ThreadSafeEntityCache cache;
+  PluginManager * plugins{nullptr};
+
+ private:
+  EmptySchemaProvider schemas_;
+  mutable unsigned int reads_until_build_{0};
+  mutable std::function<void()> on_build_;
+  std::function<void()> on_capabilities_;
+};
+
 }  // namespace
 
 // =============================================================================
@@ -127,10 +195,9 @@ class CapabilityGeneratorTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    node_ = std::make_shared<GatewayNode>();
-
-    // Wait briefly for node initialization
-    std::this_thread::sleep_for(100ms);
+    rclcpp::NodeOptions options;
+    options.append_parameter_override("server.port", 0);
+    node_ = std::make_shared<GatewayNode>(options);
 
     CorsConfig cors_config;
     AuthConfig auth_config;
@@ -142,9 +209,9 @@ class CapabilityGeneratorTest : public ::testing::Test {
     route_registry_ = std::make_unique<RouteRegistry>();
     populate_test_routes(*route_registry_);
 
-    generator_ = std::make_unique<CapabilityGenerator>(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                                                       node_->get_parameter("server.host").as_string(),
-                                                       node_->get_parameter("server.port").as_int());
+    generator_ =
+        std::make_unique<CapabilityGenerator>(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                              node_->get_parameter("server.host").as_string(), node_->bound_port());
   }
 
   void TearDown() override {
@@ -377,6 +444,41 @@ TEST_F(CapabilityGeneratorTest, EntityDocumentOffersNoCollectionWithoutARoute) {
                               "/logs", "/bulk-data", "/triggers", "/cyclic-subscriptions"}) {
     EXPECT_TRUE(result->at("paths").contains(entity_path + served)) << served;
   }
+}
+
+// A collection a plugin registered for some entities only is offered in the
+// /docs of those entities and left out of the others'. A plugin collection no
+// entity registered is kept, as any plugin route.
+TEST_F(CapabilityGeneratorTest, EntityDocumentOffersAPerEntityPluginCollectionOnlyWhereRegistered) {
+  const std::string component_id = first_component_id(*node_);
+  ASSERT_FALSE(component_id.empty()) << "no component discovered - the assertions below would prove nothing";
+  const std::string entity_path = "/components/" + component_id;
+  const std::string vendor_path = entity_path + "/x-vendor-diag";
+  seed_get_no_summary(*route_registry_, "/components/{component_id}/x-vendor-diag", "Vendor");
+  auto * plugin_ctx = node_->get_plugin_manager()->get_context();
+  ASSERT_NE(plugin_ctx, nullptr);
+  // A registration does not change the entity cache generation the document
+  // cache is keyed on (a plugin registers while discovery runs), so each step
+  // asks a new generator.
+  const auto fresh_document = [this, &entity_path]() {
+    CapabilityGenerator generator(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                  node_->get_parameter("server.host").as_string(), node_->bound_port());
+    return generator.generate(entity_path);
+  };
+
+  auto unregistered = fresh_document();
+  ASSERT_TRUE(unregistered.has_value());
+  EXPECT_TRUE(unregistered->at("paths").contains(vendor_path)) << "a plugin route no entity registered is kept";
+
+  plugin_ctx->register_entity_capability(SovdEntityType::COMPONENT, component_id + "_other", "x-vendor-diag");
+  auto elsewhere = fresh_document();
+  ASSERT_TRUE(elsewhere.has_value());
+  EXPECT_FALSE(elsewhere->at("paths").contains(vendor_path)) << "registered for another component only";
+
+  plugin_ctx->register_entity_capability(SovdEntityType::COMPONENT, component_id, "x-vendor-diag");
+  auto own = fresh_document();
+  ASSERT_TRUE(own.has_value());
+  EXPECT_TRUE(own->at("paths").contains(vendor_path)) << "registered for this component too";
 }
 
 // data-categories and data-groups are registered with `.only_status(501, ...)`,
@@ -760,8 +862,7 @@ TEST_F(CapabilityGeneratorTest, ByteBudgetEvictsBeforeTheEntryCountWould) {
   openapi::DocsCacheBounds bounds;
   bounds.max_bytes = first->size() + 64;
   CapabilityGenerator bounded(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                              node_->get_parameter("server.host").as_string(),
-                              node_->get_parameter("server.port").as_int(), bounds);
+                              node_->get_parameter("server.host").as_string(), node_->bound_port(), bounds);
 
   ASSERT_TRUE(bounded.generate_serialized("/areas").has_value());
   ASSERT_EQ(bounded.cache_entry_count(), 1u);
@@ -778,8 +879,7 @@ TEST_F(CapabilityGeneratorTest, DocumentLargerThanTheBudgetIsServedUncached) {
   openapi::DocsCacheBounds bounds;
   bounds.max_bytes = 16;
   CapabilityGenerator bounded(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                              node_->get_parameter("server.host").as_string(),
-                              node_->get_parameter("server.port").as_int(), bounds);
+                              node_->get_parameter("server.host").as_string(), node_->bound_port(), bounds);
 
   auto document = bounded.generate_serialized("/areas");
   ASSERT_TRUE(document.has_value());
@@ -793,8 +893,7 @@ TEST_F(CapabilityGeneratorTest, EntryCountEvictsWhenTheByteBudgetIsSlack) {
   openapi::DocsCacheBounds bounds;
   bounds.max_entries = 2;
   CapabilityGenerator bounded(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                              node_->get_parameter("server.host").as_string(),
-                              node_->get_parameter("server.port").as_int(), bounds);
+                              node_->get_parameter("server.host").as_string(), node_->bound_port(), bounds);
 
   ASSERT_TRUE(bounded.generate_serialized("/areas").has_value());
   ASSERT_TRUE(bounded.generate_serialized("/apps").has_value());
@@ -818,6 +917,178 @@ TEST_F(CapabilityGeneratorTest, SerializedAndParsedFormsAgree) {
 // =============================================================================
 // Cache invalidation - verify generation-based key prevents stale results
 // =============================================================================
+
+TEST(CapabilityGeneratorCacheRaceTest, DataDocumentUsesOneEntityGeneration) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.topics.publishes = {"/old_reading"};
+  services.cache.update_apps({app});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  services.on_capability_lookup([&]() {
+    app.topics.publishes = {"/new_reading"};
+    services.cache.update_apps({app});
+  });
+
+  const auto old_document = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(old_document.has_value());
+  EXPECT_TRUE(old_document->at("paths").contains("/apps/sensor/data//old_reading"));
+  EXPECT_FALSE(old_document->at("paths").contains("/apps/sensor/data//new_reading"));
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+
+  const auto new_document = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(new_document.has_value());
+  EXPECT_FALSE(new_document->at("paths").contains("/apps/sensor/data//old_reading"));
+  EXPECT_TRUE(new_document->at("paths").contains("/apps/sensor/data//new_reading"));
+  EXPECT_EQ(generator.cache_entry_count(), 1u);
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, OperationDocumentUsesValidatedHierarchy) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.component_id = "old_host";
+  app.services = {{"old_op", "/sensor/old_op", "std_srvs/srv/Trigger", std::nullopt}};
+  Component old_host;
+  old_host.id = "old_host";
+  Component new_host;
+  new_host.id = "new_host";
+  services.cache.update_all({}, {old_host, new_host}, {app}, {});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  seed_get_no_summary(routes, "/components/{component_id}/apps/{app_id}/operations", "Operations");
+  seed_get_no_summary(routes, "/components/{component_id}/apps/{app_id}/operations/{operation_id}", "Operations");
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  services.on_capability_lookup([&]() {
+    // In the new generation, the app no longer belongs to the requested
+    // component and exposes a different service. Neither may leak into the
+    // document validated against the old hierarchy.
+    app.component_id = "new_host";
+    app.services = {{"new_op", "/sensor/new_op", "std_srvs/srv/Trigger", std::nullopt}};
+    services.cache.update_apps({app});
+  });
+
+  const std::string old_path = "/components/old_host/apps/sensor/operations";
+  const auto old_document = generator.generate(old_path);
+  ASSERT_TRUE(old_document.has_value());
+  EXPECT_TRUE(old_document->at("paths").contains(old_path + "/old_op"));
+  EXPECT_FALSE(old_document->at("paths").contains(old_path + "/new_op"));
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+  EXPECT_FALSE(generator.generate(old_path).has_value());
+  const std::string new_path = "/components/new_host/apps/sensor/operations";
+  const auto new_document = generator.generate(new_path);
+  ASSERT_TRUE(new_document.has_value());
+  EXPECT_TRUE(new_document->at("paths").contains(new_path + "/new_op"));
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, PluginCapabilityUsesTheSameEntitySnapshot) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  services.cache.update_apps({app});
+  CorePluginContext plugin_context(&services, {});
+  PluginManager plugins;
+  plugins.set_context(plugin_context);
+  services.plugins = &plugins;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  plugin_context.register_entity_capability("sensor", "x-vendor-diag");
+#pragma GCC diagnostic pop
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  seed_get_no_summary(routes, "/apps/{app_id}/x-vendor-diag", "Vendor");
+  CapabilityGenerator generator(ctx, &plugins, &routes, "localhost", 8080);
+
+  services.on_capability_lookup([&]() {
+    // The id-only capability was unambiguous when the document started.
+    // Another entity now holds the same id, so new documents must omit it.
+    Component component;
+    component.id = "sensor";
+    services.cache.update_components({component});
+  });
+
+  const auto old_document = generator.generate("/apps/sensor");
+  ASSERT_TRUE(old_document.has_value());
+  EXPECT_TRUE(old_document->at("paths").contains("/apps/sensor/x-vendor-diag"));
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+  const auto new_document = generator.generate("/apps/sensor");
+  ASSERT_TRUE(new_document.has_value());
+  EXPECT_FALSE(new_document->at("paths").contains("/apps/sensor/x-vendor-diag"));
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, GenerationChangeDuringBuildSkipsInsertion) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.name = "Sensor";
+  services.cache.update_apps({app});
+  const auto generation = services.cache.generation();
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  services.on_document_build([&]() {
+    app.name = "Updated sensor";
+    services.cache.update_apps({app});
+  });
+
+  // No newer /docs request has invalidated the document cache yet, but the
+  // entity generation has already advanced before this request stores.
+  auto stale = generator.generate_serialized("/apps/sensor");
+  ASSERT_TRUE(stale.has_value());
+  ASSERT_GT(services.cache.generation(), generation);
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+  EXPECT_EQ(generator.cache_byte_size(), 0u);
+
+  // With no change during the next request, normal caching resumes.
+  auto current = generator.generate_serialized("/apps/sensor");
+  ASSERT_TRUE(current.has_value());
+  EXPECT_EQ(generator.cache_entry_count(), 1u);
+  EXPECT_EQ(generator.generate_serialized("/apps/sensor"), current);
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, LateInsertionCannotEvictNewerDocument) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.name = "Sensor";
+  services.cache.update_apps({app});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  DocsCacheBounds bounds;
+  bounds.max_entries = 1;
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080, bounds);
+
+  std::optional<std::string> current;
+  services.on_document_build([&]() {
+    app.name = "Updated sensor";
+    services.cache.update_apps({app});
+
+    // A second request completes under the newer generation before the
+    // first request resumes. Give it a separate thread (as HTTP would), but
+    // join it here so the interleaving is deterministic.
+    std::thread newer([&]() {
+      current = generator.generate_serialized("/areas");
+    });
+    newer.join();
+  });
+
+  ASSERT_TRUE(generator.generate_serialized("/apps/sensor").has_value());
+  ASSERT_TRUE(current.has_value());
+  const auto key = std::to_string(services.cache.generation()) + ":/areas";
+  EXPECT_EQ(generator.cache_entry_count(), 1u);
+  EXPECT_EQ(generator.cache_byte_size(), key.size() + current->size());
+  EXPECT_EQ(generator.generate_serialized("/areas"), current);
+}
 
 TEST_F(CapabilityGeneratorTest, DifferentGenerationsProduceDifferentCacheKeys) {
   // First generate should work and be cacheable

@@ -20,20 +20,33 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/auth/auth_environment.hpp"
+#include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
 #include "ros2_medkit_gateway/core/builtin_samplers.hpp"
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
 #include "ros2_medkit_gateway/core/discovery/merge_types.hpp"
 #include "ros2_medkit_gateway/core/discovery/refresh_debounce.hpp"
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
+#include "ros2_medkit_gateway/core/faults/sqlite_entity_freeze_frame_store.hpp"
+#include "ros2_medkit_gateway/core/logs/log_scope.hpp"
+#include "ros2_medkit_gateway/core/net/bind_address.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_entities.hpp"
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/core/thread_pool_config.hpp"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
 #include "ros2_medkit_gateway/param_utils.hpp"
@@ -47,7 +60,65 @@ using namespace std::chrono_literals;
 
 namespace ros2_medkit_gateway {
 
-GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medkit_gateway", options) {
+namespace {
+
+/// The `<resource>.enabled` parameters, read once at start.
+ResourceSwitches read_resource_switches(const rclcpp::Node & node) {
+  ResourceSwitches switches;
+  for (const auto & resource_switch : ResourceSwitches::kSwitches) {
+    if (!node.get_parameter(std::string(resource_switch.param) + ".enabled").as_bool()) {
+      switches.turn_off(resource_switch.name);
+    }
+  }
+  return switches;
+}
+
+// Parameter overrides by name, read without declaring the parameter. The map
+// merges the params file, `-p` arguments and programmatic overrides.
+using ParameterOverrides = std::map<std::string, rclcpp::ParameterValue>;
+
+std::string override_string(const ParameterOverrides & overrides, const std::string & name) {
+  const auto found = overrides.find(name);
+  if (found == overrides.end()) {
+    return std::string();
+  }
+  if (found->second.get_type() != rclcpp::ParameterType::PARAMETER_STRING) {
+    throw std::invalid_argument(name + " must be a string");
+  }
+  return found->second.get<std::string>();
+}
+
+std::vector<std::string> override_string_array(const ParameterOverrides & overrides, const std::string & name) {
+  const auto found = overrides.find(name);
+  if (found == overrides.end()) {
+    return {};
+  }
+  if (found->second.get_type() != rclcpp::ParameterType::PARAMETER_STRING_ARRAY) {
+    throw std::invalid_argument(name + " must be a list of strings");
+  }
+  return found->second.get<std::vector<std::string>>();
+}
+
+// Runs before the Node base class is built. Both options make rclcpp declare the overrides, secrets
+// and plugin config included, with their values, and publish them on /parameter_events.
+const rclcpp::NodeOptions & checked_node_options(const rclcpp::NodeOptions & options) {
+  if (options.automatically_declare_parameters_from_overrides()) {
+    throw std::invalid_argument(
+        "GatewayNode: NodeOptions::automatically_declare_parameters_from_overrides must be false: "
+        "it would serve secrets and plugin config as parameters");
+  }
+  if (options.allow_undeclared_parameters()) {
+    throw std::invalid_argument(
+        "GatewayNode: NodeOptions::allow_undeclared_parameters must be false: "
+        "it would serve secrets and plugin config as parameters");
+  }
+  return options;
+}
+
+}  // namespace
+
+GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
+  : Node("ros2_medkit_gateway", checked_node_options(options)) {
   log::set_sink(std::make_shared<Ros2LogSink>());
   RCLCPP_INFO(get_logger(), "Initializing ROS 2 Medkit Gateway...");
 
@@ -91,6 +162,18 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   // recovers workers quickly while retaining connection reuse for legitimate
   // clients. Clamped to [1, 3600] on read (see clamp_keep_alive_timeout).
   declare_parameter("server.keep_alive_timeout_sec", 2);
+  {
+    // Refused outside the range: the gateway does not start.
+    rcl_interfaces::msg::ParameterDescriptor desc;
+    desc.description =
+        "Longest wait (s) for closing connections of an earlier process to release the bind address; 0 = none";
+    rcl_interfaces::msg::IntegerRange range;
+    range.from_value = 0;
+    range.to_value = 300;
+    range.step = 1;
+    desc.integer_range.push_back(range);
+    declare_parameter("server.bind_wait_sec", 70, desc);
+  }
   // Safety-backstop refresh interval. Primary discovery refresh is driven
   // by rclcpp graph events; this only controls the periodic forced
   // refresh used when a graph event would otherwise be missed.
@@ -114,11 +197,10 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   declare_parameter("sse.max_clients", 2);
   declare_parameter("sse.max_subscriptions", 100);  // Maximum active cyclic subscriptions across all entities
   declare_parameter("sse.max_duration_sec", 3600);  // Maximum subscription duration in seconds (1 hour default)
-  // Comment interval on an idle SSE stream. It is also how long the server
-  // takes to notice a client has gone, because a closed socket is discovered
-  // on the next write - which on an aggregating gateway is how long a relay
-  // keeps a slot on a peer after nobody is watching. Shorten it behind a proxy
-  // that drops idle connections sooner than 30 s.
+  // Comment interval on an idle fault stream. Transport disconnects are
+  // checked separately; a TLS close_notify alone may still go undetected
+  // until a later write fails.
+  // Shorten it behind a proxy that drops idle connections sooner than 30 s.
   declare_parameter("sse.keepalive_interval_sec", 30);
 
   // Log management parameters
@@ -162,22 +244,73 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   declare_parameter("server.tls.key_file", "");
   declare_parameter("server.tls.ca_file", "");
   declare_parameter("server.tls.min_version", "1.2");
-  // TODO(future): Add mutual_tls parameter when implemented
-  // declare_parameter("server.tls.mutual_tls", false);
+  declare_parameter("server.tls.require_client_cert", false);
 
   // Authentication parameters (REQ_INTEROP_086, REQ_INTEROP_087)
   declare_parameter("auth.enabled", false);
-  declare_parameter("auth.jwt_secret", "");
+  // Opt-out of protected mode: without authentication the gateway binds only a loopback address.
+  declare_parameter("server.allow_unauthenticated_remote", false);
   declare_parameter("auth.jwt_public_key", "");
   declare_parameter("auth.jwt_algorithm", "HS256");
   declare_parameter("auth.token_expiry_seconds", 3600);
   declare_parameter("auth.refresh_token_expiry_seconds", 86400);
+  {
+    // Refused outside the range: the gateway does not start.
+    rcl_interfaces::msg::ParameterDescriptor desc;
+    desc.description =
+        "Login refresh records kept per client, revoked ones included. A login at the cap drops the client's oldest "
+        "unrevoked one; when revoked ones fill it, the login answers 429. Revocations of tokens without a login record "
+        "here have a count of their own at the same cap; when it is full, a revocation answers 503.";
+    rcl_interfaces::msg::IntegerRange range;
+    range.from_value = AuthConfig::kMinRefreshTokensPerClient;
+    range.to_value = AuthConfig::kMaxRefreshTokensPerClient;
+    range.step = 1;
+    desc.integer_range.push_back(range);
+    declare_parameter("auth.max_refresh_tokens_per_client", 100, desc);
+  }
   declare_parameter("auth.require_auth_for", "write");
   declare_parameter("auth.issuer", "ros2_medkit_gateway");
-  declare_parameter("auth.clients", std::vector<std::string>{});
+  declare_parameter("auth.public_routes", std::vector<std::string>{});
+
+  rcl_interfaces::msg::ParameterDescriptor audit_parameters;
+  audit_parameters.read_only = true;
+  declare_parameter("audit.enabled", false, audit_parameters);
+  declare_parameter("audit.record_for", "write", audit_parameters);
+  declare_parameter("audit.exclude_paths", std::vector<std::string>{}, audit_parameters);
+
+  // The three parameters that carry secrets are never declared with their
+  // value: the parameter services serve it to every participant on the domain.
+  // Their values are taken from the overrides, handed to their consumers below,
+  // and the parameters are declared with a sentinel and `ignore_override`.
+  const auto auth_env = resolve_auth_environment_from_process();
+  const auto & secret_overrides = get_node_parameters_interface()->get_parameter_overrides();
+  const std::string configured_jwt_secret = override_string(secret_overrides, "auth.jwt_secret");
+  const std::vector<std::string> configured_clients = override_string_array(secret_overrides, "auth.clients");
+  const std::string configured_peer_auth_header = override_string(secret_overrides, "aggregation.peer_auth_header");
+  {
+    const rcl_interfaces::msg::ParameterDescriptor plain;
+    std::string secret_shown;
+    if (!auth_env.jwt_secret.empty()) {
+      secret_shown = kSecretShownFromJwtSecretVariable;
+    } else if (!configured_jwt_secret.empty()) {
+      secret_shown = kSecretShownSetAtStart;
+    }
+    declare_parameter("auth.jwt_secret", secret_shown, plain, /*ignore_override=*/true);
+    const std::vector<std::string> clients_shown =
+        auth_env.clients_given ? redact_client_entries(auth_env.clients, kSecretShownFromClientsVariable)
+                               : redact_client_entries(configured_clients, kSecretShownSetAtStart);
+    declare_parameter("auth.clients", clients_shown, plain, /*ignore_override=*/true);
+    declare_parameter("aggregation.peer_auth_header",
+                      configured_peer_auth_header.empty() ? std::string() : std::string(kSecretShownSetAtStart), plain,
+                      /*ignore_override=*/true);
+  }
 
   // OpenAPI documentation endpoints
   declare_parameter("docs.enabled", true);
+  // One switch per resource. Defaults: what the gateway serves today.
+  for (const auto & resource_switch : ResourceSwitches::kSwitches) {
+    declare_parameter(std::string(resource_switch.param) + ".enabled", true);
+  }
 
   // Rate limiting parameters
   declare_parameter("rate_limiting.enabled", false);
@@ -222,6 +355,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   declare_parameter("triggers.max_triggers", 1000);
   declare_parameter("triggers.on_restart_behavior", "reset");
   declare_parameter("triggers.storage.path", "");
+  // Period of the retry that subscribes data triggers whose topic was not
+  // resolvable yet (late publisher, restored trigger). Clamped to [100, 60000] ms.
+  declare_parameter("triggers.topic_retry_interval_ms", static_cast<int64_t>(5000));
+  // How long a data trigger keeps trying to resolve its topic before it gives up
+  // with an error. Clamped to [1, 3600] s.
+  declare_parameter("triggers.topic_resolve_timeout_sec", static_cast<int64_t>(60));
 
   // Config-less threshold-rule (fault-trigger) engine parameters (issue #235).
   declare_parameter("fault_triggers.enabled", true);
@@ -233,6 +372,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
 
   // Zero-config freeze-frames for plugin-backed entities (opt-out)
   declare_parameter("entity_freeze_frame.enabled", true);
+  // SQLite file of the frames. Empty falls back to a file next to triggers.storage.path.
+  declare_parameter("entity_freeze_frame.storage.path", "");
 
   // Locking parameters
   declare_parameter("locking.enabled", true);
@@ -248,19 +389,25 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   declare_parameter("aggregation.timeout_ms", 2000);
   declare_parameter("aggregation.forward_timeout_ms", 15000);
   declare_parameter("aggregation.write_timeout_ms", 5000);
+  declare_parameter("aggregation.request_deadline_ms", 30000);
+  declare_parameter("aggregation.fetch_deadline_ms", 10000);
+  declare_parameter("aggregation.fetch_deadline_per_entity_ms", 5);
   declare_parameter("aggregation.announce", false);
   declare_parameter("aggregation.discover", false);
   declare_parameter("aggregation.mdns_service", std::string("_medkit._tcp.local"));
   declare_parameter("aggregation.mdns_name", std::string(""));  // defaults to hostname
   // Security: forward Authorization header to peers (default: false to prevent token leakage)
   declare_parameter("aggregation.forward_auth", false);
-  declare_parameter("aggregation.peer_auth_header", "");
   // Security: require TLS for all peer URLs (default: false)
   declare_parameter("aggregation.require_tls", false);
   // URL scheme for mDNS-discovered peer URLs (default: "http")
   declare_parameter("aggregation.peer_scheme", std::string("http"));
   // Maximum number of mDNS-discovered peers (prevents unbounded growth from rogue announcements)
   declare_parameter("aggregation.max_discovered_peers", 50);
+  // How many names of mDNS-discovered peers are remembered for their slot in the peer order
+  declare_parameter("aggregation.max_discovered_peer_slots", 1000);
+  // How long an mDNS-discovered peer may stay unhealthy before it is removed
+  declare_parameter("aggregation.discovered_peer_expiry_ms", 240000);
   // Static peers: parallel arrays of URLs and names.
   // Example: peer_urls=["http://localhost:8081"], peer_names=["subsystem_b"]
   declare_parameter("aggregation.peer_urls", std::vector<std::string>{""});
@@ -367,9 +514,10 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
                      .with_max_age(static_cast<int>(get_parameter("cors.max_age_seconds").as_int()))
                      .build();
 
-  // Validate port range
-  if (server_port_raw < 1024 || server_port_raw > 65535) {
-    RCLCPP_ERROR(get_logger(), "Invalid port %" PRId64 ". Must be between 1024-65535. Using default 8080.",
+  // 0 lets the kernel pick a free port at bind time.
+  if (server_port_raw != 0 && (server_port_raw < 1024 || server_port_raw > 65535)) {
+    RCLCPP_ERROR(get_logger(),
+                 "Invalid port %" PRId64 ". Must be 0 (any free port) or between 1024-65535. Using default 8080.",
                  server_port_raw);
     server_port_ = 8080;
   } else {
@@ -438,7 +586,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
                         .with_key_file(get_parameter("server.tls.key_file").as_string())
                         .with_ca_file(get_parameter("server.tls.ca_file").as_string())
                         .with_min_version(get_parameter("server.tls.min_version").as_string())
-                        // TODO(future): Add .with_mutual_tls() when implemented
+                        .with_require_client_cert(get_parameter("server.tls.require_client_cert").as_bool())
                         .build();
       // Note: HttpServerManager will log TLS configuration details
     } catch (const std::exception & e) {
@@ -453,28 +601,103 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
       throw std::runtime_error(std::string("Invalid TLS configuration: ") + e.what());
     }
   } else {
+    if (get_parameter("server.tls.require_client_cert").as_bool()) {
+      RCLCPP_FATAL(get_logger(),
+                   "server.tls.require_client_cert is true but server.tls.enabled is false: a plain-HTTP gateway "
+                   "cannot require client certificates. Refusing to start.");
+      throw std::runtime_error("server.tls.require_client_cert requires server.tls.enabled");
+    }
     RCLCPP_INFO(get_logger(), "TLS/HTTPS: disabled");
     tls_config_ = TlsConfig{};
   }
 
   // Build Authentication configuration (REQ_INTEROP_086, REQ_INTEROP_087)
-  bool auth_enabled = get_parameter("auth.enabled").as_bool();
+  //
+  // The environment is read here, in the node, so the rule holds however the
+  // gateway is started. Its secrets come from `configured_*` and `auth_env`.
+  for (const auto & notice : auth_env.notices) {
+    RCLCPP_WARN(get_logger(), "%s", notice.c_str());
+  }
+  if (auth_env.jwt_secret_empty) {
+    // A blank value is a failed interpolation; starting open under it is the
+    // outcome the variable exists to prevent.
+    RCLCPP_FATAL(get_logger(),
+                 "MEDKIT_JWT_SECRET is set but empty. Refusing to start: set it to a secret of at least 32 "
+                 "characters, unset it, or set MEDKIT_AUTH_DISABLED=1 to run without authentication.");
+    throw std::runtime_error("MEDKIT_JWT_SECRET is set but empty");
+  }
+
+  // Checked whether or not authentication is on: a typo must not silently protect a route.
+  // Blank entries are stripped; positions count the entries as written.
+  std::vector<std::string> public_routes;
+  const auto public_route_entries = get_parameter("auth.public_routes").as_string_array();
+  for (std::size_t i = 0; i < public_route_entries.size(); ++i) {
+    if (is_blank_public_route_entry(public_route_entries[i])) {
+      continue;
+    }
+    const auto parsed = parse_public_route(public_route_entries[i]);
+    if (!parsed) {
+      RCLCPP_FATAL(get_logger(), "auth.public_routes entry %zu (\"%s\") is invalid: %s. Refusing to start.", i + 1,
+                   public_route_entries[i].c_str(), parsed.error().c_str());
+      throw std::runtime_error("auth.public_routes entry " + std::to_string(i + 1) + " is invalid");
+    }
+    public_routes.push_back(public_route_entries[i]);
+  }
+
+  bool auth_enabled = auth_env.applies ? auth_env.enabled : get_parameter("auth.enabled").as_bool();
+  // The requirement level in force; "none" while authentication is off.
+  std::string effective_require_auth_for = "none";
   if (auth_enabled) {
     try {
+      const std::string require_auth_for =
+          auth_env.require_auth_for_all ? std::string("all") : get_parameter("auth.require_auth_for").as_string();
+      effective_require_auth_for = require_auth_for;
+      const bool secret_from_environment = !auth_env.jwt_secret.empty();
+      const std::string jwt_secret = secret_from_environment ? auth_env.jwt_secret : configured_jwt_secret;
+      const std::string jwt_algorithm = get_parameter("auth.jwt_algorithm").as_string();
+
+      // Under RS256 `auth.jwt_secret` is a key file path, so an environment
+      // secret has no valid reading.
+      if (secret_from_environment && string_to_algorithm(jwt_algorithm) == JwtAlgorithm::RS256) {
+        throw std::invalid_argument(
+            "MEDKIT_JWT_SECRET (environment) is set and auth.jwt_algorithm is RS256 (parameters). The variable "
+            "carries a shared secret, which is HS256; RS256 reads auth.jwt_secret as a private key file path. Set "
+            "auth.jwt_algorithm to HS256, or unset MEDKIT_JWT_SECRET and configure the RS256 key paths.");
+      }
+
+      // An empty MEDKIT_CLIENTS is a decision and starts; a list of which no
+      // entry survived leaves nobody able to log in.
+      if (auth_env.clients_given && auth_env.client_entries_seen > 0 && auth_env.clients.empty()) {
+        throw std::invalid_argument(
+            "every MEDKIT_CLIENTS entry was refused, so no client can obtain a token. The WARN lines above name "
+            "each entry by position.");
+      }
+
       AuthConfigBuilder auth_builder;
       auth_builder.with_enabled(true)
-          .with_jwt_secret(get_parameter("auth.jwt_secret").as_string())
+          .with_jwt_secret(jwt_secret)
           .with_jwt_public_key(get_parameter("auth.jwt_public_key").as_string())
-          .with_algorithm(string_to_algorithm(get_parameter("auth.jwt_algorithm").as_string()))
+          .with_algorithm(string_to_algorithm(jwt_algorithm))
           .with_token_expiry(static_cast<int>(get_parameter("auth.token_expiry_seconds").as_int()))
           .with_refresh_token_expiry(static_cast<int>(get_parameter("auth.refresh_token_expiry_seconds").as_int()))
-          .with_require_auth_for(string_to_auth_requirement(get_parameter("auth.require_auth_for").as_string()))
+          .with_max_refresh_tokens_per_client(
+              static_cast<int>(get_parameter("auth.max_refresh_tokens_per_client").as_int()))
+          .with_require_auth_for(string_to_auth_requirement(require_auth_for))
+          .with_public_routes(public_routes)
           .with_issuer(get_parameter("auth.issuer").as_string());
 
       // Parse clients from configuration
       // Format: "client_id:client_secret:role" (e.g., "admin:secret123:admin")
-      auto clients = get_parameter("auth.clients").as_string_array();
+      const auto & clients = auth_env.clients_given ? auth_env.clients : configured_clients;
+      if (clients.empty()) {
+        RCLCPP_WARN(get_logger(),
+                    "Authentication is on and no client is configured, so nothing can obtain a token. Set "
+                    "auth.clients, or MEDKIT_CLIENTS=<id>:<secret>:admin in the environment.");
+      }
+      // 1-based, counting every entry as given.
+      std::size_t client_position = 0;
       for (const auto & client_str : clients) {
+        ++client_position;
         if (client_str.empty()) {
           continue;
         }
@@ -485,38 +708,101 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
           std::string client_id = client_str.substr(0, first_colon);
           std::string client_secret = client_str.substr(first_colon + 1, last_colon - first_colon - 1);
           std::string role_str = client_str.substr(last_colon + 1);
+          // A `ros2 param dump` holds these in place of every secret; registered, anyone could log in.
+          if (is_secret_placeholder(client_secret)) {
+            throw std::invalid_argument("auth.clients entry " + std::to_string(client_position) +
+                                        " has the placeholder " + client_secret +
+                                        " as its secret, which the gateway shows in place of a secret. Set the "
+                                        "real secret; a parameter dump does not hold it");
+          }
           try {
             UserRole role = string_to_role(role_str);
             auth_builder.add_client(client_id, client_secret, role);
             RCLCPP_INFO(get_logger(), "Registered client '%s' with role '%s'", client_id.c_str(), role_str.c_str());
-          } catch (const std::exception & e) {
-            RCLCPP_WARN(get_logger(), "Invalid role '%s' for client '%s': %s", role_str.c_str(), client_id.c_str(),
-                        e.what());
+          } catch (const std::exception &) {
+            // No field of a refused entry is logged; any of them may hold a secret.
+            RCLCPP_WARN(get_logger(),
+                        "auth.clients entry %zu names an unknown role (viewer, operator, configurator or admin) and "
+                        "was dropped.",
+                        client_position);
           }
+        } else if (first_colon == std::string::npos) {
+          RCLCPP_WARN(get_logger(), "auth.clients entry %zu has no ':' and was dropped. Expected 'id:secret:role'.",
+                      client_position);
         } else {
-          RCLCPP_WARN(get_logger(), "Invalid client format: '%s'. Expected 'client_id:client_secret:role'",
-                      client_str.c_str());
+          RCLCPP_WARN(get_logger(), "auth.clients entry %zu is not 'id:secret:role' and was dropped.", client_position);
         }
       }
 
       auth_config_ = auth_builder.build();
+      for (const auto & route : public_routes) {
+        RCLCPP_WARN(get_logger(), "auth.public_routes: %s is answered without a credential", route.c_str());
+      }
       RCLCPP_INFO(get_logger(), "Authentication enabled - algorithm: %s, require_auth_for: %s",
-                  algorithm_to_string(auth_config_.jwt_algorithm).c_str(),
-                  get_parameter("auth.require_auth_for").as_string().c_str());
+                  algorithm_to_string(auth_config_.jwt_algorithm).c_str(), require_auth_for.c_str());
     } catch (const std::exception & e) {
-      // Fail closed: authentication was explicitly requested but could not be
-      // built (e.g. empty jwt_secret). Refuse to start rather than silently
-      // serving an unauthenticated API under a configuration that asked for
-      // auth.
+      // Fail closed: authentication was requested but could not be configured.
+      // The source line says which values the environment supplied, so the
+      // operator is sent to the right place.
+      const bool env_supplied_the_secret = !auth_env.jwt_secret.empty();
+      const bool env_supplied_the_clients = auth_env.clients_given;
+      std::string source = "The settings came from the parameters: auth.*.";
+      if (env_supplied_the_secret || env_supplied_the_clients) {
+        source = "The environment supplied ";
+        source += env_supplied_the_secret ? "auth.jwt_secret (MEDKIT_JWT_SECRET)" : "";
+        source += (env_supplied_the_secret && env_supplied_the_clients) ? " and " : "";
+        source += env_supplied_the_clients ? "auth.clients (MEDKIT_CLIENTS)" : "";
+        source += "; every other auth.* value came from the parameters.";
+      }
       RCLCPP_FATAL(get_logger(),
-                   "Authentication is enabled (auth.enabled=true) but the auth configuration is invalid: %s. "
-                   "Refusing to start unauthenticated - fix the auth configuration or disable auth.",
-                   e.what());
+                   "Authentication is enabled but the auth configuration is invalid: %s. %s "
+                   "Refusing to start unauthenticated.",
+                   e.what(), source.c_str());
       throw std::runtime_error(std::string("Invalid authentication configuration: ") + e.what());
     }
   } else {
     RCLCPP_INFO(get_logger(), "Authentication: disabled");
     auth_config_ = AuthConfig{};
+  }
+
+  apply_effective_auth_parameters(auth_enabled, effective_require_auth_for);
+
+  // Protected mode: a gateway that serves anonymous requests binds only a loopback
+  // address, unless the operator opts out. Decided on the posture in force, after
+  // the environment is applied. `write` and `all` count as authentication;
+  // `none` leaves every route open.
+  // Parsed, as the middleware reads it: the case of the operator's string must not matter.
+  const bool authenticated =
+      auth_enabled && string_to_auth_requirement(effective_require_auth_for) != AuthRequirement::NONE;
+  if (!authenticated && !is_loopback_bind_host(server_host_)) {
+    const bool opted_out = auth_env.auth_disabled || get_parameter("server.allow_unauthenticated_remote").as_bool();
+    if (opted_out) {
+      RCLCPP_WARN(get_logger(),
+                  "Authentication is %s and the REST API binds %s: it is reachable without authentication from "
+                  "the network (opted out of protected mode).",
+                  auth_enabled ? ("on with auth.require_auth_for " + effective_require_auth_for).c_str() : "off",
+                  server_host_.c_str());
+    } else {
+      const std::string state = auth_enabled ? "authentication is on but auth.require_auth_for is " +
+                                                   effective_require_auth_for + ", so every route is open"
+                                             : "authentication is off";
+      RCLCPP_FATAL(get_logger(),
+                   "Refusing to start: %s and server.host is %s, which is not a loopback address. Anyone who can "
+                   "reach this address controls the robot. Do one of: turn authentication on (set "
+                   "MEDKIT_JWT_SECRET, or the auth.* parameters with auth.require_auth_for write or all); bind a "
+                   "loopback address (server.host: 127.0.0.1); or accept the risk with "
+                   "server.allow_unauthenticated_remote: true (launch argument allow_unauthenticated_remote:=true, "
+                   "or MEDKIT_AUTH_DISABLED=1).",
+                   state.c_str(), server_host_.c_str());
+      throw std::runtime_error("Anonymous access and server.host '" + server_host_ + "' is not a loopback address");
+    }
+  }
+
+  if (authenticated && !tls_config_.enabled && !is_loopback_bind_host(server_host_)) {
+    RCLCPP_WARN(get_logger(),
+                "Authentication is on and the REST API binds %s without TLS: client secrets and tokens travel in "
+                "clear text. Set server.tls.enabled, or put a TLS proxy in front.",
+                server_host_.c_str());
   }
 
   // Build Rate Limiting configuration
@@ -892,12 +1178,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
     auto * manifest_mgr = discovery_mgr_->get_manifest_manager();
     if (manifest_mgr) {
       auto overrides = manifest_mgr->get_lock_overrides();
-      for (auto & [entity_id, manifest_lock] : overrides) {
+      for (auto & [entity, manifest_lock] : overrides) {
         EntityLockConfig entity_config;
         entity_config.required_scopes = manifest_lock.required_scopes;
         entity_config.breakable = manifest_lock.breakable;
         entity_config.max_expiration = manifest_lock.max_expiration;
-        lock_config.entity_overrides[entity_id] = entity_config;
+        lock_config.entity_overrides[entity] = entity_config;
       }
       if (!overrides.empty()) {
         RCLCPP_INFO(get_logger(), "Lock manager: %zu entity overrides from manifest", overrides.size());
@@ -949,6 +1235,18 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   default_script_provider_ = std::move(script_host.default_provider);
   script_mgr_ = std::move(script_host.manager);
 
+  // What this gateway does not serve: the `<resource>.enabled`
+  // switches, and each feature that is not running. One set, read by the
+  // routes, the capabilities, both documents, the samplers and the triggers.
+  // The features with a manager are added once every manager exists, below.
+  ResourceSwitches resources = read_resource_switches(*this);
+  // The engine itself starts later (init_fault_trigger_engine, once the
+  // executor exists), but whether it will run is known now: the rule
+  // make_fault_trigger_host applies is the parameter and a loaded plugin.
+  if (!get_parameter("fault_triggers.enabled").as_bool() || !plugin_mgr_ || !plugin_mgr_->has_plugins()) {
+    resources.turn_off("fault-triggers");
+  }
+
   // --- Trigger infrastructure ---
   resource_change_notifier_ = std::make_unique<ResourceChangeNotifier>([this](const std::string & msg) {
     RCLCPP_WARN(get_logger(), "ResourceChangeNotifier: %s", msg.c_str());
@@ -963,11 +1261,33 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
     trigger_config.max_triggers = get_parameter("triggers.max_triggers").as_int();
     trigger_config.on_restart_behavior = get_parameter("triggers.on_restart_behavior").as_string();
     trigger_config.storage_path = get_parameter("triggers.storage.path").as_string();
+    // Built before the trigger manager, which is why this one set is a copy:
+    // the manager's own absence is not a collection a trigger watches.
+    ResourceSwitches watched = resources;
+    turn_off_features_not_running(watched, *this);
+    trigger_config.off_collections = watched.off();
 
     // Subscribe to data topics for data triggers. The adapter is created
     // before the trigger manager because the manager takes the transport
     // by shared_ptr at construction time.
-    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(this);
+    static constexpr int64_t kMinTopicRetryMs = 100;
+    static constexpr int64_t kMaxTopicRetryMs = 60000;
+    const auto raw_retry_ms = get_parameter("triggers.topic_retry_interval_ms").as_int();
+    const auto retry_ms = std::clamp(raw_retry_ms, kMinTopicRetryMs, kMaxTopicRetryMs);
+    if (retry_ms != raw_retry_ms) {
+      RCLCPP_WARN(get_logger(), "triggers.topic_retry_interval_ms %" PRId64 " clamped to %" PRId64, raw_retry_ms,
+                  retry_ms);
+    }
+    static constexpr int64_t kMinTopicResolveSec = 1;
+    static constexpr int64_t kMaxTopicResolveSec = 3600;
+    const auto raw_resolve_sec = get_parameter("triggers.topic_resolve_timeout_sec").as_int();
+    const auto resolve_sec = std::clamp(raw_resolve_sec, kMinTopicResolveSec, kMaxTopicResolveSec);
+    if (resolve_sec != raw_resolve_sec) {
+      RCLCPP_WARN(get_logger(), "triggers.topic_resolve_timeout_sec %" PRId64 " clamped to %" PRId64, raw_resolve_sec,
+                  resolve_sec);
+    }
+    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(
+        this, std::chrono::milliseconds(retry_ms), std::chrono::seconds(resolve_sec), &callback_activity_);
     trigger_topic_transport_ = std::make_shared<ros2::Ros2TopicSubscriptionTransport>(trigger_topic_subscriber_.get());
 
     // The deferred-resolution budget must outlive at least one full discovery
@@ -984,7 +1304,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
       RCLCPP_WARN(get_logger(), "%s", message.c_str());
     };
     trigger_wiring.unresolved_timeout =
-        std::max(std::chrono::seconds(60), std::chrono::seconds(2 * refresh_interval_ms_ / 1000));
+        std::max(std::chrono::seconds(resolve_sec), std::chrono::seconds(2 * refresh_interval_ms_ / 1000));
     trigger_host_ = make_trigger_host(trigger_config, *resource_change_notifier_, *condition_registry_, trigger_wiring);
     // Persistent triggers are restored once, inside make_trigger_host. A trigger the store holds but that pass does not
     // put back stays absent until the next restart, so the count is worth having in the log of every start that asked
@@ -1001,6 +1321,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
 
     // Wire LogManager <-> TriggerManager for log_settings integration
     if (log_mgr_) {
+      // A "logs" change names the one app whose log scope holds the logger, or
+      // no entity.
+      auto owners = std::make_shared<logs::LoggerOwnerIndex>();
+      log_mgr_->set_logger_owner_fn([this, owners](const std::string & logger_name) {
+        return owners->find_owner(get_thread_safe_cache(), logger_name);
+      });
       log_mgr_->set_notifier(resource_change_notifier_.get());
     }
 
@@ -1011,19 +1337,11 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
       trigger_host_.manager->retry_unresolved_triggers();
     });
 
-    // Wire node-to-entity resolver for trigger notifications (#305).
-    // The resolver looks up node FQNs in the ThreadSafeEntityCache's node_to_app
-    // mapping (populated from linking result). Captures 'this' - the lambda is
-    // called from ROS subscription callbacks on the same node's executor.
-    auto node_resolver = [this](const std::string & ros_fqn) -> std::string {
-      return resolve_trigger_entity(thread_safe_cache_, ros_fqn);
-    };
-
     if (trigger_fault_subscriber_) {
-      trigger_fault_subscriber_->set_node_to_entity_resolver(node_resolver);
-    }
-    if (log_mgr_) {
-      log_mgr_->set_node_to_entity_resolver(node_resolver);
+      trigger_fault_subscriber_->set_fault_owner_resolver(make_fault_owner_resolver(thread_safe_cache_));
+      trigger_fault_subscriber_->set_entity_types_resolver([this](const std::string & id) {
+        return thread_safe_cache_.entity_types_of(id);
+      });
     }
 
     RCLCPP_INFO(get_logger(), "Trigger subsystem: enabled (max=%d, storage=%s)", trigger_host_.max_triggers,
@@ -1033,26 +1351,34 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   }
 
   // --- Aggregation (peer gateway federation) ---
+  // The host is built after the REST API is bound: mDNS announces the bound port.
+  std::optional<AggregationConfig> aggregation_config;
   if (get_parameter("aggregation.enabled").as_bool()) {
     AggregationConfig agg_config;
     agg_config.enabled = true;
-    // Documented range 100-600000 ms for all three budgets. A ROS parameter is
-    // int64 and `declare_parameter<int>` narrows silently, so a value above
-    // INT_MAX wraps back into the legal band and passes any check made after
-    // the narrowing - clamp on the int64 first, narrow second.
-    auto clamp_budget_ms = [this](const char * key) {
-      constexpr int64_t kMinBudgetMs = 100;
-      constexpr int64_t kMaxBudgetMs = 600000;
+    // Documented range 100-600000 ms for every budget and both deadlines, 0-1000 ms for the fetch deadline per
+    // entity. A ROS parameter is int64 and `declare_parameter<int>` narrows silently, so a value above INT_MAX
+    // wraps back into the legal band and passes any check made after the narrowing - clamp on the int64 first,
+    // narrow second.
+    auto clamp_ms = [this](const char * key, int64_t lo, int64_t hi) {
       const int64_t raw = get_parameter(key).as_int();
-      const int64_t used = std::clamp<int64_t>(raw, kMinBudgetMs, kMaxBudgetMs);
+      const int64_t used = std::clamp<int64_t>(raw, lo, hi);
       if (used != raw) {
         RCLCPP_WARN(get_logger(), "%s %" PRId64 " clamped to %" PRId64, key, raw, used);
       }
       return static_cast<int>(used);
     };
+    auto clamp_budget_ms = [&clamp_ms](const char * key) {
+      constexpr int64_t kMinBudgetMs = 100;
+      constexpr int64_t kMaxBudgetMs = 600000;
+      return clamp_ms(key, kMinBudgetMs, kMaxBudgetMs);
+    };
     agg_config.timeout_ms = clamp_budget_ms("aggregation.timeout_ms");
     agg_config.forward_timeout_ms = clamp_budget_ms("aggregation.forward_timeout_ms");
     agg_config.write_timeout_ms = clamp_budget_ms("aggregation.write_timeout_ms");
+    agg_config.request_deadline_ms = clamp_budget_ms("aggregation.request_deadline_ms");
+    agg_config.fetch_deadline_ms = clamp_budget_ms("aggregation.fetch_deadline_ms");
+    agg_config.fetch_deadline_per_entity_ms = clamp_ms("aggregation.fetch_deadline_per_entity_ms", 0, 1000);
     // A forward budget below the metadata budget inverts what the split is for:
     // the path carrying the peer's real work would be cut off before the path
     // that only reads its description. Report it rather than serve it, because
@@ -1068,7 +1394,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
     agg_config.discover = get_parameter("aggregation.discover").as_bool();
     agg_config.mdns_service = get_parameter("aggregation.mdns_service").as_string();
     agg_config.forward_auth = get_parameter("aggregation.forward_auth").as_bool();
-    agg_config.peer_auth_header = get_parameter("aggregation.peer_auth_header").as_string();
+    agg_config.peer_auth_header = configured_peer_auth_header;
     agg_config.require_tls = get_parameter("aggregation.require_tls").as_bool();
     agg_config.peer_scheme = get_parameter("aggregation.peer_scheme").as_string();
     if (agg_config.peer_scheme != "http" && agg_config.peer_scheme != "https") {
@@ -1087,6 +1413,25 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
                   max_peers_used);
     }
     agg_config.max_discovered_peers = static_cast<size_t>(max_peers_used);
+    // Documented range max_discovered_peers-100000: every listed discovered peer
+    // holds a slot. max_discovered_peers is at most 1000 here, so the range is
+    // never empty. Clamped on the int64, so a negative cannot wrap to a huge size_t.
+    constexpr int64_t kMaxDiscoveredPeerSlots = 100000;
+    const int64_t slots_raw = get_parameter("aggregation.max_discovered_peer_slots").as_int();
+    const int64_t slots_used = std::clamp<int64_t>(slots_raw, max_peers_used, kMaxDiscoveredPeerSlots);
+    if (slots_used != slots_raw) {
+      RCLCPP_WARN(get_logger(), "aggregation.max_discovered_peer_slots %" PRId64 " clamped to %" PRId64, slots_raw,
+                  slots_used);
+    }
+    agg_config.max_discovered_peer_slots = static_cast<size_t>(slots_used);
+    // Documented range 1000-86400000 ms, clamped on the int64 before narrowing.
+    const int64_t expiry_raw = get_parameter("aggregation.discovered_peer_expiry_ms").as_int();
+    const int64_t expiry_used = std::clamp<int64_t>(expiry_raw, 1000, 86400000);
+    if (expiry_used != expiry_raw) {
+      RCLCPP_WARN(get_logger(), "aggregation.discovered_peer_expiry_ms %" PRId64 " clamped to %" PRId64, expiry_raw,
+                  expiry_used);
+    }
+    agg_config.discovered_peer_expiry_ms = static_cast<int>(expiry_used);
 
     // Parse static peers from parallel arrays
     auto peer_urls = get_parameter("aggregation.peer_urls").as_string_array();
@@ -1106,18 +1451,19 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
       }
     }
 
-    aggregation_host_ =
-        std::make_unique<AggregationHost>(agg_config, server_port_, get_parameter("aggregation.mdns_name").as_string(),
-                                          log::Logger(get_logger().get_name()));
+    aggregation_config = std::move(agg_config);
   } else {
     RCLCPP_INFO(get_logger(), "Aggregation: disabled");
   }
 
   // Register built-in resource samplers
-  register_builtin_samplers(*this);
-
-  RCLCPP_INFO(get_logger(), "Registered built-in resource samplers: data, faults, configurations, logs%s",
-              update_mgr_ ? ", updates" : "");
+  const auto samplers = register_builtin_samplers(*this, resources);
+  std::string sampler_list;
+  for (const auto & name : samplers) {
+    sampler_list += (sampler_list.empty() ? "" : ", ") + name;
+  }
+  RCLCPP_INFO(get_logger(), "Registered built-in resource samplers: %s",
+              sampler_list.empty() ? "none" : sampler_list.c_str());
 
   // Register built-in SSE transport
   transport_registry_->register_transport(
@@ -1136,7 +1482,10 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   // Connect type introspection for operation schema enrichment
   discovery_mgr_->set_type_introspection(type_schemas_->introspection());
 
-  // Initial discovery
+  // Initial discovery: the local entities, so the tree has them from the
+  // first request on. Peers are not read here (peer_merge_enabled_ is still
+  // false); the first merge runs on the executor, see the end of this
+  // constructor.
   refresh_cache();
 
   // Primary refresh trigger: ROS 2 graph events.
@@ -1152,6 +1501,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   // a single atomic check per tick.
   graph_event_ = this->get_graph_event();
   graph_check_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "graph check timer");
     if (!graph_event_) {
       return;
     }
@@ -1161,7 +1511,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
     // most one refresh per `refresh_debounce_ms` (default 1000 ms) - the ROS
     // graph rarely changes faster than that in practice, and coalescing
     // bounds the per-event allocation churn (issue #442). A pending event is
-    // always serviced within refresh_debounce_ms + one 100 ms tick.
+    // serviced within refresh_debounce_ms + one 100 ms tick, plus the length of
+    // a backstop pass that runs meanwhile: both timers are in the default
+    // (mutually exclusive) callback group.
     const bool event_fired = graph_event_->check_and_clear();
     const auto now = std::chrono::steady_clock::now();
     const auto elapsed_ms =
@@ -1170,11 +1522,21 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
     const auto decision = decide_graph_refresh(event_fired, graph_dirty_.load(std::memory_order_relaxed), elapsed_ms,
                                                refresh_debounce_ms_);
     graph_dirty_.store(decision.dirty, std::memory_order_relaxed);
+    auto & tracker = discovery_mgr_->refresh_tracker();
     if (!decision.refresh) {
+      // GET /health reports the change as pending until the pass that reads it has run.
+      tracker.set_pending(decision.dirty);
       return;  // nothing pending, or still within the debounce window
     }
     last_graph_refresh_.store(now, std::memory_order_relaxed);
-    refresh_cache();
+    // A change that came in during the pass is still pending: its event waits for the next tick.
+    tracker.run_graph_pass(
+        [this] {
+          refresh_cache();
+        },
+        [this] {
+          return graph_dirty_.load(std::memory_order_relaxed) || graph_event_->check();
+        });
     // Note: orphan-trigger sweep is deliberately NOT run from the graph-event
     // path. Graph events fire on every node up/down at high frequency,
     // including the cold-start window where DDS discovery has only seen a
@@ -1192,6 +1554,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   // also the only place we sweep orphan triggers, because by this cadence
   // the entity cache is guaranteed to reflect a settled DDS view.
   backstop_timer_ = create_wall_timer(std::chrono::milliseconds(refresh_interval_ms_), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "backstop refresh timer");
     refresh_cache();
 
     // Sweep triggers whose entities disappeared from discovery
@@ -1202,11 +1565,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
 
   // Setup periodic cleanup of old action goals (every 60 seconds, remove goals older than 5 minutes)
   cleanup_timer_ = create_wall_timer(60s, [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "goal cleanup timer");
     operation_mgr_->cleanup_old_goals(std::chrono::seconds(300));
   });
 
   // Setup periodic cleanup of expired cyclic subscriptions (every 30 seconds)
   subscription_cleanup_timer_ = create_wall_timer(30s, [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "subscription cleanup timer");
     size_t removed = subscription_mgr_->cleanup_expired();
     if (removed > 0) {
       RCLCPP_DEBUG(get_logger(), "Cleaned up %zu expired cyclic subscriptions", removed);
@@ -1220,14 +1585,37 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
   rest_config.sse_keepalive_interval_sec = get_parameter("sse.keepalive_interval_sec").as_int();
   rest_config.sse_max_duration_sec = get_parameter("sse.max_duration_sec").as_int();
   rest_config.docs_enabled = get_parameter("docs.enabled").as_bool();
+  turn_off_features_not_running(resources, *this);
+  for (const auto & name : resources.off()) {
+    RCLCPP_INFO(get_logger(), "Resource '%s' is not supported: its routes answer 404", name.c_str());
+  }
+  rest_config.resources = resources;
+  rest_config.audit.enabled = get_parameter("audit.enabled").as_bool();
+  if (rest_config.audit.enabled) {
+    const auto record_for = get_parameter("audit.record_for").as_string();
+    try {
+      rest_config.audit.record_for = string_to_auth_requirement(record_for);
+    } catch (const std::invalid_argument &) {
+      throw std::invalid_argument("Invalid audit.record_for: " + record_for + ". Supported: none, write, all");
+    }
+  }
+  rest_config.audit.exclude_paths = get_parameter("audit.exclude_paths").as_string_array();
   rest_config.server_host = server_host_;
   rest_config.server_port = server_port_;
+  rest_config.bind_wait_sec = get_parameter("server.bind_wait_sec").as_int();
   fault_event_source_ = std::make_unique<Ros2FaultEventSource>(*this, build_fault_manager_events_topic(this));
   rest_config.logger_name = get_logger().get_name();
 
   rest_server_ =
       std::make_unique<RESTServer>(*this, std::make_shared<Ros2LifecycleStateReader>(this), server_host_, server_port_,
                                    cors_config_, auth_config_, rate_limit_config_, rest_config, tls_config_);
+  bind_rest_server();
+
+  if (aggregation_config) {
+    aggregation_host_ = std::make_unique<AggregationHost>(*aggregation_config, bound_port(),
+                                                          get_parameter("aggregation.mdns_name").as_string(),
+                                                          log::Logger(get_logger().get_name()));
+  }
 
   // Wire trigger handlers into REST server
   if (trigger_host_.manager) {
@@ -1239,20 +1627,61 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options) : Node("ros2_medki
     rest_server_->set_aggregation_manager(&aggregation_host_->manager());
   }
 
+  // Sweep expired refresh records every 5 minutes. Logins and refreshes also sweep; this covers a quiet gateway.
+  if (rest_server_->auth_manager() != nullptr) {
+    refresh_token_cleanup_timer_ = create_wall_timer(std::chrono::minutes(5), [this]() {
+      const CallbackActivity::Scope activity(callback_activity_, "refresh token cleanup timer");
+      size_t removed = rest_server_->auth_manager()->cleanup_expired_tokens();
+      if (removed > 0) {
+        RCLCPP_DEBUG(get_logger(), "Cleaned up %zu expired refresh token records", removed);
+      }
+    });
+  }
+
   start_rest_server();
 
   std::string protocol = tls_config_.enabled ? "HTTPS" : "HTTP";
   RCLCPP_INFO(get_logger(), "ROS 2 Medkit Gateway ready on %s://%s:%d", protocol.c_str(), server_host_.c_str(),
-              server_port_);
+              bound_port());
 
   // One-shot discovery summary a few seconds after startup. The delay lets DDS
   // discovery settle so the counts (and any empty-graph warning) reflect a
   // converged view rather than the cold-start moment.
   startup_summary_timer_ = create_wall_timer(std::chrono::seconds(5), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "startup summary timer");
     startup_summary_timer_->cancel();
     startup_summary_timer_.reset();
     log_startup_summary();
   });
+
+  // Peers are read by the refreshes the executor runs, never by this
+  // constructor: main keeps SIGINT and SIGTERM blocked until startup is done,
+  // so a peer fetch run here held a shutdown requested meanwhile for as long as
+  // the slowest peer took to read. The first merge is a one-shot timer that
+  // fires as soon as the executor spins; peer entities follow the local ones
+  // once it has read every peer.
+  if (aggregation_host_) {
+    peer_merge_enabled_.store(true);
+    first_peer_merge_timer_ = create_wall_timer(std::chrono::milliseconds(0), [this](rclcpp::TimerBase & timer) {
+      const CallbackActivity::Scope activity(callback_activity_, "first peer merge timer");
+      timer.cancel();
+      refresh_cache();
+    });
+  }
+
+  // SIGINT or SIGTERM shuts the context down from rclcpp's signal thread while
+  // the executor may be inside a refresh, and ~GatewayNode runs only after that
+  // refresh returns. A refresh reading peers asks each one for every entity in
+  // turn, so it would keep calling peers for as long as that takes. Shutting
+  // aggregation down here stops it at its next peer call. MUST stay the last
+  // statement of this constructor: the callback captures `this`, and only the
+  // destructor deregisters it, which does not run if the constructor throws.
+  if (aggregation_host_) {
+    aggregation_shutdown_context_ = get_node_base_interface()->get_context();
+    aggregation_pre_shutdown_ = aggregation_shutdown_context_->add_pre_shutdown_callback([this] {
+      aggregation_host_->shutdown();
+    });
+  }
 }
 
 size_t GatewayNode::count_peer_nodes(const std::vector<std::pair<std::string, std::string>> & nodes_and_namespaces,
@@ -1292,6 +1721,38 @@ std::string GatewayNode::connectable_host(const std::string & bind_host) {
   return bind_host;
 }
 
+void GatewayNode::apply_effective_auth_parameters(bool auth_enabled, const std::string & require_auth_for) {
+  // The environment can decide the posture, so the two parameters are written
+  // back to what is enforced. No secret is written back: the secret parameters
+  // carry sentinels from their declaration.
+  const std::vector<rclcpp::Parameter> effective = {rclcpp::Parameter("auth.enabled", auth_enabled),
+                                                    rclcpp::Parameter("auth.require_auth_for", require_auth_for)};
+  for (const auto & parameter : effective) {
+    // One at a time, so a rejected parameter names itself.
+    const auto result = set_parameter(parameter);
+    if (!result.successful) {
+      RCLCPP_WARN(get_logger(), "Could not write back %s: %s", parameter.get_name().c_str(), result.reason.c_str());
+    }
+  }
+
+  // Registered after the write-back, its only writer. The auth and server.tls
+  // configuration is consumed once at construction, so a later set would report
+  // a change nobody applied.
+  auth_parameter_guard_ = add_on_set_parameters_callback([](const std::vector<rclcpp::Parameter> & parameters) {
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = true;
+    for (const auto & parameter : parameters) {
+      const std::string & name = parameter.get_name();
+      if (name.rfind("auth.", 0) == 0 || name.rfind("server.tls.", 0) == 0 || name == "aggregation.peer_auth_header") {
+        result.successful = false;
+        result.reason = name + " is read at start; restart the gateway with the new configuration";
+        return result;
+      }
+    }
+    return result;
+  });
+}
+
 void GatewayNode::log_startup_summary() {
   size_t topic_count = 0;
   size_t peer_node_count = 0;
@@ -1312,7 +1773,7 @@ void GatewayNode::log_startup_summary() {
                               thread_safe_cache_.get_apps().size() + thread_safe_cache_.get_functions().size();
 
   const std::string protocol = tls_config_.enabled ? "https" : "http";
-  const std::string url = protocol + "://" + connectable_host(server_host_) + ":" + std::to_string(server_port_);
+  const std::string url = protocol + "://" + connectable_host(server_host_) + ":" + std::to_string(bound_port());
 
   RCLCPP_INFO(get_logger(),
               "Discovery summary: %zu peer node(s), %zu topic(s), %zu medkit entit%s. REST API: %s  Try: curl "
@@ -1334,6 +1795,12 @@ void GatewayNode::log_startup_summary() {
 
 GatewayNode::~GatewayNode() {
   RCLCPP_INFO(get_logger(), "Shutting down ROS 2 Medkit Gateway...");
+  // Deregister first: the callback captures `this`. The context takes the
+  // mutex it runs the callbacks under, so this waits for one in flight, and
+  // the shutdown below is then a no-op when the callback already ran.
+  if (aggregation_shutdown_context_) {
+    aggregation_shutdown_context_->remove_pre_shutdown_callback(aggregation_pre_shutdown_);
+  }
   // 0. Stop the lock reaper: it removes subscriptions through the transports shut down below.
   if (lock_reaper_) {
     lock_reaper_->stop();
@@ -1382,10 +1849,12 @@ GatewayNode::~GatewayNode() {
   // 5b. Stop the fault-trigger evaluation loop BEFORE plugin/fault shutdown:
   //     it resolves into plugin routes and the FaultManager, neither of which
   //     may be used once shutdown_all() has run.
+  fault_trigger_engine_.store(nullptr, std::memory_order_release);
   fault_trigger_host_.reset();
   // 6. Drop the entity freeze-frame capture BEFORE plugin shutdown: its
   //    capture thread (joined here) resolves into plugin DataProviders and
   //    routes, which must not be reachable once shutdown_all() has run.
+  entity_freeze_frame_capture_ptr_.store(nullptr, std::memory_order_release);
   entity_freeze_frame_capture_.reset();
   //    Shutdown plugins
   if (plugin_mgr_) {
@@ -1424,6 +1893,10 @@ GatewayNode::~GatewayNode() {
     startup_summary_timer_->cancel();
     startup_summary_timer_.reset();
   }
+  if (first_peer_merge_timer_) {
+    first_peer_merge_timer_->cancel();
+    first_peer_merge_timer_.reset();
+  }
   graph_event_.reset();
   // 10. Normal member destruction (managers safe - all transports stopped)
 }
@@ -1445,6 +1918,12 @@ void GatewayNode::set_topic_data_provider(std::shared_ptr<TopicDataProvider> pro
     topic_transport_->set_data_provider(topic_data_provider_.get());
   }
   if (discovery_mgr_) {
+    // The introspection copy is a plain pointer read by refresh passes, and a
+    // pass can run on an HTTP worker (a plugin route calling
+    // notify_entities_changed()) while main attaches the provider. Passes hold
+    // refresh_mutex_, so writing under it orders the two and keeps one pass
+    // from seeing two different providers.
+    std::lock_guard<std::recursive_mutex> refresh_lock(refresh_mutex_);
     discovery_mgr_->set_topic_data_provider(topic_data_provider_.get());
   }
   if (topic_data_provider_) {
@@ -1504,28 +1983,47 @@ void GatewayNode::init_entity_freeze_frame_capture(ros2_common::Ros2Subscription
   if (!get_parameter("entity_freeze_frame.enabled").as_bool() || !plugin_mgr_ || !plugin_mgr_->has_plugins()) {
     return;
   }
+  auto frame_store = open_entity_freeze_frame_store();
   entity_freeze_frame_capture_ = std::make_unique<EntityFreezeFrameCapture>(
       this, exec,
-      [this](const std::string & entity_id) {
-        return plugin_mgr_ ? plugin_mgr_->get_data_provider_for_entity(entity_id) : nullptr;
+      // The entity is a fault's reporting source, a bare id: a plugin entity
+      // reports under its own id, and one id names one of a plugin's entities,
+      // so it is the plugin's App with that id, else its Component.
+      [this](const std::string & source) -> DataProvider * {
+        if (!plugin_mgr_) {
+          return nullptr;
+        }
+        auto * provider = plugin_mgr_->get_data_provider_for_entity(SovdEntityType::APP, source);
+        return provider != nullptr ? provider
+                                   : plugin_mgr_->get_data_provider_for_entity(SovdEntityType::COMPONENT, source);
       },
       // Plugins without a DataProvider (the commercial PLC bridges) serve live
-      // values only through their own x-plc-data route - dispatch it in-process
-      // as the capture fallback.
-      [this](const std::string & entity_id) -> std::optional<nlohmann::json> {
-        return plugin_mgr_ ? plugin_mgr_->fetch_entity_data_via_route(entity_id) : std::nullopt;
+      // values only through their own x-plc-data route - an App's - dispatch it
+      // in-process as the capture fallback.
+      [this](const std::string & source) -> std::optional<nlohmann::json> {
+        return plugin_mgr_ ? plugin_mgr_->fetch_entity_data_via_route(SovdEntityType::APP, source) : std::nullopt;
       },
       256,  // retained-frame bound (constructor default)
       // Plugins start polling - and reporting - while this object is still
       // being wired, and a device that is in fault when the box boots confirms
       // immediately, to nobody. The capture asks for those on its own thread,
       // which it joins on destruction; should_abort lets that join interrupt
-      // the service wait.
-      [this](const std::function<bool()> & should_abort) {
-        std::vector<EntityFreezeFrameCapture::StandingFault> standing;
+      // the service wait. One list of every status, muted faults included,
+      // also judges the frames reloaded from the store. Nullopt on every give-up
+      // path, so the capture retries; the reason is a WARN once, then DEBUG.
+      [this, reason_logged = std::make_shared<bool>(false)](const std::function<bool()> & should_abort)
+          -> std::optional<std::vector<EntityFreezeFrameCapture::StandingFault>> {
+        const auto give_up = [this, &reason_logged](const std::string & reason) {
+          if (*reason_logged) {
+            RCLCPP_DEBUG(get_logger(), "Standing-fault freeze-frame list not read: %s", reason.c_str());
+          } else {
+            *reason_logged = true;
+            RCLCPP_WARN(get_logger(), "Standing-fault freeze-frame list not read: %s", reason.c_str());
+          }
+          return std::nullopt;
+        };
         if (!fault_service_transport_) {
-          RCLCPP_WARN(get_logger(), "Standing-fault freeze-frame catch-up skipped: fault transport not initialised");
-          return standing;
+          return give_up("fault transport not initialised");
         }
         // One deadline for the whole wait, polled in slices so shutdown can
         // abort it (wait_for_services itself shares the slice across clients).
@@ -1536,7 +2034,7 @@ void GatewayNode::init_entity_freeze_frame_capture(ros2_common::Ros2Subscription
           // After rclcpp::shutdown() every wait returns at once, so the loop would spin.
           if (!rclcpp::ok(context)) {
             RCLCPP_INFO(get_logger(), "Standing-fault freeze-frame catch-up skipped: rclcpp is shutting down");
-            return standing;
+            return std::nullopt;
           }
           const std::chrono::duration<double> remaining = deadline - std::chrono::steady_clock::now();
           if (remaining <= std::chrono::duration<double>::zero()) {
@@ -1545,32 +2043,72 @@ void GatewayNode::init_entity_freeze_frame_capture(ros2_common::Ros2Subscription
           ready = fault_service_transport_->wait_for_services(std::min(std::chrono::duration<double>(0.5), remaining));
         }
         if (!ready) {
-          if (!should_abort()) {
-            RCLCPP_WARN(get_logger(),
-                        "Standing-fault freeze-frame catch-up skipped: fault services not available within 10s");
+          if (should_abort()) {
+            return std::nullopt;
           }
-          return standing;
+          return give_up("fault services not available within 10s");
         }
-        auto result = fault_service_transport_->list_faults("", false, true, false, false, false, false);
+        auto result = fault_service_transport_->list_faults("", true, true, true, true, true, false);
         if (!result.success) {
-          RCLCPP_WARN(get_logger(), "Standing-fault freeze-frame catch-up skipped: ListFaults failed: %s",
-                      result.error_message.c_str());
-          return standing;
+          return give_up("ListFaults failed: " + result.error_message);
         }
         auto parsed = EntityFreezeFrameCapture::standing_faults_from_list_reply(result.data);
         if (!parsed) {
-          RCLCPP_WARN(get_logger(), "Standing-fault freeze-frame catch-up skipped: malformed ListFaults reply");
-          return standing;
+          return give_up("malformed ListFaults reply");
         }
-        if (parsed->empty()) {
-          RCLCPP_INFO(get_logger(), "Standing-fault freeze-frame catch-up: no confirmed faults at startup");
+        const bool none_confirmed =
+            std::none_of(parsed->begin(), parsed->end(), [](const EntityFreezeFrameCapture::StandingFault & fault) {
+              return fault.status == ros2_medkit::fault_detection::fault_status::kConfirmed && !fault.muted;
+            });
+        if (none_confirmed) {
+          RCLCPP_INFO(get_logger(), "Standing-fault freeze-frame catch-up: no confirmed, unmuted faults at startup");
         }
-        return std::move(*parsed);
+        return parsed;
+      },
+      std::move(frame_store),
+      // A bridge reports loss of comms under its component; the frames come from the apps it hosts.
+      [this](const std::string & source_id) {
+        return faults::hosted_entities_of(get_thread_safe_cache(), source_id);
       });
+  // Publish only once the capture is fully built. Release pairs with the acquire
+  // in get_entity_freeze_frame_capture(), read by HTTP worker threads.
+  entity_freeze_frame_capture_ptr_.store(entity_freeze_frame_capture_.get(), std::memory_order_release);
+}
+
+std::shared_ptr<EntityFreezeFrameStore> GatewayNode::open_entity_freeze_frame_store() {
+  // An explicit path wins, else the directory an operator already gave the trigger store.
+  std::string path = get_parameter("entity_freeze_frame.storage.path").as_string();
+  if (path.empty()) {
+    const std::string trigger_path = get_parameter("triggers.storage.path").as_string();
+    if (trigger_path.empty()) {
+      RCLCPP_INFO(get_logger(),
+                  "Entity freeze-frames are not persisted (no entity_freeze_frame.storage.path and no "
+                  "triggers.storage.path); they are lost on restart");
+      return nullptr;
+    }
+    // An in-memory trigger store has no directory, and the operator asked for no file.
+    if (trigger_path == ":memory:") {
+      RCLCPP_INFO(get_logger(),
+                  "Entity freeze-frames are not persisted (entity_freeze_frame.storage.path is empty and "
+                  "triggers.storage.path is :memory:); they are lost on restart");
+      return nullptr;
+    }
+    path = (std::filesystem::path(trigger_path).parent_path() / "entity_freeze_frames.db").string();
+  }
+  try {
+    auto store = std::make_shared<SqliteEntityFreezeFrameStore>(path);
+    RCLCPP_INFO(get_logger(), "Entity freeze-frames persisted in %s", path.c_str());
+    return store;
+  } catch (const std::exception & e) {
+    // The capture still runs, with the frames in memory.
+    RCLCPP_ERROR(get_logger(), "Entity freeze-frame store '%s' could not be opened, frames stay in memory: %s",
+                 path.c_str(), e.what());
+    return nullptr;
+  }
 }
 
 EntityFreezeFrameCapture * GatewayNode::get_entity_freeze_frame_capture() const {
-  return entity_freeze_frame_capture_.get();
+  return entity_freeze_frame_capture_ptr_.load(std::memory_order_acquire);
 }
 
 void GatewayNode::set_trigger_subscription_executor(ros2_common::Ros2SubscriptionExecutor & exec) {
@@ -1604,10 +2142,14 @@ void GatewayNode::init_fault_trigger_engine() {
     RCLCPP_WARN(get_logger(), "%s", message.c_str());
   };
   fault_trigger_host_ = make_fault_trigger_host(config, wiring);
+  // Publish only once the host is fully built. Release pairs with the acquire
+  // in get_fault_trigger_engine(), read by HTTP worker threads.
+  fault_trigger_engine_.store(fault_trigger_host_ ? &fault_trigger_host_->engine() : nullptr,
+                              std::memory_order_release);
 }
 
 FaultTriggerEngine * GatewayNode::get_fault_trigger_engine() const {
-  return fault_trigger_host_ ? &fault_trigger_host_->engine() : nullptr;
+  return fault_trigger_engine_.load(std::memory_order_acquire);
 }
 
 ResourceSamplerRegistry * GatewayNode::get_sampler_registry() const {
@@ -1632,6 +2174,10 @@ TriggerManager * GatewayNode::get_trigger_manager() const {
 
 ConditionRegistry * GatewayNode::get_condition_registry() const {
   return condition_registry_.get();
+}
+
+int GatewayNode::bound_port() const {
+  return rest_server_ ? rest_server_->bound_port() : 0;
 }
 
 AggregationManager * GatewayNode::get_aggregation_manager() const {
@@ -1765,10 +2311,11 @@ void GatewayNode::stop_discovery_refresh_for_testing() {
   // refresh_cache() pass can clobber a test-injected entity cache. Safe to
   // call right after construction (the constructor already ran one refresh).
   //
-  // Mirror the destructor's teardown order: cancel AND reset all three timers
-  // before releasing graph_event_. The racing party is rclcpp's graph-listener
-  // thread (started by get_graph_event() in the constructor, independent of the
-  // executor), which may concurrently iterate the registered graph events.
+  // Mirror the destructor's teardown order: cancel AND reset all the refresh
+  // timers before releasing graph_event_. The racing party is rclcpp's
+  // graph-listener thread (started by get_graph_event() in the constructor,
+  // independent of the executor), which may concurrently iterate the
+  // registered graph events.
   // Resetting the timers first drops their [this]-captured graph_event_ copies,
   // so the reset below shrinks the window on the Event control block exactly as
   // ~GatewayNode does.
@@ -1784,10 +2331,25 @@ void GatewayNode::stop_discovery_refresh_for_testing() {
     startup_summary_timer_->cancel();
     startup_summary_timer_.reset();
   }
+  if (first_peer_merge_timer_) {
+    first_peer_merge_timer_->cancel();
+    first_peer_merge_timer_.reset();
+  }
   graph_event_.reset();
 }
 
 void GatewayNode::refresh_cache() {
+  // Also runs outside the timers (plugin notifications), so it marks itself too.
+  const CallbackActivity::Scope activity(callback_activity_, "refresh_cache");
+  const auto passes = discovery_mgr_->refresh_tracker().run_pass([this] {
+    refresh_cache_pass();
+  });
+  // After the count moved, also for a failed pass: a test that sees this line
+  // reads the cache this pass wrote. Each pass prints its own number.
+  RCLCPP_DEBUG(refresh_logger_, "refresh pass %llu done", static_cast<unsigned long long>(passes));
+}
+
+void GatewayNode::refresh_cache_pass() {
   // Serialize refresh passes across the refresh timer, plugin
   // `notify_entities_changed` notifications, and any other caller. The
   // discovery pipeline cached inside DiscoveryManager is not thread-safe on
@@ -1837,28 +2399,15 @@ void GatewayNode::refresh_cache() {
       }
     }
 
-    // Merge remote peer entities if aggregation is active.
-    // Keep the routing table accessible for the internal-node filter below.
-    std::unordered_map<std::string, std::string> peer_routing_table;
-    if (aggregation_host_) {
-      if (auto routing_table = aggregation_host_->merge_peers(areas, all_components, apps, functions)) {
-        peer_routing_table = std::move(*routing_table);
-        for (const auto & func : functions) {
-          for (const auto & contributor : func.contributors) {
-            if (contributor.rfind("peer:", 0) == 0) {
-              introspection_only_ids.erase(func.id);
-              break;
-            }
-          }
-        }
-      }
-    }
-
     // Inject plugin entities (non-hybrid) and refresh entity ownership (all modes).
-    // Single introspect() call per plugin handles both concerns.
+    // Single introspect() call per plugin handles both concerns. This runs before
+    // the peer merge so the merge sees plugin entities as local ones: a peer entity
+    // that shares a plugin entity's id is then merged or renamed like one that shares
+    // any other local id, instead of being listed beside it and routed by that id.
     if (plugin_mgr_ && plugin_mgr_->has_plugins()) {
       bool inject_entities = (discovery_mgr_->get_mode() != DiscoveryMode::HYBRID);
       auto providers = plugin_mgr_->get_named_introspection_providers();
+      std::unordered_set<std::string> plugin_duplicates;
       for (auto & [name, provider] : providers) {
         IntrospectionInput input;
         IntrospectionResult result;
@@ -1870,9 +2419,20 @@ void GatewayNode::refresh_cache() {
           continue;
         }
 
+        // One id names one of a plugin's entities: a later entity of another
+        // type under it is left out, here and in the hybrid PluginLayer alike.
+        // Logged when it first appears, and again only after it has gone away.
+        for (const auto & duplicate : drop_cross_type_duplicates(result.new_entities)) {
+          auto line = describe_cross_type_duplicate(name, duplicate);
+          if (logged_plugin_duplicates_.count(line) == 0u) {
+            RCLCPP_WARN(get_logger(), "%s", line.c_str());
+          }
+          plugin_duplicates.insert(std::move(line));
+        }
+
         // In non-hybrid modes, inject plugin entities directly (with validation).
-        // Collect validated entity IDs for ownership registration.
-        std::vector<std::string> entity_ids;
+        // Collect validated entities for ownership registration, by type and id.
+        std::vector<MemberRef> entity_ids;
         if (inject_entities) {
           for (auto & area : result.new_entities.areas) {
             if (!validate_entity_id(area.id)) {
@@ -1880,7 +2440,7 @@ void GatewayNode::refresh_cache() {
                           area.id.c_str());
               continue;
             }
-            entity_ids.push_back(area.id);
+            entity_ids.push_back({SovdEntityType::AREA, area.id});
             if (area.source.empty()) {
               area.source = "plugin";
             }
@@ -1892,7 +2452,7 @@ void GatewayNode::refresh_cache() {
                           comp.id.c_str());
               continue;
             }
-            entity_ids.push_back(comp.id);
+            entity_ids.push_back({SovdEntityType::COMPONENT, comp.id});
             if (comp.source.empty()) {
               comp.source = "plugin";
             }
@@ -1903,7 +2463,7 @@ void GatewayNode::refresh_cache() {
               RCLCPP_WARN(get_logger(), "Plugin '%s': dropping app with invalid ID '%s'", name.c_str(), app.id.c_str());
               continue;
             }
-            entity_ids.push_back(app.id);
+            entity_ids.push_back({SovdEntityType::APP, app.id});
             if (app.source.empty()) {
               app.source = "plugin";
             }
@@ -1915,7 +2475,7 @@ void GatewayNode::refresh_cache() {
                           func.id.c_str());
               continue;
             }
-            entity_ids.push_back(func.id);
+            entity_ids.push_back({SovdEntityType::FUNCTION, func.id});
             introspection_only_ids.erase(func.id);
             if (func.source.empty()) {
               func.source = "plugin";
@@ -1927,22 +2487,22 @@ void GatewayNode::refresh_cache() {
           // with validation for ownership (entities are not injected here).
           for (const auto & area : result.new_entities.areas) {
             if (validate_entity_id(area.id)) {
-              entity_ids.push_back(area.id);
+              entity_ids.push_back({SovdEntityType::AREA, area.id});
             }
           }
           for (const auto & comp : result.new_entities.components) {
             if (validate_entity_id(comp.id)) {
-              entity_ids.push_back(comp.id);
+              entity_ids.push_back({SovdEntityType::COMPONENT, comp.id});
             }
           }
           for (const auto & app : result.new_entities.apps) {
             if (validate_entity_id(app.id)) {
-              entity_ids.push_back(app.id);
+              entity_ids.push_back({SovdEntityType::APP, app.id});
             }
           }
           for (const auto & func : result.new_entities.functions) {
             if (validate_entity_id(func.id)) {
-              entity_ids.push_back(func.id);
+              entity_ids.push_back({SovdEntityType::FUNCTION, func.id});
             }
           }
         }
@@ -1950,6 +2510,27 @@ void GatewayNode::refresh_cache() {
         // Refresh ownership with validated IDs only
         plugin_mgr_->clear_entity_ownership(name);
         plugin_mgr_->register_entity_ownership(name, entity_ids);
+      }
+      logged_plugin_duplicates_ = std::move(plugin_duplicates);
+    }
+
+    // Merge remote peer entities if aggregation is active, once the
+    // constructor is done (peer_merge_enabled_).
+    // Keep the routing table accessible for the internal-node filter below.
+    std::unordered_map<std::string, std::string> peer_routing_table;
+    std::unordered_map<std::string, PeerDrops> peer_drops;
+    if (aggregation_host_ && peer_merge_enabled_.load()) {
+      if (auto merged_peers = aggregation_host_->merge_peers(areas, all_components, apps, functions)) {
+        peer_routing_table = std::move(merged_peers->routing_table);
+        peer_drops = std::move(merged_peers->drops);
+        for (const auto & func : functions) {
+          for (const auto & contributor : func.contributors) {
+            if (contributor.rfind("peer:", 0) == 0) {
+              introspection_only_ids.erase(func.id);
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -1998,9 +2579,18 @@ void GatewayNode::refresh_cache() {
       node_to_app = std::move(linking->node_to_app);
     }
 
-    // Update ThreadSafeEntityCache atomically (entities + node_to_app under single lock)
+    // What the merge renamed and dropped of each peer's entities, from the
+    // entities served after every filter, published with them so a reader of
+    // the cache sees one generation of both.
+    std::shared_ptr<const PeerIdIndex> peer_ids;
+    if (aggregation_host_) {
+      peer_ids =
+          std::make_shared<const PeerIdIndex>(make_peer_id_index(areas, all_components, apps, functions, peer_drops));
+    }
+
+    // Update ThreadSafeEntityCache atomically (entities + node_to_app + peer ids under single lock)
     thread_safe_cache_.update_all(std::move(areas), std::move(all_components), std::move(apps), std::move(functions),
-                                  std::move(node_to_app));
+                                  std::move(node_to_app), std::move(peer_ids));
 
     // Emit a one-shot WARN when the entity cache grew beyond its reserved capacity.
     // Growing is harmless but causes structural reallocation; embedded / memory-
@@ -2038,6 +2628,21 @@ void GatewayNode::refresh_cache() {
     RCLCPP_ERROR(get_logger(), "Failed to refresh cache: %s", e.what());
   } catch (...) {
     RCLCPP_ERROR(get_logger(), "Failed to refresh cache: unknown exception");
+  }
+}
+
+void GatewayNode::bind_rest_server() {
+  // Bound before the mDNS announcement and the ready line, so a failure ends the gateway before it announces itself.
+  std::string bind_error;
+  const BindResult bound = rest_server_->bind(bind_error);
+  if (bound == BindResult::kStopped) {
+    throw StartStopped();
+  }
+  if (bound == BindResult::kFailed) {
+    RCLCPP_FATAL(get_logger(), "Refusing to start: cannot bind the REST API to %s:%d: %s.", server_host_.c_str(),
+                 server_port_, bind_error.c_str());
+    throw std::runtime_error("Cannot bind the REST API to " + server_host_ + ":" + std::to_string(server_port_) + ": " +
+                             bind_error);
   }
 }
 

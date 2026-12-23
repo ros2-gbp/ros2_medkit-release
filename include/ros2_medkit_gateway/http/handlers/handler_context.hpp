@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -26,6 +27,7 @@
 
 #include <vector>
 
+#include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
@@ -33,10 +35,12 @@
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
+#include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
 #include "ros2_medkit_gateway/core/models/entity_capabilities.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
 namespace ros2_medkit_gateway {
@@ -66,6 +70,13 @@ inline SovdEntityType to_sovd_entity_type(EntityType type) {
   }
 }
 
+/// What validate_entity_for_route does with an App or a Component whose gateway
+/// is silent and that is in the tree only from that gateway's declaration.
+enum class RetainedAccess {
+  kRefuse,            ///< 504 not-responding: the request cannot arrive.
+  kServeDeclaration,  ///< Hand the entity back; the handler answers from the declaration.
+};
+
 /**
  * @brief Information about a resolved entity
  */
@@ -79,8 +90,28 @@ struct EntityInfo {
 
   // Peer aggregation fields
   bool is_remote{false};  ///< True if entity was discovered from a peer gateway
+  /// False when a request addressed to the entity cannot arrive: its gateway is
+  /// silent and the entity is in the tree only from that gateway's declaration.
+  /// Read off the entity found, so it is the reachability of the entity of the
+  /// route's type, from the same cache generation as the rest of this info.
+  bool available{true};
   std::string peer_url;   ///< Base URL of the peer (e.g., "http://localhost:8081")
   std::string peer_name;  ///< Peer name for metadata (e.g., "subsystem_b")
+  /// The peers that contribute the entity and the ID each knows it by, read
+  /// off the cached entity this info was built from. A per-entity fan-out asks
+  /// these peers and no other, so it targets the same cache generation the
+  /// request was validated against. Empty without aggregation.
+  std::vector<PeerTarget> peer_targets;
+  /// The members of a retained Area or Function that a peer serves, each where
+  /// that peer serves it. Set for a read of one of its member-served
+  /// collections; the list fan-outs ask these routes too. Empty otherwise.
+  std::vector<PeerMemberRoute> member_routes;
+  /// The peer ID index of the cache generation the entity was found in, set
+  /// by validate_entity_for_route. What a peer answers for this request is
+  /// read against it (served_member_id, rewrite_to_served_ids): a refresh
+  /// that lands while the answer is on its way can rename or drop the entity
+  /// the request named, and the newest index would then name another one.
+  std::shared_ptr<const PeerIdIndex> peer_ids;
 
   // Plugin routing fields
   bool is_plugin{false};    ///< True if entity is owned by a plugin
@@ -140,6 +171,7 @@ class HandlerContext {
     , tls_config_(tls_config)
     , auth_manager_(auth_manager)
     , bulk_data_store_(bulk_data_store) {
+    turn_off_features_not_running(resource_switches_, services_);
   }
 
   /// Get the gateway services
@@ -155,6 +187,18 @@ class HandlerContext {
   /// Get authentication configuration
   const AuthConfig & auth_config() const {
     return auth_config_;
+  }
+
+  /// The resources this gateway does not serve: the host's
+  /// `<resource>.enabled` switches, plus every feature whose manager `services`
+  /// does not hold, so nothing is served without one.
+  const ResourceSwitches & resource_switches() const {
+    return resource_switches_;
+  }
+
+  void set_resource_switches(ResourceSwitches switches) {
+    turn_off_features_not_running(switches, services_);
+    resource_switches_ = std::move(switches);
   }
 
   /// Get TLS configuration
@@ -211,6 +255,24 @@ class HandlerContext {
   EntityInfo get_entity_info(const std::string & entity_id,
                              SovdEntityType expected_type = SovdEntityType::UNKNOWN) const;
 
+  /// Resolve against an already captured cache, for callers that need
+  /// entity information from the same generation as their other queries.
+  EntityInfo get_entity_info(const std::string & entity_id, SovdEntityType expected_type,
+                             const ThreadSafeEntityCache & cache) const;
+
+  /**
+   * @brief The capability names a peer's entity detail lists, asked of its peer.
+   *
+   * For an entity this gateway serves from a peer: the request for one of its
+   * resources is forwarded there, so it is served only when the peer lists it
+   * too. nullopt for a local entity, without aggregation, for an entity its peer
+   * no longer answers for, and when the peer does not answer with a detail.
+   * @param entity Entity information (from get_entity_info)
+   * @param auth_header Authorization value presented to the peer (empty to omit)
+   */
+  std::optional<std::vector<std::string>> peer_capability_names(const EntityInfo & entity,
+                                                                const std::string & auth_header) const;
+
   /**
    * @brief Validate that entity supports a resource collection (typed variant).
    *
@@ -230,7 +292,7 @@ class HandlerContext {
    *
    * Two-phase check:
    * 1. If locking disabled (no LockManager), allows access.
-   * 2. Extracts X-Client-Id header, checks LockManager::check_access().
+   * 2. Extracts X-Client-Id header, checks check_lock_access().
    *
    * On denial, returns a populated ErrorInfo (HTTP 409 with either
    * ERR_LOCK_BROKEN or ERR_INVALID_REQUEST). The method never touches an
@@ -244,6 +306,26 @@ class HandlerContext {
    */
   tl::expected<void, ErrorInfo> validate_lock_access(const http::TypedRequest & req, const EntityInfo & entity,
                                                      const std::string & collection);
+
+  /// validate_lock_access() for the entity with id @p entity_id, of the first type
+  /// that holds it (Component, App, Area, Function). Meant for the shared
+  /// collections ("faults", "logs", "bulk-data"), which check every such type.
+  tl::expected<void, ErrorInfo> validate_lock_access(const http::TypedRequest & req, const std::string & entity_id,
+                                                     const std::string & collection);
+
+  /// validate_lock_access() for the entity @p entity_type / @p entity_id.
+  tl::expected<void, ErrorInfo> validate_lock_access(const http::TypedRequest & req, SovdEntityType entity_type,
+                                                     const std::string & entity_id, const std::string & collection);
+
+  /**
+   * @brief Lock check of a write of `client_id` to `collection` of the entity `entity_type` / `entity_id`.
+   *
+   * For "bulk-data", "logs" and "faults", which the entities of one id share, it checks the entities of every
+   * type that holds the id and a lock on the id under any type (LockManager::check_shared_access()). For any
+   * other collection it checks the entity alone (LockManager::check_access()). Allows all without a LockManager.
+   */
+  LockAccessResult check_lock_access(SovdEntityType entity_type, const std::string & entity_id,
+                                     const std::string & client_id, const std::string & collection) const;
 
   /**
    * @brief Validate entity exists and matches expected route type (typed variant).
@@ -272,14 +354,22 @@ class HandlerContext {
    * to the caller (defeats the typed surface). Keeping the proxy write inside
    * the validator preserves the historical aggregation behavior bit-for-bit.
    *
+   * An entity whose gateway is silent (EntityInfo::available false) is never
+   * forwarded. An Area or a Function is handed back, to be served here from
+   * the retained declaration and through its members. An App or a Component
+   * answers 504 `not-responding`, unless `retained` asks for the entity to be
+   * handed back so the handler can answer from the declaration.
+   *
    * @param req Typed HTTP request (used to extract expected type from path and
    *            to drive the forward proxy).
    * @param entity_id Entity ID to validate.
+   * @param retained What to do with an App or Component whose gateway is silent.
    * @return EntityInfo on local success, or an error variant indicating local
    *         failure (ErrorInfo) vs. peer forwarding completed (Forwarded).
    */
   http::ValidatorResult<EntityInfo> validate_entity_for_route(const http::TypedRequest & req,
-                                                              const std::string & entity_id) const;
+                                                              const std::string & entity_id,
+                                                              RetainedAccess retained = RetainedAccess::kRefuse) const;
 
   /**
    * @brief Serve a member-qualified request on the gateway that owns the member.
@@ -299,19 +389,38 @@ class HandlerContext {
    * dress that up as a 502, which blames this gateway for a link that is down.
    *
    * @param req Typed request supplying method, headers, body and query.
-   * @param member_id Member the id named. Empty means the id named none.
+   * @param member Member the id named, by type and id: an App and a Component
+   *        may share an id. An empty id means the id named none.
    * @param member_resource_path Path below the member entity, without a leading
    *        slash (e.g. `data/chassis/brakes/pressure`,
    *        `operations/calibrate/executions`).
    * @param error_params Parameters to attach to the `not-responding` body so a
    *        caller learns which request could not be served.
+   * @param forwarded_to When not null and kForwarded is returned, set to the
+   *        peer route the request went to, read with the member it forwarded.
    * @return kServeLocally when the handler must carry on, kForwarded when the
    *         peer's response is already on the wire, or a 504 ErrorInfo when the
    *         member's gateway is silent.
    */
-  http::Result<MemberDispatch> dispatch_to_member(const http::TypedRequest & req, const std::string & member_id,
-                                                  const std::string & member_resource_path,
-                                                  nlohmann::json error_params) const;
+  http::Result<MemberDispatch> dispatch_to_member(const http::TypedRequest & req, const MemberRef & member,
+                                                  const std::string & member_resource_path, nlohmann::json error_params,
+                                                  PeerMemberRoute * forwarded_to = nullptr) const;
+
+  /// The answer a forward of the current request put on the wire, as this
+  /// gateway serves it. Nullptr when the framework installed no response sink.
+  /// Meaningful only after a call that returned kForwarded.
+  const httplib::Response * forwarded_answer() const;
+
+  /// The route dispatch_to_member forwards a request for `member` to, read off
+  /// the cached member of that type the same way. Nullopt for a member this
+  /// gateway serves itself or does not hold.
+  std::optional<PeerMemberRoute> peer_route_of_member(const MemberRef & member) const;
+
+  /// Forward the request to `route`, at `member_resource_path` below the
+  /// member, for a member the cache no longer holds: `route` was read while it
+  /// held it. kServeLocally only without aggregation.
+  http::Result<MemberDispatch> dispatch_to_peer_route(const http::TypedRequest & req, const PeerMemberRoute & route,
+                                                      const std::string & member_resource_path) const;
 
   /**
    * @brief Build the framework-internal sentinel error that typed handlers
@@ -338,9 +447,19 @@ class HandlerContext {
    * @param res HTTP response
    * @param origin Origin header value
    */
-  /// False when the entity is only present because a peer's declaration is
-  /// being retained while that peer is silent.
-  bool is_entity_available(const std::string & entity_id) const;
+  /// False when the member is only present because a peer's declaration is
+  /// being retained while that peer is silent. The member is looked up by its
+  /// type: by id alone a Component retained from a silent peer would read the
+  /// reachability of an App sharing its id.
+  bool is_member_available(const MemberRef & member) const;
+
+  /// True when at least one member of the grouping `entity` can be reached.
+  bool has_available_member(const EntityInfo & entity) const;
+
+  /// The routes of the members of the grouping `entity` that can be reached and
+  /// that a peer serves. An App whose Component is routed to the same peer is
+  /// left out: that Component's own route answers for the Apps it hosts there.
+  std::vector<PeerMemberRoute> reachable_peer_member_routes(const EntityInfo & entity) const;
 
   void set_cors_headers(httplib::Response & res, const std::string & origin) const;
 
@@ -411,6 +530,7 @@ class HandlerContext {
   GatewayServices & services_;
   CorsConfig cors_config_;
   AuthConfig auth_config_;
+  ResourceSwitches resource_switches_;
   TlsConfig tls_config_;
   AuthManager * auth_manager_;
   BulkDataStore * bulk_data_store_;

@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -113,15 +114,22 @@ class OperationManager {
 
   // ==================== ACTION OPERATIONS ====================
 
-  /// Send a goal to an action server through the ActionTransport.
+  /// Send a goal to an action server through the ActionTransport, tracked as
+  /// started through the entity of `entity_type` and `entity_id`, whose member
+  /// `owner_id` owns the action (empty for an entity that is no grouping; see
+  /// ActionGoalInfo::owner_id).
   ActionSendGoalResult send_action_goal(const std::string & action_path, const std::string & action_type,
-                                        const json & goal, const std::string & entity_id = "");
+                                        const json & goal, const std::string & entity_id = "",
+                                        SovdEntityType entity_type = SovdEntityType::UNKNOWN,
+                                        const std::string & owner_id = "");
 
   /// Send a goal using component namespace + operation name. Resolves through
   /// the ServiceActionResolver when type is unset.
   ActionSendGoalResult send_component_action_goal(const std::string & component_ns, const std::string & operation_name,
                                                   const std::optional<std::string> & action_type, const json & goal,
-                                                  const std::string & entity_id = "");
+                                                  const std::string & entity_id = "",
+                                                  SovdEntityType entity_type = SovdEntityType::UNKNOWN,
+                                                  const std::string & owner_id = "");
 
   /// Cancel a running action goal.
   ///
@@ -161,6 +169,23 @@ class OperationManager {
   /// Remove completed goals older than max_age. Forwards the unsubscribe
   /// request to the action transport for each path that becomes empty.
   void cleanup_old_goals(std::chrono::seconds max_age = std::chrono::seconds(300));
+
+  // ==================== FORWARDED GOALS ====================
+
+  /// Most forwarded-goal records kept. The oldest is dropped first.
+  static constexpr size_t kMaxForwardedGoals = 1024;
+
+  /// Record the member a grouping forwarded a goal's start to. A record for
+  /// the same goal id is replaced. The record only routes a follow-up to the
+  /// member, which answers it, so a record of a goal the member has since
+  /// dropped is answered by the member's 404.
+  void record_forwarded_goal(ForwardedGoalInfo info);
+
+  /// The record of a forwarded goal, by goal id.
+  std::optional<ForwardedGoalInfo> get_forwarded_goal(const std::string & goal_id) const;
+
+  /// The records of forwarded goals, oldest first.
+  std::vector<ForwardedGoalInfo> list_forwarded_goals() const;
 
   /// Subscribe (idempotently) to action status updates. Wires the transport
   /// callback into update_goal_status() so external status changes update
@@ -208,7 +233,7 @@ class OperationManager {
 
   /// Track a new goal in the local map.
   void track_goal(const std::string & goal_id, const std::string & action_path, const std::string & action_type,
-                  const std::string & entity_id);
+                  const std::string & entity_id, SovdEntityType entity_type, const std::string & owner_id);
 
   /// True while at least one goal for `action_path` is tracked. Cheaper than
   /// get_goals_for_action (no copy, no sort) and safe to call while holding
@@ -247,6 +272,12 @@ class OperationManager {
   /// Used so cleanup_old_goals can issue a single unsubscribe per path.
   mutable std::mutex subscriptions_mutex_;
   std::map<std::string, bool> subscribed_paths_;
+
+  /// Records of forwarded goals by goal id, and their ids oldest first.
+  /// Guarded by forwarded_goals_mutex_, which no other lock is taken under.
+  mutable std::mutex forwarded_goals_mutex_;
+  std::map<std::string, ForwardedGoalInfo> forwarded_goals_;
+  std::deque<std::string> forwarded_goal_order_;
 };
 
 }  // namespace ros2_medkit_gateway

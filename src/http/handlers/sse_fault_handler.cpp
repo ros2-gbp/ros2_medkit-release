@@ -29,11 +29,15 @@
 #include <vector>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_json.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
+#include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/http/detail/primitives.hpp"
+#include "ros2_medkit_gateway/http/detail/sse_peer.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -56,8 +60,19 @@ SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClient
 
 SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
                                  std::chrono::milliseconds keepalive_interval)
+  : SSEFaultHandler(ctx, std::move(client_tracker), keepalive_interval, draw_first_event_id()) {
+}
+
+uint64_t SSEFaultHandler::draw_first_event_id() {
+  return draw_first_stream_id();
+}
+
+SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
+                                 std::chrono::milliseconds keepalive_interval, uint64_t first_event_id)
   : ctx_(ctx)
   , client_tracker_(std::move(client_tracker))
+  , first_event_id_(first_event_id)
+  , next_event_id_(first_event_id_)
   , keepalive_interval_(keepalive_interval > std::chrono::milliseconds::zero()
                             ? keepalive_interval
                             : std::chrono::seconds(kKeepaliveIntervalSec)) {
@@ -146,12 +161,21 @@ std::optional<uint64_t> SSEFaultHandler::delivered_watermark_locked() const {
 }
 
 std::deque<SSEFaultHandler::QueuedEvent>::iterator SSEFaultHandler::find_superseded_locked(bool updates_only) {
-  // Keyed on the peer as well as the code: a fault code is unique on the
-  // gateway that raised it and nowhere else, so two peers reporting the same
-  // code are reporting two faults, and treating one as the newer state of the
-  // other would delete a live fault from a client's view.
+  // Keyed on the record, not the code: a record is (fault_code, owner), so two
+  // sources reporting one per_source code are two faults, and one owner's newer event says
+  // nothing about the other owner's record. Keyed on the peer as well: a fault
+  // is unique on the gateway that raised it and nowhere else, so two peers
+  // reporting the same record are reporting two faults. Treating either as the
+  // newer state of the other would delete a live fault from a client's view.
+  // The record's owner names it. An event without one (from a peer whose fault
+  // manager predates owners) falls back to its first reporting source.
   auto supersede_key = [](const QueuedEvent & queued) {
-    return queued.peer + '\0' + queued.event.fault.fault_code;
+    const auto & fault = queued.event.fault;
+    std::string owner = fault.owner;
+    if (owner.empty() && !fault.reporting_sources.empty()) {
+      owner = fault.reporting_sources.front();
+    }
+    return queued.peer + '\0' + queued.event.fault.fault_code + '\0' + owner;
   };
   std::unordered_map<std::string, std::size_t> newest_index;
   for (std::size_t i = 0; i < event_queue_.size(); ++i) {
@@ -203,6 +227,7 @@ SSEFaultHandler::EvictionStats SSEFaultHandler::evict_to_capacity_locked() {
 
   while (event_queue_.size() > kMaxBufferedEvents) {
     if (!watermark || event_queue_.front().id <= *watermark) {
+      newest_lost_id_ = std::max(newest_lost_id_, event_queue_.front().id);
       event_queue_.pop_front();  // nobody attached, or every live client already has it
       continue;
     }
@@ -212,8 +237,8 @@ SSEFaultHandler::EvictionStats SSEFaultHandler::evict_to_capacity_locked() {
       ++stats.coalesced;
       continue;
     }
-    // Something a live client is owed has to go. Prefer an entry a newer
-    // same-code event supersedes: the current state still reaches the client
+    // Something a live client is owed has to go. Prefer an entry a newer event
+    // of the same record supersedes: the current state still reaches the client
     // even though the transition history does not. Either way it is a real,
     // counted loss.
     auto victim = find_superseded_locked(/*updates_only=*/false);
@@ -221,6 +246,7 @@ SSEFaultHandler::EvictionStats SSEFaultHandler::evict_to_capacity_locked() {
       victim = event_queue_.begin();
     }
     newest_lost = std::max(newest_lost, victim->id);
+    newest_lost_id_ = std::max(newest_lost_id_, victim->id);
     event_queue_.erase(victim);
     ++stats.dropped;
   }
@@ -246,7 +272,54 @@ void SSEFaultHandler::on_fault_event(const fd::FaultEventRecord & event) {
   enqueue(std::move(queued));
 }
 
+ros2_medkit::fault_detection::FaultEventRecord
+SSEFaultHandler::relayed_fault_event(const nlohmann::json & payload, const std::string & sse_event_type) {
+  ros2_medkit::fault_detection::FaultEventRecord record;
+  const auto & type_field = payload.find("event_type");
+  record.event_type =
+      (type_field != payload.end() && type_field->is_string()) ? type_field->get<std::string>() : sse_event_type;
+  if (payload.contains("fault") && payload["fault"].is_object()) {
+    const auto & fault = payload["fault"];
+    if (fault.contains("fault_code") && fault["fault_code"].is_string()) {
+      record.fault.fault_code = fault["fault_code"].get<std::string>();
+    }
+    // The supersede key names the record by its owner, or else its first reporting source, so
+    // two records of one per_source code on one peer stay two events under backpressure.
+    if (fault.contains("owner") && fault["owner"].is_string()) {
+      record.fault.owner = fault["owner"].get<std::string>();
+    }
+    if (fault.contains("reporting_sources") && fault["reporting_sources"].is_array()) {
+      for (const auto & source : fault["reporting_sources"]) {
+        if (source.is_string()) {
+          record.fault.reporting_sources.push_back(source.get<std::string>());
+        }
+      }
+    }
+  }
+  // The eviction pass never discards an entry that carries a cascade, because
+  // those symptom codes get no event of their own and exist nowhere else.
+  // Reading them back is what puts a relayed cascade under the same protection
+  // as a local one.
+  if (payload.contains("auto_cleared_codes") && payload["auto_cleared_codes"].is_array()) {
+    for (const auto & code : payload["auto_cleared_codes"]) {
+      if (code.is_string()) {
+        record.auto_cleared_codes.push_back(code.get<std::string>());
+      }
+    }
+  }
+
+  return record;
+}
+
 void SSEFaultHandler::on_peer_event(const StreamEvent & event) {
+  // The peer writes the event, and the payload is serialized again below once
+  // the attribution is added, which recurses once per level: judged on its
+  // text before it is parsed, as every other body a peer sends is.
+  if (const auto shape = judge_peer_json(event.data); shape != PeerJsonShape::kAcceptable) {
+    MEDKIT_LOG_WARN(HandlerContext::logger(), "Discarding fault event relayed from peer '%s': it %s",
+                    event.peer_name.c_str(), describe_peer_json_shape(shape).c_str());
+    return;
+  }
   auto payload = nlohmann::json::parse(event.data, nullptr, false);
   if (payload.is_discarded() || !payload.is_object()) {
     MEDKIT_LOG_WARN(HandlerContext::logger(), "Discarding unparseable fault event relayed from peer '%s'",
@@ -263,26 +336,7 @@ void SSEFaultHandler::on_peer_event(const StreamEvent & event) {
   // numeric event_type would throw out of the relay's reader thread.
   QueuedEvent queued;
   queued.peer = event.peer_name;
-  const auto & type_field = payload.find("event_type");
-  queued.event.event_type =
-      (type_field != payload.end() && type_field->is_string()) ? type_field->get<std::string>() : event.event_type;
-  if (payload.contains("fault") && payload["fault"].is_object()) {
-    const auto & fault = payload["fault"];
-    if (fault.contains("fault_code") && fault["fault_code"].is_string()) {
-      queued.event.fault.fault_code = fault["fault_code"].get<std::string>();
-    }
-  }
-  // The eviction pass never discards an entry that carries a cascade, because
-  // those symptom codes get no event of their own and exist nowhere else.
-  // Reading them back is what puts a relayed cascade under the same protection
-  // as a local one.
-  if (payload.contains("auto_cleared_codes") && payload["auto_cleared_codes"].is_array()) {
-    for (const auto & code : payload["auto_cleared_codes"]) {
-      if (code.is_string()) {
-        queued.event.auto_cleared_codes.push_back(code.get<std::string>());
-      }
-    }
-  }
+  queued.event = relayed_fault_event(payload, event.event_type);
 
   // Attribution goes next to whatever the peer already put under x-medkit,
   // which for a fault event is the entity it resolved. Overwriting the object
@@ -290,7 +344,32 @@ void SSEFaultHandler::on_peer_event(const StreamEvent & event) {
   if (!payload.contains("x-medkit") || !payload["x-medkit"].is_object()) {
     payload["x-medkit"] = nlohmann::json::object();
   }
-  payload["x-medkit"]["peer"] = event.peer_name;
+  auto & attribution = payload["x-medkit"];
+  // The peer names that entity by its own ID (`entity_type` is the collection,
+  // `apps`), and a stream consumer addresses it here:
+  // /{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}. An App the merge
+  // renamed is the local namesake here under the peer's ID, so the ID is named
+  // by the one served here, and one the merge dropped, or the peer never
+  // declared, is taken out of the attribution: the event still says which peer
+  // raised it. Read against the newest index; an event belongs to no request.
+  if (attribution.contains("entity_id") && attribution["entity_id"].is_string()) {
+    const std::string peer_id = attribution["entity_id"].get<std::string>();
+    const std::string collection = attribution.contains("entity_type") && attribution["entity_type"].is_string()
+                                       ? attribution["entity_type"].get<std::string>()
+                                       : std::string{};
+    const auto index = ctx_.services().entity_cache().get_peer_id_index();
+    const auto segment = locate_entity_segment("/" + collection + "/" + peer_id);
+    const auto served = segment && segment->collection_pos == 0
+                            ? served_entity_id(index, segment->type, event.peer_name, peer_id)
+                            : served_member_id(index, event.peer_name, peer_id);
+    if (served) {
+      attribution["entity_id"] = *served;
+    } else {
+      attribution.erase("entity_id");
+      attribution.erase("entity_type");
+    }
+  }
+  attribution["peer"] = event.peer_name;
   queued.relayed_payload = payload.dump();
 
   enqueue(std::move(queued));
@@ -344,41 +423,69 @@ void SSEFaultHandler::enqueue(QueuedEvent queued) {
                    fault_code.c_str(), event_id);
 }
 
-namespace {
-
-/// Parse the Last-Event-ID header; absent / malformed values map to 0 so the
-/// client receives every buffered event on connect. Digits only: std::stoull
-/// alone would accept "-1" and wrap it to UINT64_MAX.
-uint64_t parse_last_event_id(std::string_view value) {
-  if (value.empty() || value.find_first_not_of("0123456789") != std::string_view::npos) {
-    return 0;
-  }
-  try {
-    return std::stoull(std::string(value));
-  } catch (...) {
-    return 0;  // out of range
-  }
-}
-
-}  // namespace
-
 void SSEFaultHandler::note_progress_locked(const std::shared_ptr<ClientCursor> & cursor, uint64_t delivered_id) {
   cursor->last_delivered = std::max(cursor->last_delivered, delivered_id);
 }
 
 std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint64_t initial_last_event_id,
-                                                                           bool relay_peers) {
-  // Clamp to the newest id issued so far: a Last-Event-ID above it (any bogus
-  // value, e.g. "18446744073709551615") would otherwise leave collect_pending
-  // permanently empty (blind stream, no keepalives under steady traffic) and
-  // seed the delivery watermark with an id nobody was ever sent, evicting the
-  // whole buffer as "already delivered".
-  initial_last_event_id = std::min(initial_last_event_id, next_event_id_.load() - 1);
-
+                                                                           bool relay_peers, int tls_fd) {
+  // A Last-Event-ID this run can resume from is 0 (no header: replay the
+  // buffer) or lies between the event just before the oldest one buffered and
+  // the newest issued. Any other id leaves the client with a view of the
+  // faults that the buffer cannot bring up to date:
+  // - above the newest id: not issued by this run. Kept as the cursor, it
+  //   would leave collect_pending permanently empty (a blind stream) and seed
+  //   the delivery watermark with an id nobody was ever sent.
+  // - below first_event_id_ - 1: not issued by this run either, so an earlier
+  //   run's (whose ids start at an unrelated random point). Everything since,
+  //   the downtime included, is gone.
+  // - below an event the buffer has removed for good (newest_lost_id_): the
+  //   client never got it. Not "below the oldest buffered event - 1": the
+  //   front may be gone only to coalescing (nothing lost), and a victim can be
+  //   dropped from the middle above an id that is still at the front.
+  // The client gets a stream_reset frame, then everything still buffered
+  // after the newest lost event. The reset tells it the events between
+  // its id and the first replayed one are gone, so it re-reads GET /faults;
+  // the replay still delivers every transition that is left, e.g. the faults
+  // that confirmed after a restart.
   auto cursor = std::make_shared<ClientCursor>();
-  cursor->last_delivered = initial_last_event_id;
+  std::string opening_frame;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    // Read under the lock that claims ids and appends, so newest and oldest
+    // belong to the same state of the buffer.
+    const uint64_t next_id = next_event_id_.load();
+    const uint64_t newest_id = next_id - 1;
+    const uint64_t oldest_id = event_queue_.empty() ? next_id : event_queue_.front().id;
+    const bool unresumable = initial_last_event_id > newest_id || initial_last_event_id + 1 < first_event_id_ ||
+                             initial_last_event_id < newest_lost_id_;
+    if (initial_last_event_id != 0 && unresumable) {
+      const bool from_this_run = initial_last_event_id + 1 >= first_event_id_ && initial_last_event_id <= newest_id;
+      // The frame's id is the cursor the client resumes from if it drops
+      // straight after the reset, so it must itself be resumable: just before
+      // the oldest buffered event, or at the newest lost one when a victim
+      // was dropped from the middle. Buffered events below a lost one are not
+      // replayed: the client re-reads GET /faults, which covers them, and a
+      // cursor below the loss would get this reset again on every reconnect.
+      const uint64_t resume_id = std::max(oldest_id - 1, newest_lost_id_);
+      opening_frame = format_reset_frame(resume_id, from_this_run ? "events_evicted" : "id_unknown");
+      MEDKIT_LOG_INFO(HandlerContext::logger(),
+                      "SSE fault client cannot resume from Last-Event-ID %" PRIu64 " (buffered %" PRIu64 "..%" PRIu64
+                      "); sending stream_reset",
+                      initial_last_event_id, oldest_id, newest_id);
+      initial_last_event_id = resume_id;
+    } else if (initial_last_event_id == 0 && oldest_id > 1) {
+      // No cursor yet. A client on a quiet robot may get only keepalives from
+      // here on; without an id it would reconnect after a restart with no
+      // Last-Event-ID and get a silent empty replay instead of the reset.
+      // An id-only block gives it one and fires no event in an EventSource:
+      // the id just before the first frame replayed (the newest id when the
+      // buffer is empty). Not raised to newest_lost_id_: a client that drops
+      // before the first frame then gets a reset it did not strictly need,
+      // where a higher id would skip buffered events below the loss unseen.
+      opening_frame = "id: " + std::to_string(oldest_id - 1) + "\n\n";
+    }
+    cursor->last_delivered = initial_last_event_id;
     clients_.push_back(cursor);
   }
 
@@ -408,7 +515,7 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
     peer_relay_->acquire();
   }
 
-  return [this, cursor, unregister, relay_peers,
+  return [this, cursor, unregister, relay_peers, tls_fd, opening_frame = std::move(opening_frame),
           last_event_id = initial_last_event_id](httplib::DataSink & sink) mutable -> bool {
     // Formatting happens under the lock, writing does not: the buffer now
     // erases from the middle to coalesce, so holding an iterator across a
@@ -456,6 +563,15 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
       return true;
     };
 
+    // Before anything else: the reset for a client that cannot resume, or the
+    // id-only block for a client that has no cursor yet.
+    if (!opening_frame.empty()) {
+      if (!sink.write(opening_frame.data(), opening_frame.size())) {
+        return false;
+      }
+      opening_frame.clear();
+    }
+
     // First, send any buffered events the client missed (for reconnection)
     {
       std::vector<std::pair<uint64_t, std::string>> pending;
@@ -468,8 +584,9 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
       }
     }
 
-    // Wait for new events or keepalive timeout
-    const auto timeout = keepalive_interval_;
+    // Check idle sockets independently of the wire keepalive cadence. The
+    // probe uses httplib's socket liveness check, not another SSE write.
+    constexpr auto disconnect_check_interval = std::chrono::milliseconds(250);
 
     while (true) {
       // A peer that appeared or went away since the last wakeup. Cheap - a
@@ -488,12 +605,30 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
         // Predicate form: an event enqueued between the last flush and this
         // wait already spent its notify_all while nobody was waiting; a plain
         // wait_for would sleep the full keepalive interval on top of it.
-        const bool woke = queue_cv_.wait_for(lock, timeout, [this, &last_event_id, relay_peers] {
-          return shutdown_flag_.load() || has_pending_locked(last_event_id, relay_peers);
-        });
+        const auto keepalive_deadline = std::chrono::steady_clock::now() + keepalive_interval_;
+        bool woke = false;
+        while (true) {
+          const auto deadline =
+              std::min(keepalive_deadline, std::chrono::steady_clock::now() + disconnect_check_interval);
+          woke = queue_cv_.wait_until(lock, deadline, [this, &last_event_id, relay_peers] {
+            return shutdown_flag_.load() || has_pending_locked(last_event_id, relay_peers);
+          });
 
-        if (shutdown_flag_.load()) {
-          return false;  // Handler is shutting down
+          if (shutdown_flag_.load()) {
+            return false;  // Handler is shutting down
+          }
+          if (woke || std::chrono::steady_clock::now() >= keepalive_deadline) {
+            break;
+          }
+
+          // A socket check can block on the transport's write timeout, so
+          // never hold the queue lock across it. Keep the original deadline
+          // so these checks neither reset the keepalive nor send extra frames.
+          lock.unlock();
+          if (http::detail::tls_peer_closed(tls_fd) || !sink.is_writable()) {
+            return false;  // Client disconnected / socket no longer writable
+          }
+          lock.lock();
         }
 
         pending = collect_pending();
@@ -559,7 +694,8 @@ http::Result<http::SseStream> SSEFaultHandler::sse_stream(const http::TypedReque
   // chained or bidirectional peering. Serve that request from the local graph
   // only.
   const bool relay_peers = !req.header("X-Medkit-No-Fan-Out").has_value();
-  auto loop = make_stream_loop(last_event_id, relay_peers);
+  const int tls_fd = http::detail::tls_socket_fd(raw_req);
+  auto loop = make_stream_loop(last_event_id, relay_peers, tls_fd);
   http::SseStream stream;
   stream.next_event = [loop = std::move(loop), release_guard](httplib::DataSink & sink) mutable {
     return loop(sink);
@@ -598,7 +734,8 @@ void SSEFaultHandler::handle_stream(const httplib::Request & req, httplib::Respo
   res.set_header("Connection", "keep-alive");
   res.set_header("X-Accel-Buffering", "no");  // Disable nginx buffering
 
-  auto loop = make_stream_loop(last_event_id, !req.has_header("X-Medkit-No-Fan-Out"));
+  const int tls_fd = http::detail::tls_socket_fd(req);
+  auto loop = make_stream_loop(last_event_id, !req.has_header("X-Medkit-No-Fan-Out"), tls_fd);
 
   // Use chunked content provider for streaming
   res.set_chunked_content_provider(
@@ -630,9 +767,27 @@ std::size_t SSEFaultHandler::coalesced_events() const {
 }
 
 uint64_t SSEFaultHandler::events_received() const {
-  // next_event_id_ starts at 1 and is incremented once per received event in
-  // on_fault_event, so (next_event_id_ - 1) is the count consumed so far.
-  return next_event_id_.load(std::memory_order_relaxed) - 1;
+  // next_event_id_ starts at first_event_id_ and is incremented once per
+  // received event in enqueue, so the difference is the count consumed so far.
+  return next_event_id_.load(std::memory_order_relaxed) - first_event_id_;
+}
+
+std::string SSEFaultHandler::format_reset_frame(uint64_t resume_id, const std::string & reason) {
+  // The FaultStreamEvent shape, so a client parses it like any other frame:
+  // there is no fault, so `fault` is empty, and `reason` says why.
+  nlohmann::json json_event;
+  json_event["event_type"] = kStreamResetEvent;
+  json_event["fault"] = nlohmann::json::object();
+  const auto now =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch());
+  json_event["timestamp"] = static_cast<double>(now.count()) * 1e-9;
+  json_event["reason"] = reason;
+
+  std::ostringstream sse;
+  sse << "id: " << resume_id << "\n";
+  sse << "event: " << kStreamResetEvent << "\n";
+  sse << "data: " << json_event.dump() << "\n\n";
+  return sse.str();
 }
 
 std::string SSEFaultHandler::format_sse_event(const QueuedEvent & queued) {
@@ -695,66 +850,34 @@ std::string SSEFaultHandler::format_sse_event(const QueuedEvent & queued) {
 
 std::optional<SSEFaultHandler::EntityContext>
 SSEFaultHandler::resolve_entity_context(const fd::FaultRecord & fault) const {
-  if (fault.reporting_sources.empty()) {
+  // The first reporting source stands for the record: its owner, or for a
+  // record that several sources share, one of them.
+  if (fault.reporting_sources.empty() || fault.reporting_sources.front().empty()) {
     return std::nullopt;
   }
-  // reporting_sources is a set; debounced faults can carry several co-reporters
-  // (e.g. node_a and node_b raising the same fault_code). .front() picks the
-  // lexicographically-first FQN, not a defined owner - any co-reporter's
-  // rosbag is fetchable, so this remains a valid hint, just not authoritative.
-  const auto & raw_fqn = fault.reporting_sources.front();
-  if (raw_fqn.empty()) {
-    return std::nullopt;
-  }
-
+  const auto & owner = fault.reporting_sources.front();
   const auto & cache = ctx_.services().entity_cache();
 
-  // Manifest / hybrid mode: the linking step populated node_to_app with the
-  // ROS FQN -> manifest app id mapping. Try both FQN forms (with and without
-  // the leading '/'), mirroring gateway_node's node_resolver lambda.
-  std::string entity_id = cache.resolve_node_to_app(raw_fqn);
-  if (entity_id.empty() && raw_fqn.front() == '/') {
-    entity_id = cache.resolve_node_to_app(raw_fqn.substr(1));
+  // The documented use of x-medkit is the rosbag address under the named
+  // entity, whose download is authorized by the fault scope rule. So the named
+  // app is the one whose scope holds the owner, never a namesake of a segment.
+  auto entity_id = app_sources_.find_owner(cache, owner);
+  if (!entity_id.empty()) {
+    return EntityContext{"apps", std::move(entity_id)};
   }
 
-  // Runtime fallback: synthetic apps are created with id = ROS node name
-  // (the FQN's last segment) when there is no namespace collision, or
-  // ``<ns_prefix>_<name>`` (slashes in the namespace replaced with '_') when
-  // multiple nodes share the same name. See ros2_runtime_introspection.cpp.
-  // Only accept a candidate that actually exists as an App in the cache so
-  // we never point consumers at a 404.
-  if (entity_id.empty()) {
-    auto last_slash = raw_fqn.rfind('/');
-    auto name = (last_slash != std::string::npos) ? raw_fqn.substr(last_slash + 1) : raw_fqn;
-    if (!name.empty() && cache.has_app(name)) {
-      entity_id = std::move(name);
-    } else if (last_slash != std::string::npos && last_slash > 0) {
-      // Try the collision-disambiguated form: ns prefix (sans leading '/'),
-      // slashes replaced with '_', then '_' + name.
-      auto ns_prefix = raw_fqn.substr(1, last_slash - 1);
-      std::replace(ns_prefix.begin(), ns_prefix.end(), '/', '_');
-      auto namespaced = ns_prefix + "_" + name;
-      if (cache.has_app(namespaced)) {
-        entity_id = std::move(namespaced);
-      }
-    }
+  // A protocol bridge raises its faults under an external component's bare id
+  // or a path below it. Entity ids hold no '/', so the first segment is the
+  // only candidate. A runtime host component claims no bare id.
+  const auto head = owner.substr(0, owner.find('/'));
+  if (auto component = cache.get_component(head); component && component->external.value_or(false)) {
+    return EntityContext{"components", head};
   }
 
-  if (entity_id.empty()) {
-    MEDKIT_LOG_DEBUG(HandlerContext::logger(),
-                     "SSE fault event: no entity match for reporting source '%s' (fault_code='%s'); "
-                     "omitting x-medkit extension",
-                     raw_fqn.c_str(), fault.fault_code.c_str());
-    return std::nullopt;
-  }
-
-  // entity_type is hardcoded "apps" because apps are the leaf reporters in
-  // SOVD - reporting_sources always carries ROS node FQNs which map to apps.
-  // Components own faults transitively via their hosted apps; consumers can
-  // walk up the hierarchy via /apps/<id> -> belongs_to if they need the
-  // owning component. Manifest-only components without a bound node have no
-  // FQN match here and fall back to plain discovery - by design.
-  return EntityContext{"apps", std::move(entity_id)};
+  MEDKIT_LOG_DEBUG(HandlerContext::logger(),
+                   "SSE fault event: no entity owns '%s' (fault_code='%s'); omitting x-medkit extension", owner.c_str(),
+                   fault.fault_code.c_str());
+  return std::nullopt;
 }
 
 }  // namespace handlers

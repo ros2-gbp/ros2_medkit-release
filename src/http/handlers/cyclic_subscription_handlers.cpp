@@ -68,6 +68,15 @@ dto::CyclicSubscription subscription_to_dto(const CyclicSubscriptionInfo & info,
   return sub;
 }
 
+/// True when `sub` was created on the entity the route names, by its id and
+/// its type: a subscription of an App is not reachable through a Component
+/// that shares the App's id.
+bool is_on_route_entity(const CyclicSubscriptionInfo & sub, const std::string & entity_id,
+                        const http::TypedRequest & req) {
+  return sub.entity_id == entity_id &&
+         entity_type_from_collection(sub.entity_type) == extract_entity_type_from_path(req.path());
+}
+
 }  // namespace
 
 CyclicSubscriptionHandlers::CyclicSubscriptionHandlers(HandlerContext & ctx, SubscriptionManager & sub_mgr,
@@ -91,6 +100,19 @@ CyclicSubscriptionHandlers::post_subscription(const http::TypedRequest & req,
     return tl::unexpected(id_result.error());
   }
   const std::string entity_id = *id_result;
+
+  // For a peer's entity validate_entity_for_route forwards the request, so the
+  // check further down is not reached there. This gateway does not serve the
+  // resource whatever the peer does, so refuse it before it is forwarded. A local entity keeps the order below (404 for
+  // an unknown entity first).
+  if (ctx_.get_entity_info(entity_id, extract_entity_type_from_path(req.path())).is_remote) {
+    if (auto early = parse_resource_uri(body.resource);
+        early && !early->collection.empty() && !ctx_.resource_switches().on(early->collection)) {
+      return tl::unexpected(make_error(501, ERR_NOT_IMPLEMENTED,
+                                       "Resource '" + early->collection + "' is not supported on this gateway",
+                                       json{{"parameter", "resource"}, {"collection", early->collection}}));
+    }
+  }
 
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {
@@ -185,6 +207,14 @@ CyclicSubscriptionHandlers::post_subscription(const http::TypedRequest & req,
     }
   }
 
+  // A resource this gateway does not serve has no sampler. 501 rather than the
+  // 400 below: the request is valid, this gateway cannot watch it.
+  if (!ctx_.resource_switches().on(parsed->collection)) {
+    return tl::unexpected(make_error(501, ERR_NOT_IMPLEMENTED,
+                                     "Resource '" + parsed->collection + "' is not supported on this gateway",
+                                     json{{"parameter", "resource"}, {"collection", parsed->collection}}));
+  }
+
   // Check sampler is registered
   if (!sampler_registry_.has_sampler(parsed->collection)) {
     return tl::unexpected(make_error(400, ERR_X_MEDKIT_COLLECTION_NOT_AVAILABLE,
@@ -235,7 +265,7 @@ CyclicSubscriptionHandlers::get_subscriptions(const http::TypedRequest & req) {
     return tl::unexpected(flatten_validator_error(entity_result.error()));
   }
 
-  auto subs = sub_mgr_.list(entity_id);
+  auto subs = sub_mgr_.list(entity_result->sovd_type(), entity_id);
   dto::Collection<dto::CyclicSubscription> response;
   for (const auto & sub : subs) {
     response.items.push_back(subscription_to_dto(sub, build_event_source(sub)));
@@ -266,7 +296,7 @@ http::Result<dto::CyclicSubscription> CyclicSubscriptionHandlers::get_subscripti
   const std::string sub_id = *sub_id_result;
 
   auto sub = sub_mgr_.get(sub_id);
-  if (!sub || sub->entity_id != entity_id) {
+  if (!sub || !is_on_route_entity(*sub, entity_id, req)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Subscription not found", json{{"subscription_id", sub_id}}));
   }
@@ -326,7 +356,7 @@ CyclicSubscriptionHandlers::put_subscription(const http::TypedRequest & req,
 
   // Verify subscription exists and belongs to this entity before updating
   auto existing = sub_mgr_.get(sub_id);
-  if (!existing || existing->entity_id != entity_id) {
+  if (!existing || !is_on_route_entity(*existing, entity_id, req)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Subscription not found", json{{"subscription_id", sub_id}}));
   }
@@ -363,7 +393,7 @@ http::Result<http::NoContent> CyclicSubscriptionHandlers::del_subscription(const
 
   // Verify subscription exists and belongs to this entity before deleting
   auto existing = sub_mgr_.get(sub_id);
-  if (!existing || existing->entity_id != entity_id) {
+  if (!existing || !is_on_route_entity(*existing, entity_id, req)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Subscription not found", json{{"subscription_id", sub_id}}));
   }
@@ -403,7 +433,7 @@ http::Result<http::SseStream> CyclicSubscriptionHandlers::sse_subscription_event
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Subscription not found", json{{"subscription_id", sub_id}}));
   }
 
-  if (sub->entity_id != entity_id) {
+  if (!is_on_route_entity(*sub, entity_id, req)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Subscription not found", json{{"subscription_id", sub_id}}));
   }

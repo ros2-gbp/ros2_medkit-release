@@ -14,8 +14,9 @@
 #   - some are refused instead, because clamping them makes no sense (half a
 #     port number is not a port); the documented default is used and the
 #     warning names the value that was refused
-#   - a couple are declared with a floating-point range descriptor, so rclcpp
-#     itself rejects the value and the gateway does not start at all
+#   - those declared with a range descriptor (parameter_service_timeout_sec,
+#     parameter_service_negative_cache_sec, server.bind_wait_sec) are rejected by
+#     rclcpp itself, and the gateway does not start at all
 # Which parameter falls in which group is listed once, in the "Out-of-range
 # values" section of docs/config/server.rst. It is deliberately not repeated
 # here: the same list in two files is the kind that quietly drifts apart.
@@ -29,11 +30,22 @@ ros2_medkit_gateway:
       # Host to bind the REST server to
       # Options:
       #   - "127.0.0.1" (localhost only - SECURE, default)
-      #   - "0.0.0.0" (all interfaces - use for Docker/networking)
+      #   - "0.0.0.0" (all interfaces - use for Docker/networking; without
+      #     authentication also needs allow_unauthenticated_remote: true)
       host: "127.0.0.1"
 
+      # Let a gateway without authentication bind a non-loopback host.
+      # Without it such a gateway refuses to start. MEDKIT_AUTH_DISABLED=1 implies it.
+      allow_unauthenticated_remote: false
+
+      # Longest wait (s) at start for closing connections of an earlier process to release the
+      # bind address. Range 0-300; 0 = no wait. TIME_WAIT normally ends 60 s after the close;
+      # a late packet from the old peer can extend it.
+      bind_wait_sec: 70
+
       # Port for REST API
-      # Valid range: 1024-65535
+      # Valid range: 0 or 1024-65535. 0 = a free port the kernel picks at bind time; the
+      # gateway names it in its "ready on" log line.
       port: 8080
 
       # Number of worker threads in the HTTP request pool (cpp-httplib).
@@ -92,17 +104,19 @@ ros2_medkit_gateway:
         # Example: "/etc/ros2_medkit/certs/key.pem"
         key_file: ""
 
-        # Optional: Path to CA certificate file for client verification
-        # TODO: Used for mutual TLS when implemented
+        # CA bundle. When set, the file must exist; it is checked against client
+        # certificates only when require_client_cert is true.
         # Example: "/etc/ros2_medkit/certs/ca.pem"
         ca_file: ""
 
-        # Minimum TLS version
-        # Options: "1.2" (default, widely compatible), "1.3" (more secure)
+        # Minimum protocol version the server accepts: "1.2" (default) or "1.3".
+        # With TLS on, any other value stops the start.
         min_version: "1.2"
 
-        # TODO: Mutual TLS (client certificate verification) is not yet implemented
-        # See: https://github.com/selfpatch/ros2_medkit/issues/XXX
+        # Require a client certificate signed by ca_file (mutual TLS).
+        # A client without one, or with one from another CA, fails the handshake.
+        # Needs enabled: true. The server.tls.* keys are read at start.
+        require_client_cert: false
 
     # Safety-backstop refresh interval in milliseconds.
     #
@@ -224,10 +238,9 @@ ros2_medkit_gateway:
       # Default: 3600 (1 hour)
       max_duration_sec: 3600
 
-      # Comment interval on an idle SSE stream, in seconds. Also how long the
-      # server takes to notice a client has gone: a closed socket is found on
-      # the next write. On an aggregating gateway that is how long a fault-stream
-      # relay keeps a client slot on a peer after nobody is watching.
+      # Comment interval on an idle fault stream, in seconds. Transport
+      # disconnects are checked separately; a TLS close_notify alone may
+      # still go undetected until a later write fails.
       # Shorten it behind a proxy that drops idle connections sooner than 30 s.
       # Range 1-3600, clamped to the nearest end with a warning.
       # Default: 30
@@ -357,6 +370,13 @@ ros2_medkit_gateway:
             status: ""
             metadata: ""
 
+    # Request auditing works independently of authentication.
+    audit:
+      enabled: false
+      record_for: "write"  # Options: none, write, all
+      # No paths are excluded by default.
+      # exclude_paths: ["/api/v1/health", "/api/v1/docs", "/api/v1/**/docs"]
+
     # Authentication Configuration (REQ_INTEROP_086, REQ_INTEROP_087)
     # JWT-based authentication with Role-Based Access Control (RBAC)
     auth:
@@ -385,6 +405,11 @@ ros2_medkit_gateway:
       # Must be >= token_expiry_seconds
       refresh_token_expiry_seconds: 86400
 
+      # Login refresh records per client, revoked ones included (1-100000). A login at the cap drops
+      # the oldest unrevoked one; revoked ones filling it make a login answer 429. Revocations of
+      # tokens without a login record here have their own count at this cap (503 when full).
+      max_refresh_tokens_per_client: 100
+
       # When to require authentication
       # Options:
       #   - "none": No authentication required (auth endpoints still available)
@@ -410,6 +435,16 @@ ros2_medkit_gateway:
       # Example:
       #   clients: ["admin:admin_secret_123:admin", "viewer:viewer_pass:viewer"]
       clients: [""]
+
+      # Routes answered without authentication, each "METHOD /path", matched
+      # exactly (no wildcards). Empty strings are stripped; [""] lists none. A
+      # malformed entry stops the gateway at start. On a listed
+      # GET /api/v1/health a caller without a valid token gets a reduced body
+      # (liveness only).
+      #
+      # Example:
+      #   public_routes: ["GET /api/v1/health"]
+      public_routes: [""]
 
     # Bulk Data Storage Configuration
     # Controls where uploaded bulk data files are stored and size limits
@@ -446,7 +481,7 @@ ros2_medkit_gateway:
     # Plugin lifecycle: load -> configure -> set_context -> get_routes
     # Plugins that throw during any lifecycle call are disabled (not crashed).
     # Default: [] (no plugins)
-    plugins: [""]  # Default: no plugins. gateway.launch.py adds graph_provider automatically.
+    plugins: [""]  # Default: no plugins. gateway.launch.py adds graph_provider to the plugins listed here or in its config_file.
 
     # Graph provider plugin - path set by launch file when ros2_medkit_graph_provider is installed
     plugins.graph_provider.path: ""
@@ -487,12 +522,14 @@ ros2_medkit_gateway:
     # Software Updates
     # Enables /updates endpoints for SOVD-compliant software update management.
     # When enabled, a plugin implementing UpdateProvider is required to provide
-    # the backend functionality. Without such a plugin, endpoints return 501.
+    # the backend functionality. Without such a plugin updates are not
+    # supported: the endpoints answer 404 x-medkit-resource-not-supported.
     updates:
       # Enable/disable the /updates backend.
-      # The routes are always registered and always appear in the OpenAPI
-      # document; when this is false (or no UpdateProvider plugin is loaded)
-      # every one of them answers 501 not-implemented.
+      # When this is false (or no UpdateProvider plugin is loaded) updates are
+      # not supported: every /updates route answers 404
+      # x-medkit-resource-not-supported, and they are left out of the root
+      # capabilities (updates: false) and the OpenAPI document.
       # Default: false
       enabled: false
 
@@ -500,7 +537,9 @@ ros2_medkit_gateway:
     # Scripts Configuration
     # ---------------------------------------------------------------------------
     # Diagnostic scripts: upload, manage, and execute scripts on entities.
-    # Set scripts_dir to enable. Leave empty to disable (all script endpoints return 501).
+    # Set scripts_dir (or load a ScriptProvider plugin) to enable. With neither,
+    # scripts are not supported: every script endpoint answers 404
+    # x-medkit-resource-not-supported and is left out of the capabilities and /docs.
     scripts:
       # Directory for storing uploaded scripts. Empty = feature disabled.
       scripts_dir: ""
@@ -523,7 +562,8 @@ ros2_medkit_gateway:
     # when conditions are met (OnChange, OnChangeTo, EnterRange, LeaveRange).
     triggers:
       # Enable/disable the trigger subsystem
-      # When false, trigger endpoints return 501
+      # When false, triggers are not supported: trigger endpoints answer 404
+      # x-medkit-resource-not-supported and are left out of the capabilities and /docs
       # Default: true
       enabled: true
 
@@ -544,6 +584,17 @@ ros2_medkit_gateway:
         # Empty string = in-memory only (default for development)
         # Example: "/var/lib/ros2_medkit/triggers.db"
         path: ""
+
+      # Period of the retry that subscribes a data trigger whose topic is not
+      # resolvable yet (publisher not up, or trigger restored before discovery).
+      # Range 100-60000; a value outside it is clamped with a warning.
+      # Default: 5000
+      topic_retry_interval_ms: 5000
+
+      # How long a data trigger keeps trying to resolve its topic before it gives
+      # up and logs why. Range 1-3600; clamped with a warning.
+      # Default: 60
+      topic_resolve_timeout_sec: 60
 
     # OpenAPI Documentation Endpoints
     # Controls the /docs endpoints that serve OpenAPI capability descriptions
@@ -568,7 +619,7 @@ ros2_medkit_gateway:
       # Endpoint-specific rate limit overrides
       # Format: "pattern:requests_per_minute"
       # Pattern uses * as single-segment wildcard
-      # Example: "/api/v1/*/operations/*:10"
+      # Example: "/api/v1/*/*/operations/*/executions:10"
       # ROS 2 requires at least one element; empty string is ignored at runtime.
       endpoint_limits: [""]
 
@@ -603,9 +654,11 @@ ros2_medkit_gateway:
       # Default: false
       enabled: false
 
-      # Connect budget for every peer request, and the read budget for reading a
-      # peer's description of itself: health checks, entity fetching, and the
-      # collection fan-out a client waits on across every peer at once.
+      # Connect budget for every peer request, capped at 1000 ms, and the read
+      # budget for reading a peer's description of itself: health checks,
+      # entity fetching, and the collection fan-out a client waits on across
+      # every peer at once. A peer's host name is resolved within the connect
+      # budget; a resolver that does not answer in it makes the peer unreachable.
       # Milliseconds. Range 100-600000, clamped to the nearest end with a warning.
       # Default: 2000
       timeout_ms: 2000
@@ -624,6 +677,41 @@ ros2_medkit_gateway:
       # Milliseconds. Range 100-600000, clamped to the nearest end with a warning.
       # Default: 5000
       write_timeout_ms: 5000
+
+      # The longest one request to a peer may run, from its connect to the last
+      # byte of the answer, however steadily the peer keeps sending - the
+      # budgets above each bound one read, not the answer. At it the request is
+      # stopped and fails as a timeout. Never less, for a request, than its
+      # connect, write and read budgets added up; the health check keeps its own,
+      # its connect and read budgets added up, each capped at 1 s.
+      # Milliseconds. Range 100-600000, clamped to the nearest end with a warning.
+      # Default: 30000
+      request_deadline_ms: 30000
+
+      # The fixed part of the longest this gateway spends reading one peer's
+      # entities in one refresh, all requests together; the limit is this plus
+      # fetch_deadline_per_entity_ms for each entity the peer lists. The
+      # refresh publishes this gateway's own entities only after it has read
+      # its peers, so an overloaded ECU that answers every request slowly would
+      # otherwise delay them for as long as it takes. At the limit the peer is
+      # not read further this round: its last complete entity list stays, a
+      # warning names the peer and the limit, and the local entities are
+      # published on time. Reading a peer takes one request per entity detail
+      # and nested list; measured on an unthrottled x86 host, a peer at the
+      # caps (1000 entities of each type) took 5-6.5 s, and 13 s with the peer
+      # at 0.35 CPU. Raise either key when a very large or slow peer needs
+      # longer to be read whole.
+      # Milliseconds. Range 100-600000, clamped to the nearest end with a warning.
+      # Default: 10000
+      fetch_deadline_ms: 10000
+
+      # The part of the fetch limit that grows with the peer: this much more
+      # for each entity (Area, Component, App, Function, nested ones included)
+      # the peer's lists name, counted as the lists are read. At the caps the
+      # default adds 20 s. 0 leaves the fixed fetch_deadline_ms.
+      # Milliseconds. Range 0-1000, clamped to the nearest end with a warning.
+      # Default: 5
+      fetch_deadline_per_entity_ms: 5
 
       # Announce this gateway's presence via mDNS
       # Default: false (opt-in to avoid surprising network behavior)
@@ -682,6 +770,22 @@ ros2_medkit_gateway:
       # Valid range: 1-1000
       # Default: 50
       max_discovered_peers: 50
+
+      # How many names of peers found over mDNS are remembered, so that a peer
+      # that announces itself again gets its slot in the peer order back, and
+      # with it the IDs it held. With every slot taken, a new name takes the
+      # newest slot no listed peer holds; the names seen first keep theirs.
+      # Valid range: max_discovered_peers to 100000, clamped with a warning
+      # Default: 1000
+      max_discovered_peer_slots: 1000
+
+      # How long (ms) a peer added via mDNS discovery may stay unhealthy before
+      # it is removed; the declaration retained for it is removed with it. Static
+      # peers are never removed. A removed peer that announces itself again is
+      # added again, in the place it had before.
+      # Valid range: 1000-86400000
+      # Default: 240000 (twice the 120 s TTL of the mDNS records a peer announces)
+      discovered_peer_expiry_ms: 240000
 
       # Static peers (override or supplement mDNS discovery):
       # Parallel arrays: peer_urls[i] pairs with peer_names[i]

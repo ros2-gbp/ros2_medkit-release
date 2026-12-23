@@ -105,7 +105,7 @@ TEST_F(SubscriptionManagerTest, CapacityFreedAfterRemove) {
   for (int i = 0; i < 5; ++i) {
     (void)mgr_.create("e", "apps", "/r", "data", "/t", "sse", CyclicInterval::FAST, 60);
   }
-  auto list = mgr_.list("e");
+  auto list = mgr_.list(SovdEntityType::APP, "e");
   ASSERT_FALSE(list.empty());
   mgr_.remove(list[0].id);
 
@@ -123,6 +123,24 @@ TEST_F(SubscriptionManagerTest, GeneratesUniqueIds) {
   EXPECT_NE(r1->id, r2->id);
 }
 
+// --- Entities sharing an id ---
+
+// An App and a Component share the id "x": list() names the entity by type and id.
+TEST_F(SubscriptionManagerTest, ListReturnsOnlyTheSubscriptionsOfTheNamedType) {
+  auto on_app = mgr_.create("x", "apps", "/api/v1/apps/x/data/t", "data", "/t", "sse", CyclicInterval::FAST, 60);
+  auto on_comp =
+      mgr_.create("x", "components", "/api/v1/components/x/data/t", "data", "/t", "sse", CyclicInterval::FAST, 60);
+  ASSERT_TRUE(on_app.has_value());
+  ASSERT_TRUE(on_comp.has_value());
+
+  auto app_list = mgr_.list(SovdEntityType::APP, "x");
+  ASSERT_EQ(app_list.size(), 1u);
+  EXPECT_EQ(app_list[0].id, on_app->id);
+  auto comp_list = mgr_.list(SovdEntityType::COMPONENT, "x");
+  ASSERT_EQ(comp_list.size(), 1u);
+  EXPECT_EQ(comp_list[0].id, on_comp->id);
+}
+
 // --- Expiry edge cases ---
 
 TEST_F(SubscriptionManagerTest, CleanupExpiredRemovesOnlyExpired) {
@@ -134,7 +152,7 @@ TEST_F(SubscriptionManagerTest, CleanupExpiredRemovesOnlyExpired) {
   size_t removed = mgr_.cleanup_expired();
   EXPECT_EQ(removed, 1u);
   EXPECT_EQ(mgr_.active_count(), 1u);
-  EXPECT_EQ(mgr_.list("b").size(), 1u);
+  EXPECT_EQ(mgr_.list(SovdEntityType::APP, "b").size(), 1u);
 }
 
 TEST_F(SubscriptionManagerTest, IsActiveReturnsFalseAfterExpiry) {
@@ -182,6 +200,7 @@ TEST_F(SubscriptionManagerTest, UpdateNonexistentFails) {
 TEST(SubscriptionManagerConcurrencyTest, ConcurrentCreateIsThreadSafe) {
   SubscriptionManager mgr(100);
   std::vector<std::thread> threads;
+  threads.reserve(20);
   std::atomic<int> success_count{0};
 
   for (int i = 0; i < 20; ++i) {
@@ -202,6 +221,7 @@ TEST(SubscriptionManagerConcurrencyTest, ConcurrentCreateIsThreadSafe) {
 TEST(SubscriptionManagerConcurrencyTest, ConcurrentCreateRespectsCapacity) {
   SubscriptionManager mgr(5);
   std::vector<std::thread> threads;
+  threads.reserve(20);
   std::atomic<int> success_count{0};
 
   for (int i = 0; i < 20; ++i) {

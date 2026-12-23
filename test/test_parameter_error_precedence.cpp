@@ -100,6 +100,7 @@ class ParameterErrorPrecedenceTest : public ::testing::Test {
   void SetUp() override {
     rclcpp::NodeOptions options;
     options.parameter_overrides({
+        rclcpp::Parameter("server.port", 0),
         // Fail fast on the ghost node's wait_for_service and keep the test
         // runtime bounded.
         rclcpp::Parameter("parameter_service_timeout_sec", 1.0),

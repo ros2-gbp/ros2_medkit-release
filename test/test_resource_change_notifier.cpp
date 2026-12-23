@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -84,7 +85,7 @@ TEST(ResourceChangeNotifier, SubscribeAndNotify) {
   });
 
   nlohmann::json value = {{"severity", "high"}};
-  notifier.notify("faults", "temp_sensor", "fault_003", value, ChangeType::CREATED);
+  notifier.notify("faults", SovdEntityType::APP, "temp_sensor", "fault_003", value, ChangeType::CREATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
@@ -111,11 +112,11 @@ TEST(ResourceChangeNotifier, FilterByCollection) {
   });
 
   // Notify on "faults" - should NOT trigger callback
-  notifier.notify("faults", "sensor", "f1", {{"x", 1}}, ChangeType::CREATED);
+  notifier.notify("faults", SovdEntityType::APP, "sensor", "f1", {{"x", 1}}, ChangeType::CREATED);
 
   // Notify on "data" - should trigger callback
   nlohmann::json data_value = {{"temperature", 42.5}};
-  notifier.notify("data", "sensor", "temp", data_value, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", data_value, ChangeType::UPDATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
@@ -140,8 +141,8 @@ TEST(ResourceChangeNotifier, EmptyEntityIdMatchesAll) {
     }
   });
 
-  notifier.notify("data", "sensor_a", "temp", {}, ChangeType::UPDATED);
-  notifier.notify("data", "sensor_b", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor_a", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor_b", "temp", {}, ChangeType::UPDATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
@@ -161,17 +162,44 @@ TEST(ResourceChangeNotifier, SpecificEntityIdFilters) {
   });
 
   // Should NOT match - different entity
-  notifier.notify("data", "sensor_a", "temp", {{"v", 1}}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor_a", "temp", {{"v", 1}}, ChangeType::UPDATED);
 
   // Should match
   nlohmann::json expected_val = {{"v", 2}};
-  notifier.notify("data", "sensor_b", "temp", expected_val, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor_b", "temp", expected_val, ChangeType::UPDATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
 
   auto result = future.get();
   EXPECT_EQ(result.entity_id, "sensor_b");
+  EXPECT_EQ(result.value, expected_val);
+}
+
+// --- Filter by entity_type: an id held by two types ---
+
+// An App and a Component share the id "x": a filter set to the App receives the
+// App's change and not the Component's.
+TEST(ResourceChangeNotifier, EntityTypeFilterSelectsOneOfTwoEntitiesSharingAnId) {
+  std::promise<ResourceChange> promise;
+  auto future = promise.get_future();
+
+  ResourceChangeNotifier notifier;
+
+  notifier.subscribe({"data", "x", "", SovdEntityType::APP}, [&promise](const ResourceChange & change) {
+    promise.set_value(change);
+  });
+
+  // Should NOT match - same id, other type
+  notifier.notify("data", SovdEntityType::COMPONENT, "x", "temp", {{"v", 1}}, ChangeType::UPDATED);
+
+  // Should match
+  nlohmann::json expected_val = {{"v", 2}};
+  notifier.notify("data", SovdEntityType::APP, "x", "temp", expected_val, ChangeType::UPDATED);
+
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  auto result = future.get();
+  EXPECT_EQ(result.entity_type, SovdEntityType::APP);
   EXPECT_EQ(result.value, expected_val);
 }
 
@@ -190,8 +218,8 @@ TEST(ResourceChangeNotifier, EmptyResourcePathMatchesAll) {
     }
   });
 
-  notifier.notify("data", "sensor", "temperature", {}, ChangeType::UPDATED);
-  notifier.notify("data", "sensor", "humidity", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temperature", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "humidity", {}, ChangeType::UPDATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
@@ -211,11 +239,11 @@ TEST(ResourceChangeNotifier, SpecificResourcePathFilters) {
   });
 
   // Should NOT match - different resource_path
-  notifier.notify("data", "sensor", "temperature", {{"v", 1}}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temperature", {{"v", 1}}, ChangeType::UPDATED);
 
   // Should match
   nlohmann::json expected_val = {{"v", 2}};
-  notifier.notify("data", "sensor", "humidity", expected_val, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "humidity", expected_val, ChangeType::UPDATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
@@ -237,7 +265,7 @@ TEST(ResourceChangeNotifier, Unsubscribe) {
   });
 
   // First notify - should trigger
-  notifier.notify("data", "sensor", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {}, ChangeType::UPDATED);
 
   // Wait a bit for async delivery
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -247,7 +275,7 @@ TEST(ResourceChangeNotifier, Unsubscribe) {
   notifier.unsubscribe(id);
 
   // Second notify - should NOT trigger
-  notifier.notify("data", "sensor", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {}, ChangeType::UPDATED);
 
   // Wait to confirm no additional callback
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -269,7 +297,7 @@ TEST(ResourceChangeNotifier, AsyncDispatchNonBlocking) {
   });
 
   auto start = std::chrono::steady_clock::now();
-  notifier.notify("data", "sensor", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {}, ChangeType::UPDATED);
   auto elapsed = std::chrono::steady_clock::now() - start;
 
   // notify() should return almost immediately (well under 10ms)
@@ -307,7 +335,7 @@ TEST(ResourceChangeNotifier, MultipleSubscribersAllCalled) {
     check_done();
   });
 
-  notifier.notify("faults", "sensor", "f1", {}, ChangeType::CREATED);
+  notifier.notify("faults", SovdEntityType::APP, "sensor", "f1", {}, ChangeType::CREATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
@@ -333,7 +361,7 @@ TEST(ResourceChangeNotifier, ExceptionInCallbackDoesNotBlockOthers) {
     promise.set_value(change);
   });
 
-  notifier.notify("data", "sensor", "temp", {{"v", 42}}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {{"v", 42}}, ChangeType::UPDATED);
 
   auto status = future.wait_for(std::chrono::seconds(2));
   ASSERT_EQ(status, std::future_status::ready);
@@ -357,7 +385,7 @@ TEST(ResourceChangeNotifier, ChangeTypePropagation) {
       promise.set_value(change.change_type);
     });
 
-    notifier.notify("data", "sensor", "temp", {}, ct);
+    notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {}, ct);
 
     auto status = future.wait_for(std::chrono::seconds(2));
     ASSERT_EQ(status, std::future_status::ready);
@@ -378,7 +406,7 @@ TEST(ResourceChangeNotifier, TimestampWithinTolerance) {
   });
 
   auto before = std::chrono::system_clock::now();
-  notifier.notify("data", "sensor", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {}, ChangeType::UPDATED);
   auto after = std::chrono::system_clock::now();
 
   auto status = future.wait_for(std::chrono::seconds(2));
@@ -403,7 +431,7 @@ TEST(ResourceChangeNotifier, NotifyAfterShutdownIsNoop) {
   notifier.shutdown();
 
   // Should be a no-op
-  notifier.notify("data", "sensor", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {}, ChangeType::UPDATED);
 
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   EXPECT_EQ(call_count.load(), 0);
@@ -424,6 +452,36 @@ TEST(ResourceChangeNotifier, UnsubscribeInvalidIdIsSafe) {
   EXPECT_NO_THROW(notifier.unsubscribe(999));
 }
 
+namespace {
+
+/// Releases a blocked worker on every exit path. A failed assert otherwise
+/// leaves the worker waiting, and ~ResourceChangeNotifier joins it forever.
+class BlockerRelease {
+ public:
+  explicit BlockerRelease(std::promise<void> & unblock) : unblock_(&unblock) {
+  }
+  ~BlockerRelease() {
+    release();
+  }
+  BlockerRelease(const BlockerRelease &) = delete;
+  BlockerRelease & operator=(const BlockerRelease &) = delete;
+  BlockerRelease(BlockerRelease &&) = delete;
+  BlockerRelease & operator=(BlockerRelease &&) = delete;
+
+  void release() {
+    if (!released_) {
+      released_ = true;
+      unblock_->set_value();
+    }
+  }
+
+ private:
+  std::promise<void> * unblock_;
+  bool released_{false};
+};
+
+}  // namespace
+
 // --- Bounded queue: overflow drops oldest notifications ---
 
 TEST(ResourceChangeNotifier, QueueOverflow_DropsOldest) {
@@ -440,6 +498,8 @@ TEST(ResourceChangeNotifier, QueueOverflow_DropsOldest) {
 
   ResourceChangeNotifier notifier;
   notifier.set_max_queue_size(5);
+  // Declared after the notifier, so it releases the worker before the notifier joins it.
+  BlockerRelease release_blocker(unblock);
 
   // Subscribe with a blocking callback to hold the worker while we fill the queue.
   notifier.subscribe({"data", "blocker", ""}, [&](const ResourceChange & /*change*/) {
@@ -448,7 +508,7 @@ TEST(ResourceChangeNotifier, QueueOverflow_DropsOldest) {
   });
 
   // Trigger the blocking callback.
-  notifier.notify("data", "blocker", "block", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "blocker", "block", {}, ChangeType::UPDATED);
 
   // Wait for the worker to enter the blocking callback.
   auto blocked_status = worker_blocked_future.wait_for(std::chrono::seconds(2));
@@ -457,7 +517,7 @@ TEST(ResourceChangeNotifier, QueueOverflow_DropsOldest) {
   // Now queue 10 notifications (indices 0..9). With max_queue_size=5, the
   // 5 oldest should be discarded, leaving only the 5 newest (indices 5..9).
   for (int i = 0; i < 10; ++i) {
-    notifier.notify("data", "sensor", "temp", {{"index", i}}, ChangeType::UPDATED);
+    notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {{"index", i}}, ChangeType::UPDATED);
   }
 
   // Collect all delivered notifications.
@@ -471,7 +531,7 @@ TEST(ResourceChangeNotifier, QueueOverflow_DropsOldest) {
   });
 
   // Unblock the worker thread so it processes the queued notifications.
-  unblock.set_value();
+  release_blocker.release();
 
   auto status = done_future.wait_for(std::chrono::seconds(5));
   ASSERT_EQ(status, std::future_status::ready);
@@ -501,7 +561,7 @@ TEST(ResourceChangeNotifier, UnsubscribeWaitsForRunningCallback) {
     release.wait_for(kWait);
     callback_returned = true;
   });
-  notifier.notify("data", "sensor", "temp", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {}, ChangeType::UPDATED);
   EXPECT_TRUE(entered.wait_for(kWait));
 
   std::thread unsubscriber([&] {
@@ -542,11 +602,11 @@ TEST(ResourceChangeNotifier, UnsubscribedCallbackGetsNoRestOfBatch) {
   });
 
   // The worker holds in the blocker while the next three changes queue up, so they form one batch.
-  notifier.notify("data", "blocker", "hold", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "blocker", "hold", {}, ChangeType::UPDATED);
   EXPECT_TRUE(blocker_entered.wait_for(kWait));
-  notifier.notify("data", "sensor", "temp", {{"n", 1}}, ChangeType::UPDATED);
-  notifier.notify("data", "remover", "go", {}, ChangeType::UPDATED);
-  notifier.notify("data", "sensor", "temp", {{"n", 2}}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {{"n", 1}}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "remover", "go", {}, ChangeType::UPDATED);
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {{"n", 2}}, ChangeType::UPDATED);
   release_blocker.open();
 
   EXPECT_TRUE(observer_done.wait_for(kWait));
@@ -576,10 +636,10 @@ TEST(ResourceChangeNotifier, UnsubscribeFromOwnCallbackDoesNotDeadlock) {
   });
 
   // Two changes in one batch, then one in a later batch.
-  notifier->notify("data", "blocker", "hold", {}, ChangeType::UPDATED);
+  notifier->notify("data", SovdEntityType::APP, "blocker", "hold", {}, ChangeType::UPDATED);
   EXPECT_TRUE(blocker_entered.wait_for(kWait));
-  notifier->notify("data", "sensor", "temp", {{"n", 1}}, ChangeType::UPDATED);
-  notifier->notify("data", "sensor", "temp", {{"n", 2}}, ChangeType::UPDATED);
+  notifier->notify("data", SovdEntityType::APP, "sensor", "temp", {{"n", 1}}, ChangeType::UPDATED);
+  notifier->notify("data", SovdEntityType::APP, "sensor", "temp", {{"n", 2}}, ChangeType::UPDATED);
   release_blocker.open();
 
   const bool returned = unsubscribe_returned.wait_for(kWait);
@@ -589,7 +649,7 @@ TEST(ResourceChangeNotifier, UnsubscribeFromOwnCallbackDoesNotDeadlock) {
     (void)notifier.release();
     return;
   }
-  notifier->notify("data", "sensor", "temp", {{"n", 3}}, ChangeType::UPDATED);
+  notifier->notify("data", SovdEntityType::APP, "sensor", "temp", {{"n", 3}}, ChangeType::UPDATED);
   notifier->shutdown();
   EXPECT_EQ(calls.load(), 1) << "the callback was called again after it unsubscribed";
 }
@@ -617,4 +677,151 @@ TEST(ResourceChangeNotifier, UnsubscribeOfIdZeroIsNoOp) {
 
   EXPECT_TRUE(unsubscribe_zero_returns(false)) << "unsubscribe(0) on a fresh notifier did not return";
   EXPECT_TRUE(unsubscribe_zero_returns(true)) << "unsubscribe(0) after shutdown() did not return";
+}
+
+TEST(ResourceChangeNotifier, QueueOverflow_DefaultCapacityKeepsNewest10000) {
+  // The documented bound: 10000 pending changes, the oldest dropped past it.
+  constexpr int kDocumentedBound = 10000;
+  constexpr int kSent = kDocumentedBound + 500;
+  constexpr int kSentinel = -1;
+
+  // Shared state is declared before the notifier so it outlives the worker thread.
+  std::promise<void> unblock;
+  auto unblock_future = unblock.get_future();
+  std::promise<void> worker_blocked;
+  auto worker_blocked_future = worker_blocked.get_future();
+  std::mutex recv_mutex;
+  std::vector<int> received;
+  std::promise<void> bound_delivered;
+  auto bound_future = bound_delivered.get_future();
+  std::promise<void> sentinel_delivered;
+  auto sentinel_future = sentinel_delivered.get_future();
+  std::atomic<size_t> logged_drops{0};
+
+  ResourceChangeNotifier notifier([&logged_drops](const std::string & message) {
+    if (message.find("queue overflow") != std::string::npos) {
+      logged_drops.fetch_add(1);
+    }
+  });
+  // Declared after the notifier, so it releases the worker before the notifier joins it.
+  BlockerRelease release_blocker(unblock);
+
+  notifier.subscribe({"data", "blocker", ""}, [&](const ResourceChange & /*change*/) {
+    worker_blocked.set_value();
+    unblock_future.wait();
+  });
+  notifier.notify("data", SovdEntityType::APP, "blocker", "block", {}, ChangeType::UPDATED);
+  ASSERT_EQ(worker_blocked_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  for (int i = 0; i < kSent; ++i) {
+    notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {{"index", i}}, ChangeType::UPDATED);
+  }
+
+  notifier.subscribe({"data", "sensor", ""}, [&](const ResourceChange & change) {
+    const int index = change.value.at("index").get<int>();
+    std::lock_guard<std::mutex> lk(recv_mutex);
+    if (index == kSentinel) {
+      sentinel_delivered.set_value();
+      return;
+    }
+    received.push_back(index);
+    if (received.size() == static_cast<size_t>(kDocumentedBound)) {
+      bound_delivered.set_value();
+    }
+  });
+  release_blocker.release();
+
+  ASSERT_EQ(bound_future.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+  // Queued after the drain, so everything still pending arrives before it.
+  notifier.notify("data", SovdEntityType::APP, "sensor", "temp", {{"index", kSentinel}}, ChangeType::UPDATED);
+  ASSERT_EQ(sentinel_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+  std::lock_guard<std::mutex> lk(recv_mutex);
+  ASSERT_EQ(received.size(), static_cast<size_t>(kDocumentedBound));
+  EXPECT_EQ(received.front(), kSent - kDocumentedBound);
+  EXPECT_EQ(received.back(), kSent - 1);
+  EXPECT_TRUE(std::is_sorted(received.begin(), received.end()));
+  EXPECT_EQ(std::adjacent_find(received.begin(), received.end()), received.end());
+  EXPECT_EQ(logged_drops.load(), static_cast<size_t>(kSent - kDocumentedBound));
+}
+
+// --- notify_except ---
+
+TEST(ResourceChangeNotifier, NotifyExceptSkipsOnlyTheNamedSubscription) {
+  std::mutex mutex;
+  std::vector<std::string> skipped_got;
+  std::vector<std::string> other_got;
+
+  ResourceChangeNotifier notifier;
+
+  const auto skipped = notifier.subscribe({"logs", "", ""}, [&](const ResourceChange & change) {
+    std::lock_guard<std::mutex> lock(mutex);
+    skipped_got.push_back(change.resource_path);
+  });
+  notifier.subscribe({"logs", "", ""}, [&](const ResourceChange & change) {
+    std::lock_guard<std::mutex> lock(mutex);
+    other_got.push_back(change.resource_path);
+  });
+
+  notifier.notify_except(skipped, "logs", SovdEntityType::UNKNOWN, "", "marker", nlohmann::json::object(),
+                         ChangeType::CREATED);
+  notifier.notify_except(0, "logs", SovdEntityType::UNKNOWN, "", "all", nlohmann::json::object(), ChangeType::CREATED);
+  notifier.notify("logs", SovdEntityType::UNKNOWN, "", "plain", nlohmann::json::object(), ChangeType::CREATED);
+  // Dispatches what is queued, then joins the worker.
+  notifier.shutdown();
+
+  std::lock_guard<std::mutex> lock(mutex);
+  EXPECT_EQ(skipped_got, (std::vector<std::string>{"all", "plain"}));
+  EXPECT_EQ(other_got, (std::vector<std::string>{"marker", "all", "plain"}));
+}
+
+// Past the queue bound, each surviving change keeps the subscription it skips.
+TEST(ResourceChangeNotifier, NotifyExceptKeepsItsSkipThroughQueueOverflow) {
+  std::promise<void> unblock;
+  auto unblock_future = unblock.get_future();
+  std::promise<void> worker_blocked;
+  auto worker_blocked_future = worker_blocked.get_future();
+  std::mutex mutex;
+  std::map<char, std::vector<int>> got;
+
+  ResourceChangeNotifier notifier;
+  notifier.set_max_queue_size(5);
+  // Declared after the notifier, so it releases the worker before the notifier joins it.
+  BlockerRelease release_blocker(unblock);
+
+  notifier.subscribe({"gate", "", ""}, [&](const ResourceChange & /*change*/) {
+    worker_blocked.set_value();
+    unblock_future.wait();
+  });
+  auto record = [&](char name) {
+    return [&, name](const ResourceChange & change) {
+      std::lock_guard<std::mutex> lock(mutex);
+      got[name].push_back(change.value.at("index").get<int>());
+    };
+  };
+  const auto a = notifier.subscribe({"logs", "", ""}, record('a'));
+  const auto c = notifier.subscribe({"logs", "", ""}, record('c'));
+  notifier.subscribe({"logs", "", ""}, record('b'));
+
+  notifier.notify("gate", SovdEntityType::UNKNOWN, "", "", {}, ChangeType::UPDATED);
+  ASSERT_EQ(worker_blocked_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  // Twelve changes into a queue of five: 0..6 are dropped, 7..11 survive.
+  const std::vector<NotifierSubscriptionId> skips{a, c, 0, a, 0, c, 0, 0, a, c, a, 0};
+  for (int i = 0; i < static_cast<int>(skips.size()); ++i) {
+    if (skips[static_cast<size_t>(i)] == 0) {
+      notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", {{"index", i}}, ChangeType::CREATED);
+    } else {
+      notifier.notify_except(skips[static_cast<size_t>(i)], "logs", SovdEntityType::UNKNOWN, "", "", {{"index", i}},
+                             ChangeType::CREATED);
+    }
+  }
+  release_blocker.release();
+  // Dispatches what is queued, then joins the worker.
+  notifier.shutdown();
+
+  std::lock_guard<std::mutex> lock(mutex);
+  EXPECT_EQ(got['b'], (std::vector<int>{7, 8, 9, 10, 11})) << "the overflow did not drop 0..6";
+  EXPECT_EQ(got['a'], (std::vector<int>{7, 9, 11}));
+  EXPECT_EQ(got['c'], (std::vector<int>{7, 8, 10, 11}));
 }

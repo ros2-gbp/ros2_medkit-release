@@ -102,6 +102,15 @@ constexpr const char * ERR_X_MEDKIT_ROS2_ACTION_UNAVAILABLE = "x-medkit-ros2-act
 /// Gateway is shutting down; request cannot be served
 constexpr const char * ERR_X_MEDKIT_GATEWAY_SHUTDOWN = "x-medkit-gateway-shutdown";
 
+/// A peer answered a forwarded request and the answer is refused (502): it
+/// describes another entity, or cannot be named by the IDs served here. A
+/// retry gets the same answer, unlike x-medkit-peer-unavailable.
+constexpr const char * ERR_X_MEDKIT_PEER_INVALID_RESPONSE = "x-medkit-peer-invalid-response";
+
+/// A request forwarded to a peer came back to a gateway it already passed
+/// through (508): the gateways aggregate each other. A retry gets the same answer.
+constexpr const char * ERR_X_MEDKIT_PEER_LOOP = "x-medkit-peer-loop";
+
 /// Subscription creation in Ros2SubscriptionExecutor failed (rcl-level error)
 constexpr const char * ERR_X_MEDKIT_SUBSCRIBE_FAILED = "x-medkit-subscribe-failed";
 
@@ -112,6 +121,12 @@ constexpr const char * ERR_X_MEDKIT_COLD_WAIT_CAP_EXCEEDED = "x-medkit-cold-wait
 /// tick. Delivered inside an SSE frame's `error` object, never as an HTTP
 /// status: the stream stays open and the next tick is retried.
 constexpr const char * ERR_X_MEDKIT_RESOURCE_SAMPLE_FAILED = "x-medkit-resource-sample-failed";
+
+/// A trigger event stream lost events: more fired than the trigger's log
+/// holds before the stream read them, or the trigger no longer holds the
+/// events after the client's Last-Event-ID. Delivered inside
+/// an SSE frame's `error` object, never as an HTTP status.
+constexpr const char * ERR_X_MEDKIT_EVENTS_LOST = "x-medkit-events-lost";
 
 /// Software update package not found
 constexpr const char * ERR_X_MEDKIT_UPDATE_NOT_FOUND = "x-medkit-update-not-found";
@@ -137,6 +152,11 @@ constexpr const char * ERR_X_MEDKIT_COLLECTION_NOT_SUPPORTED = "x-medkit-collect
 /// Vendor-specific: no data provider registered for collection
 constexpr const char * ERR_X_MEDKIT_COLLECTION_NOT_AVAILABLE = "x-medkit-collection-not-available";
 
+/// Vendor-specific (404): this gateway does not serve the resource at all: it
+/// is turned off (`<resource>.enabled`), or the feature behind it is not
+/// running (no lock manager, no update backend, ...). See ResourceSwitches.
+constexpr const char * ERR_X_MEDKIT_RESOURCE_NOT_SUPPORTED = "x-medkit-resource-not-supported";
+
 /// Vendor-specific: resource URI entity doesn't match route entity
 constexpr const char * ERR_X_MEDKIT_ENTITY_MISMATCH = "x-medkit-entity-mismatch";
 
@@ -147,6 +167,10 @@ constexpr const char * ERR_X_MEDKIT_UNSUPPORTED_PROTOCOL = "x-medkit-unsupported
 /// Sent by the recording manifest and file routes only, and only in that case: any
 /// other 404 from them proves nothing about the recording.
 constexpr const char * ERR_X_MEDKIT_RECORDING_NOT_FOUND = "x-medkit-recording-not-found";
+
+/// The fault manager stores the recording but cannot look up its directory now. Sent in the
+/// `x-medkit.errors` entries of the bulk-data rosbag listing, never as an HTTP status.
+constexpr const char * ERR_X_MEDKIT_RECORDING_UNAVAILABLE = "x-medkit-recording-unavailable";
 
 /// SOVD standard: client's lock was broken by another client (409)
 constexpr const char * ERR_LOCK_BROKEN = "lock-broken";

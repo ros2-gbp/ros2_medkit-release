@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "ros2_medkit_gateway/core/aggregation/peer_id_index.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/app.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/area.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/component.hpp"
@@ -22,9 +23,11 @@
 #include "ros2_medkit_gateway/core/util/flat_hash_map.hpp"
 #include "ros2_medkit_gateway/core/util/slot_store.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -59,6 +62,9 @@ struct TopicData {
 struct AggregatedData {
   std::vector<TopicData> topics;
   std::vector<std::string> source_ids;  ///< Entity IDs that contributed
+  /// The type of each `source_ids` entry, at the same index: a Component and
+  /// an App may share an id, and only the pair names one member.
+  std::vector<SovdEntityType> source_types;
   /// Contributing members per topic name, for the items in `topics`.
   ///
   /// `source_ids` says which members contributed something; it does not say
@@ -70,6 +76,8 @@ struct AggregatedData {
   /// contributor: a topic published by one member and subscribed by another is
   /// merged into a single item with direction "both", so recording only the
   /// first would name a publisher for an item a subscriber also owns.
+  ///
+  /// The ids are App ids: topics are collected from Apps only.
   std::unordered_map<std::string, std::vector<std::string>> owners_by_topic;
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
@@ -82,24 +90,76 @@ struct AggregatedData {
   }
 };
 
+/// The kind of an operation: a ROS service or a ROS action.
+enum class OperationKind { SERVICE, ACTION };
+
 /**
  * @brief Aggregated operations result from entity hierarchy
  */
 struct AggregatedOperations {
+  /// The members that own each full ROS path of one kind of operation.
+  ///
+  /// See AggregatedData::owners_by_topic for why the collection-level
+  /// `source_ids` is not enough. Two members exposing the same SHORT name at
+  /// different paths are two items with an owner each - which is what lets a
+  /// caller see that the short name, the id the HTTP API uses, is ambiguous.
+  ///
+  /// Each owner is named by its type and id: an App and a Component may share
+  /// an id.
+  struct PathOwners {
+    /// The first member that owns each path.
+    std::unordered_map<std::string, MemberRef> owner_by_path;
+    /// The other members that expose a path of `owner_by_path`. Members on two
+    /// gateways can each run an operation at one ROS path, on their own graph:
+    /// the path is listed once, and each member's copy is its own operation,
+    /// so its short name is ambiguous too.
+    std::unordered_map<std::string, std::vector<MemberRef>> more_owners_by_path;
+  };
+
   std::vector<ServiceInfo> services;
   std::vector<ActionInfo> actions;
   std::vector<std::string> source_ids;  ///< Entity IDs that contributed
-  /// Owning member per full ROS path, for the items in `services`/`actions`.
-  ///
-  /// See AggregatedData::owner_by_topic for why the collection-level
-  /// `source_ids` is not enough. Keyed by full path, matching the existing
-  /// deduplication: two members exposing the same full path are one item with
-  /// one owner, while two members exposing the same SHORT name at different
-  /// paths stay two items with an owner each - which is what lets a caller see
-  /// that the short name, the id the HTTP API uses, is ambiguous.
-  std::unordered_map<std::string, std::string> owner_by_path;
+  /// The type of each `source_ids` entry, at the same index: a Component and
+  /// an App may share an id, and only the pair names one member.
+  std::vector<SovdEntityType> source_types;
+  /// The owners of each path of `services`, and of `actions`. A service and an
+  /// action may share one ROS path; each is its own operation, with its own
+  /// owners.
+  PathOwners service_owners;
+  PathOwners action_owners;
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
+
+  /// Record `member` as an owner of the `kind` operation at `full_path`.
+  void add_owner(OperationKind kind, const std::string & full_path, const MemberRef & member) {
+    auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
+    auto owner = owners.owner_by_path.find(full_path);
+    if (owner == owners.owner_by_path.end()) {
+      owners.owner_by_path.emplace(full_path, member);
+      return;
+    }
+    if (owner->second == member) {
+      return;
+    }
+    auto & more = owners.more_owners_by_path[full_path];
+    if (std::find(more.begin(), more.end(), member) == more.end()) {
+      more.push_back(member);
+    }
+  }
+
+  /// Every member that owns the `kind` operation at `full_path`, the first
+  /// owner first. Empty for an entity that exposes its own operations.
+  std::vector<MemberRef> owners_of(OperationKind kind, const std::string & full_path) const {
+    const auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
+    std::vector<MemberRef> result;
+    if (auto owner = owners.owner_by_path.find(full_path); owner != owners.owner_by_path.end()) {
+      result.push_back(owner->second);
+    }
+    if (auto more = owners.more_owners_by_path.find(full_path); more != owners.more_owners_by_path.end()) {
+      result.insert(result.end(), more->second.begin(), more->second.end());
+    }
+    return result;
+  }
 
   bool empty() const {
     return services.empty() && actions.empty();
@@ -208,9 +268,18 @@ class ThreadSafeEntityCache {
    * @param apps All discovered apps
    * @param functions All discovered functions
    * @param node_to_app Node FQN to app entity ID mapping from linking result (optional)
+   * @param peer_ids What the aggregation merge renamed and dropped of each peer's
+   *        entities (optional). Published under the same lock as the entities, so
+   *        it is always of their generation; replaced on every call, nullptr
+   *        meaning nothing was renamed or dropped.
    */
   void update_all(std::vector<Area> areas, std::vector<Component> components, std::vector<App> apps,
-                  std::vector<Function> functions, std::unordered_map<std::string, std::string> node_to_app = {});
+                  std::vector<Function> functions, std::unordered_map<std::string, std::string> node_to_app = {},
+                  std::shared_ptr<const PeerIdIndex> peer_ids = nullptr);
+
+  /// The peer ID index published by the last update_all, or nullptr. One
+  /// snapshot answers every lookup a reader makes from one generation.
+  std::shared_ptr<const PeerIdIndex> get_peer_id_index() const;
 
   /**
    * @brief Incremental update for single entity type
@@ -236,6 +305,13 @@ class ThreadSafeEntityCache {
   // =========================================================================
   // Reader methods (shared lock) - called by HTTP handlers
   // =========================================================================
+
+  /// Capture the logical cache contents and their generation under one shared
+  /// lock. The returned cache is read-only and independent of later updates;
+  /// the existing lookup and aggregation methods work on it unchanged.
+  /// Copies only live entities and maps, not the writer's reserved storage or
+  /// reconcile scratch space. Its storage statistics describe the copy.
+  [[nodiscard]] std::unique_ptr<const ThreadSafeEntityCache> snapshot() const;
 
   // --- List all entities (returns copy) ---
   std::vector<Area> get_areas() const;
@@ -294,6 +370,11 @@ class ThreadSafeEntityCache {
   bool has_component(const std::string & id) const;
   bool has_app(const std::string & id) const;
   bool has_function(const std::string & id) const;
+  /// The entity of `type` with this id exists. False for SERVER and UNKNOWN.
+  bool has_entity(SovdEntityType type, const std::string & id) const;
+  /// The types of the entities that hold this id, in the order Component, App,
+  /// Area, Function. Read under one shared_lock, so from one cache generation.
+  std::vector<SovdEntityType> entity_types_of(const std::string & id) const;
 
   // --- Topic type lookup (O(1)) ---
   /**
@@ -317,10 +398,6 @@ class ThreadSafeEntityCache {
 
   /// Look up a single node FQN to app entity ID mapping (shared lock, no map copy)
   std::string resolve_node_to_app(const std::string & node_fqn) const;
-
-  // --- Resolve any entity by ID ---
-  std::optional<EntityRef> find_entity(const std::string & id) const;
-  SovdEntityType get_entity_type(const std::string & id) const;
 
   // =========================================================================
   // Relationship queries (O(1) via indexes)
@@ -367,7 +444,10 @@ class ThreadSafeEntityCache {
   ///
   /// Cycles in the parent graph terminate: parents are only checked for
   /// existence when a manifest is validated, not for acyclicity.
-  std::vector<std::string> get_members(SovdEntityType type, const std::string & entity_id) const;
+  ///
+  /// Each member is named by its type and id: an App and a Component sharing
+  /// an id are two members.
+  std::vector<MemberRef> get_members(SovdEntityType type, const std::string & entity_id) const;
 
   // =========================================================================
   // Aggregation methods (uses relationship indexes)
@@ -409,15 +489,15 @@ class ThreadSafeEntityCache {
   // =========================================================================
 
   /**
-   * @brief Aggregate data (topics) for any entity by ID
+   * @brief Aggregate data (topics) for the entity of `type` named `entity_id`
    *
-   * Unified method that works for all entity types.
-   * Aggregates topics from the entity and its children.
+   * Works for all entity types: topics of the entity and its children. The
+   * entity is named by its type and id, as a route names it: an Area and a
+   * Function may share an id, so there is no lookup by id alone.
    *
-   * @param entity_id Entity ID to get data for
-   * @return AggregatedData with topics, or empty if entity not found
+   * @return AggregatedData with topics, or empty if the entity is not found
    */
-  AggregatedData get_entity_data(const std::string & entity_id) const;
+  AggregatedData get_entity_data(SovdEntityType type, const std::string & entity_id) const;
 
   /**
    * @brief Aggregate data (topics) for an App
@@ -450,16 +530,15 @@ class ThreadSafeEntityCache {
   // =========================================================================
 
   /**
-   * @brief Aggregate configurations (node FQNs) for any entity by ID
+   * @brief Aggregate configurations (node FQNs) for the entity of `type` named `entity_id`
    *
-   * Unified method that works for all entity types.
-   * For Apps, returns the single bound node.
-   * For Components/Areas/Functions, aggregates all child app nodes.
+   * Works for all entity types. For Apps, returns the single bound node. For
+   * Components/Areas/Functions, aggregates all child app nodes. Named by type
+   * and id; see get_entity_data.
    *
-   * @param entity_id Entity ID to get configurations for
-   * @return AggregatedConfigurations with node FQNs, or empty if entity not found
+   * @return AggregatedConfigurations with node FQNs, or empty if the entity is not found
    */
-  AggregatedConfigurations get_entity_configurations(const std::string & entity_id) const;
+  AggregatedConfigurations get_entity_configurations(SovdEntityType type, const std::string & entity_id) const;
 
   /**
    * @brief Get configurations for an App (returns its single bound node)
@@ -554,6 +633,9 @@ class ThreadSafeEntityCache {
   // Timestamp
   std::chrono::system_clock::time_point last_update_;
 
+  // What the aggregation merge renamed and dropped, of the same generation as the entities.
+  std::shared_ptr<const PeerIdIndex> peer_id_index_;
+
   // Primary indexes (ID -> stable slot id)
   FlatHashMap<std::string, uint32_t> area_index_;
   FlatHashMap<std::string, uint32_t> component_index_;
@@ -622,9 +704,13 @@ class ThreadSafeEntityCache {
   void refresh_grew();
 
   // Aggregation helpers (called under shared lock); slot ids guarded with is_live.
+  // A path is listed once per kind: a service and an action may share it.
   void collect_operations_from_apps(const std::vector<uint32_t> & app_slots,
-                                    std::unordered_set<std::string> & seen_paths, AggregatedOperations & result) const;
-  void collect_operations_from_component(uint32_t comp_slot, std::unordered_set<std::string> & seen_paths,
+                                    std::unordered_set<std::string> & seen_service_paths,
+                                    std::unordered_set<std::string> & seen_action_paths,
+                                    AggregatedOperations & result) const;
+  void collect_operations_from_component(uint32_t comp_slot, std::unordered_set<std::string> & seen_service_paths,
+                                         std::unordered_set<std::string> & seen_action_paths,
                                          AggregatedOperations & result) const;
 
   // Data aggregation helpers (called under shared lock); slot ids guarded with is_live.

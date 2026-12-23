@@ -141,23 +141,27 @@ void SlotFaultEvents::wait_for_publisher(const std::function<bool()> & should_ab
 
 EntityFreezeFrameCapture::EntityFreezeFrameCapture(rclcpp::Node * node, ros2_common::Ros2SubscriptionExecutor & exec,
                                                    DataProviderResolver resolver, RouteDataFetcher route_fetcher,
-                                                   size_t max_faults, StandingFaultLister standing_lister)
+                                                   size_t max_faults, StandingFaultLister standing_lister,
+                                                   std::shared_ptr<EntityFreezeFrameStore> store,
+                                                   FreezeFrameCapture::HostedEntitiesResolver hosted)
   : logger_(node->get_logger())
   , events_(node, exec)
   , capture_(std::make_unique<FreezeFrameCapture>(
-        events_, FreezeFrameCaptureConfig{true, max_faults},
+        events_, FreezeFrameCaptureConfig{true, max_faults, std::chrono::seconds(5)},
         FreezeFrameCapture::Hooks{PluginDataReaders{std::move(resolver), std::move(route_fetcher)},
                                   std::move(standing_lister),
                                   [&events = events_](const std::function<bool()> & should_abort) {
                                     events.wait_for_publisher(should_abort);
-                                  }})) {
+                                  },
+                                  std::move(store), std::move(hosted)})) {
   RCLCPP_INFO(logger_, "EntityFreezeFrameCapture initialized, subscribed to %s", events_.topic().c_str());
 }
 
 EntityFreezeFrameCapture::~EntityFreezeFrameCapture() = default;
 
-std::vector<FreezeFrameSource::Frame> EntityFreezeFrameCapture::frames_for(const std::string & fault_code) const {
-  return capture_->frames_for(fault_code);
+std::vector<FreezeFrameSource::Frame> EntityFreezeFrameCapture::frames_for(const std::string & fault_code,
+                                                                           const std::string & owner) const {
+  return capture_->frames_for(fault_code, owner);
 }
 
 }  // namespace ros2_medkit_gateway
