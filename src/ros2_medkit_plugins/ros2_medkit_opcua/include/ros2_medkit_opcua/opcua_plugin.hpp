@@ -16,6 +16,7 @@
 
 #include "ros2_medkit_opcua/address_space_browser.hpp"
 #include "ros2_medkit_opcua/device_identity.hpp"
+#include "ros2_medkit_opcua/fault_code_lanes.hpp"
 #include "ros2_medkit_opcua/network_discovery.hpp"
 #include "ros2_medkit_opcua/node_map.hpp"
 #include "ros2_medkit_opcua/opcua_client.hpp"
@@ -34,6 +35,7 @@
 #include <ros2_medkit_gateway/dto/faults.hpp>
 #include <ros2_medkit_gateway/plugins/ros_plugin_context.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -135,6 +137,10 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   // false for the Component itself, which has no entity_defs entry.
   bool has_operations(const std::string & entity_id) const override;
 
+  /// The type of this plugin's entity `entity_id`: the Area, the PLC Component, or else one of its Apps. One id
+  /// names one of a plugin's entities (the gateway drops a cross-type duplicate in the same order).
+  SovdEntityType own_entity_type(const std::string & entity_id) const;
+
   /// How many times the fault store has ANSWERED the link-state clear gate.
   /// Read by tests that have to tell "the store said this fault belongs to
   /// another bridge" apart from "the store was never asked" - an absent clear
@@ -209,6 +215,8 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
                                                                          const std::string & fault_code) override;
   tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> clear_fault(const std::string & entity_id,
                                                                           const std::string & fault_code) override;
+  tl::expected<dto::FaultClearResult, FaultProviderErrorInfo>
+  clear_fault_record(const std::string & entity_id, const std::string & fault_code, const std::string & owner) override;
 
   // Resolve the SOVD severity bucket for an event alarm. An explicit configured
   // override wins; with none configured the raw OPC-UA event Severity (1-1000)
@@ -560,11 +568,13 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
     return fault_code == kCommsLostFaultCode ? ClearOrigin::LinkState : ClearOrigin::DeviceAlarm;
   }
 
-  // Build the ClearFault request for one fault code.
-  // ``skip_correlation_auto_clear`` goes on the wire verbatim (see ClearOrigin
-  // for who sets it and why). Static so the wire field is assertable without a
-  // fault manager.
+  // Build the ClearFault request for one fault code. ``source_id`` is the
+  // entity id the fault was reported under, so a code configured per_source
+  // clears this entity's record. ``skip_correlation_auto_clear`` goes on the
+  // wire verbatim (see ClearOrigin for who sets it and why). Static so the wire
+  // fields are assertable without a fault manager.
   static ros2_medkit_msgs::srv::ClearFault::Request make_clear_fault_request(const std::string & fault_code,
+                                                                             const std::string & source_id,
                                                                              bool skip_correlation_auto_clear);
 
   // One entry in the bounded buffer of fault dispatches held while the
@@ -644,9 +654,14 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   // Report/clear fault via ROS 2 service (private helpers, not the FaultProvider overrides)
   void send_report_fault(const std::string & entity_id, const std::string & fault_code,
                          const std::string & severity_str, const std::string & message);
+  // ``source_id`` is the reporting source that owns the record. On the polled
+  // and event paths it is the entity this plugin reported under. On the REST
+  // path it is the owner the gateway resolved, which for a component route is
+  // one of its hosted apps. A refusal in the reply is logged.
   // ``origin`` says why the clear is being sent, which decides both the wire
   // flag and how the pending buffer ranks it. See ClearOrigin.
-  void send_clear_fault(const std::string & fault_code, ClearOrigin origin = ClearOrigin::DeviceAlarm);
+  void send_clear_fault(const std::string & source_id, const std::string & fault_code,
+                        ClearOrigin origin = ClearOrigin::DeviceAlarm);
 
   // Record that a link-state decision about PLC_COMMS_LOST is due.
   //
@@ -719,6 +734,12 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   // node_map_mutex_. No-op (never called) when auto_browse is disabled.
   void run_auto_browse();
 
+  // Resolve the node map's waiting ``browse_path:`` entries on the live
+  // session. Runs once a session is up, before auto_browse and before the
+  // poller subscribes, and again from on_connected on every new session for
+  // any entry the previous one could not resolve. Browses only.
+  void resolve_browse_paths();
+
   // Re-derive the SOVD component identity from the device once a NEW session is
   // up, in config-less mode only. Called from PollerConfig::on_connected, which
   // the poller fires right after a session comes up and BEFORE it
@@ -785,6 +806,10 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
 
   // Build JSON response for data endpoint
   nlohmann::json build_data_response(const std::string & entity_id) const;
+  /// The cached value of ``entry``, or ``snap.values.end()`` when there is
+  /// none or the entry's NodeId is not resolved on the live session.
+  std::unordered_map<std::string, OpcuaValue>::const_iterator find_current_value(const PollSnapshot & snap,
+                                                                                 const NodeMapEntry & entry) const;
 
   std::atomic<bool> shutdown_requested_{false};
   ros2_medkit_gateway::RosPluginContext * ctx_{nullptr};
@@ -867,6 +892,12 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   // they hold pointers/refs into node_map_.
   mutable std::shared_mutex node_map_mutex_;
 
+  // Component ids the last two introspect() calls returned. The gateway lists a
+  // new id only after it merges that result, so the older id stays served until
+  // then. Guarded by exposed_components_mutex_.
+  mutable std::mutex exposed_components_mutex_;
+  std::array<std::string, 2> exposed_component_ids_;
+
   // OpcuaClient::connection_generation the last auto_browse walk ran against (0
   // = never walked). The poll thread re-walks when the live generation differs,
   // mirroring device_identity_generation_. Written on the set_context thread
@@ -940,6 +971,10 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   std::mutex dispatch_mutex_;
   std::vector<PendingFaultDispatch> pending_reports_;
 
+  // Report and clear calls for one fault code go out one at a time, in order
+  // (see FaultCodeLanes): the two services give no ordering between them.
+  FaultCodeLanes fault_lanes_;
+
   // Where the fault store's answer is parked between the executor thread that
   // receives it and the poll thread that acts on it.
   //
@@ -988,6 +1023,16 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   // on the wire, so one further decision follows any that had a raise behind
   // it. Set on the poll thread, taken on the poll thread.
   std::atomic<bool> comms_lost_raise_since_decision_{false};
+  // The component id this process last raised PLC_COMMS_LOST under. Without a
+  // node map the raise goes under the stand-in id while the PLC is down, and the
+  // first connect renames the component to its nameplate id, so for a per_source
+  // code the record to probe and clear is the one the raise went into, not the
+  // current id. Empty until this process raises; the probe then asks for the
+  // current component id. Poll thread only.
+  std::string comms_lost_raised_under_;
+  // The source the last probe asked for, so the clear that follows its answer
+  // names the same record. Poll thread only.
+  std::string comms_lost_probe_source_;
   // How long a probe may stay outstanding (kDefaultFaultServiceTimeout unless
   // ``fault_service_timeout_ms`` says otherwise).
   std::chrono::milliseconds fault_service_timeout_{kDefaultFaultServiceTimeout};

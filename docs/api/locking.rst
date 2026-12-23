@@ -63,7 +63,14 @@ Acquire Lock
 
 ``POST /api/v1/{components|apps}/{entity_id}/locks``
 
-Acquire a lock on an entity. Requires ``X-Client-Id`` header.
+Acquire a lock on an entity. Requires ``X-Client-Id`` header. The entity is the
+route's: a component and an app may share an id, and each has its own lock and
+its own lock configuration, so while both hold the id a lock on
+``/components/x`` is not listed, held or released through ``/apps/x``. When the
+entity a lock is held on has left discovery (an app whose node stopped), the
+lock routes of the entity that still holds its id list, read, extend and
+release that lock: the owner of a lock on ``/apps/x`` reaches it through
+``/components/x/locks`` once the app is gone.
 
 **Request Body:**
 
@@ -97,7 +104,9 @@ List Locks
 
 ``GET /api/v1/{components|apps}/{entity_id}/locks``
 
-List locks on an entity. ``X-Client-Id`` header is optional (determines ``owned`` field).
+List locks on an entity, and a lock on its id held on an entity of another type
+that has left discovery. ``X-Client-Id`` header is optional (determines
+``owned`` field).
 
 **Response (200 OK):**
 
@@ -163,6 +172,23 @@ Each row applies to all four entity types (``areas``, ``components``, ``apps``,
 ``functions``) except bulk-data, which only exists for ``components`` and
 ``apps``.
 
+Bulk data and log configuration are stored by entity id alone, so entities of
+different types that share an id (a component and an app both named ``x``) share
+them: a file uploaded through ``/components/x/bulk-data`` is listed and deleted
+through ``/apps/x/bulk-data``, and both routes read and write one log
+configuration. A fault reported under the bare id ``x`` is listed on every
+external entity named ``x``, so ``/components/x/faults`` and ``/apps/x/faults``
+clear the same fault. A ``bulk-data``, ``logs`` or ``faults`` lock on any of
+those entities therefore blocks these writes through every one of them by other
+clients, also a clear of a fault that only one of them lists. The lock keeps
+blocking them after the entity it is held on has left discovery (an app whose
+node stopped). When the lock configuration of
+one of them requires a lock for the collection, a write through any of them
+needs a lock of the writer on one of them: a client that holds the ``logs`` lock
+on ``/apps/x`` writes the log configuration through ``/apps/x`` and
+``/components/x``. Scripts are stored by id alone too: a script uploaded to
+``/components/x`` is listed on ``/apps/x``.
+
 .. list-table::
    :header-rows: 1
    :widths: 45 20 35
@@ -218,7 +244,8 @@ All three appear only on a gateway that has a lock manager. With
 write can be refused for a lock - so the marker, the parameter and the ``409``
 are all absent from that gateway's document, which then matches the
 ``capabilities.locking: false`` its own root reports. The ``/locks`` endpoints
-stay in the document either way and answer ``501``. Pinned by
+are then not supported: they answer ``404`` ``x-medkit-resource-not-supported``
+and are left out of the document too (see :ref:`config-resources`). Pinned by
 ``test_locking_disabled_contract.test.py``.
 
 The marker is applied per route at registration time, not inferred from the
@@ -228,12 +255,33 @@ against a hand-maintained list, which catches the document losing a marker but
 cannot catch a *new* lock-checking handler that was never added to the list.
 Adding a lock check to a handler means updating that list too.
 
+Fault Records Held by Several Entities
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A fault clear checks more than the addressed entity. A record belongs to every
+entity whose fault scope holds one of its reporting sources (see the per-entity
+fault scope in :doc:`rest`), so a shared record that apps A and B reported is
+B's record too when it is cleared through A or through the component hosting
+both. While another client's lock protects the ``faults`` of any entity holding
+the record, ``DELETE /{entity}/faults/{fault_code}`` answers the ``409`` that
+entity's own route answers, with that entity in ``parameters.entity_id``, and
+clears nothing. ``DELETE /{entity}/faults`` skips such a record and clears the
+rest.
+
 The One Exception: Global Fault Clear
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``DELETE /api/v1/faults`` reads ``X-Client-Id`` like the writes above but never
-answers ``409``. It walks every fault, **skips** the ones whose reporting
-entity is locked by another client, clears the rest, and answers ``204``.
+answers ``409``. It walks every fault RECORD, **skips** the ones whose owning
+entity is locked by another client, clears the rest one record at a time with
+its owner, and answers ``204``. A record belongs to an app when one of its
+reporting sources is the app's node FQN (the app's own id for an external app)
+or a path child of it, and to an external component when one of its reporting
+sources is the component's id or a path child of it. The record is skipped when it belongs to an entity whose ``faults``
+this client may not write, counting the locks of that entity's parent component
+and area as a per-entity ``DELETE`` does.
+As on the per-entity routes, a ``faults`` lock on any entity that shares the
+owning entity's id counts: a lock on ``/components/x`` keeps a record of ``/apps/x``.
 Nothing on the response says which faults were skipped - the
 ``X-Medkit-Local-Only: true`` header that 204 also carries is set
 unconditionally and reports that aggregated *peers* were not cleared, not that
@@ -274,6 +322,6 @@ Error Responses
    * - 409
      - ``lock-broken``
      - Mutating operation blocked by another client's lock
-   * - 501
-     - ``not-implemented``
+   * - 404
+     - ``vendor-error`` / ``x-medkit-resource-not-supported``
      - Locking is disabled on this gateway
