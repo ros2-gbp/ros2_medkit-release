@@ -12,21 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
 #include <httplib.h>
+#include <ifaddrs.h>
+#include <malloc.h>
+#include <netinet/in.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
+#include "ros2_medkit_gateway/core/logging.hpp"
+#include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/test_support/refused_port.hpp"
 
 using namespace ros2_medkit_gateway;
@@ -235,6 +247,61 @@ TEST(AggregationManager, remove_discovered_peer_does_not_remove_static_peers) {
   EXPECT_EQ(manager.peer_count(), 2u);  // Only the 2 static peers remain
 }
 
+namespace {
+
+// Heap in use, summed over every malloc arena. mallinfo2 needs glibc 2.33;
+// older glibc, as in the Pixi sysroot, has only mallinfo with int fields.
+size_t heap_in_use() {
+#if __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33)
+  const struct mallinfo2 info = mallinfo2();
+  return info.uordblks + info.hblkhd;
+#else
+  const struct mallinfo info = mallinfo();
+  return static_cast<size_t>(static_cast<unsigned int>(info.uordblks)) +
+         static_cast<size_t>(static_cast<unsigned int>(info.hblkhd));
+#endif
+}
+
+std::string peer_name_of_length(size_t length, size_t index) {
+  const std::string digits = std::to_string(index);
+  return "p" + std::string(length - 1 - digits.size(), '0') + digits;
+}
+
+}  // namespace
+
+// A cycle is an mDNS announcement of a peer and its goodbye, under a name not
+// seen before. Past the slot limit a new name takes the slot of the name before
+// it, so the cycles hold no heap. 191 characters is the longest label the mDNS
+// parser accepts.
+TEST(AggregationManagerDiscoveredPlace, fresh_names_past_the_slot_limit_hold_no_heap) {
+  constexpr size_t kSlots = 64;
+  constexpr size_t kCycles = 20000;
+  constexpr size_t kNameLength = 191;
+  const std::string url = "http://192.168.1.50:8081";
+  auto config = make_config(0);
+  config.max_discovered_peers = 8;
+  config.max_discovered_peer_slots = kSlots;
+  AggregationManager manager(config);
+  size_t next = 0;
+  const auto cycle = [&] {
+    const std::string name = peer_name_of_length(kNameLength, next++);
+    manager.add_discovered_peer(url, name);
+    manager.remove_discovered_peer(name);
+  };
+  // Fills every slot and cycles past them, so the heap the measured cycles reuse is in place.
+  for (size_t i = 0; i < 2 * kSlots; ++i) {
+    cycle();
+  }
+  const size_t before = heap_in_use();
+  for (size_t i = 0; i < kCycles; ++i) {
+    cycle();
+  }
+  const size_t after = heap_in_use();
+  EXPECT_EQ(manager.peer_count(), 0u);
+  const double per_cycle = (static_cast<double>(after) - static_cast<double>(before)) / kCycles;
+  EXPECT_LT(per_cycle, 1.0) << "bytes held per cycle";
+}
+
 // =============================================================================
 // Health monitoring tests
 // =============================================================================
@@ -260,15 +327,16 @@ TEST(AggregationManager, fan_out_returns_partial_when_peers_unreachable) {
   auto config = make_config(2);
   AggregationManager manager(config);
 
-  // No peers are healthy, so fan-out should return empty merged_items
-  // with no failed_peers (they are simply not included as targets)
+  // No peer is healthy. None is asked, and each is a failed peer.
   auto result = manager.fan_out_get("/api/v1/components", "");
 
   EXPECT_TRUE(result.merged_items.is_array());
   EXPECT_TRUE(result.merged_items.empty());
-  // No healthy peers means no targets, so no failures
-  EXPECT_FALSE(result.is_partial);
-  EXPECT_TRUE(result.failed_peers.empty());
+  EXPECT_TRUE(result.is_partial);
+  EXPECT_EQ(result.failed_peers, (std::vector<std::string>{"peer_0", "peer_1"}));
+  ASSERT_EQ(result.peer_failures.size(), 2u);
+  EXPECT_EQ(result.peer_failures[0].reason, "unreachable");
+  EXPECT_EQ(result.peer_failures[1].reason, "unreachable");
 }
 
 TEST(AggregationManager, fan_out_returns_empty_array_with_no_peers) {
@@ -357,159 +425,435 @@ TEST(AggregationManager, get_peer_status_empty_when_no_peers) {
 // Routing table tests
 // =============================================================================
 
-// @verifies REQ_INTEROP_003
-TEST(AggregationManager, routing_table_update_and_find) {
+TEST(AggregationManager, peer_targets_cover_routed_and_merged_entities) {
+  // Nothing contributed by a peer - the entity is "local-only".
+  Component local;
+  local.id = "anything";
+  local.contributors = {"local"};
+  EXPECT_TRUE(peer_targets_of(local).empty());
+
+  // Routed leaf: the merge names the peer it is forwarded to among the
+  // entity's contributors. Merged / hierarchical: no routing entry, but the
+  // peers are contributors all the same. Without this signal the fan-out gate
+  // would treat aggregated Areas/Functions/parent Components as local-only.
+  Component leaf;
+  leaf.id = "remote_leaf";
+  leaf.source = "peer:peer_x";
+  leaf.contributors = {"peer:peer_x"};
+  leaf.routed_to = "peer_x";
+  Area merged_area;
+  merged_area.id = "merged_area";
+  merged_area.contributors = {"local", "peer:peer_a", "peer:peer_b"};
+  Component parent;
+  parent.id = "hierarchical_parent";
+  parent.contributors = {"local", "peer:peer_b"};
+  EXPECT_EQ(peer_targets_of(leaf), (std::vector<PeerTarget>{{"peer_x", "remote_leaf"}}));
+  EXPECT_EQ(peer_targets_of(merged_area),
+            (std::vector<PeerTarget>{{"peer_a", "merged_area"}, {"peer_b", "merged_area"}}));
+  EXPECT_EQ(peer_targets_of(parent), (std::vector<PeerTarget>{{"peer_b", "hierarchical_parent"}}));
+
+  // Only what the entity carries counts: the routing table is keyed by id
+  // and cannot tell which entity the id belongs to, nor which merge it came
+  // from.
   auto config = make_config(0);
   AggregationManager manager(config);
-
-  // Initially empty - looking up any entity returns nullopt
-  EXPECT_FALSE(manager.find_peer_for_entity("anything").has_value());
-
-  // Update with entries
-  std::unordered_map<std::string, std::string> table;
-  table["remote_component_a"] = "peer_x";
-  table["remote_app_b"] = "peer_y";
-  manager.update_routing_table(table);
-
-  auto result_a = manager.find_peer_for_entity("remote_component_a");
-  ASSERT_TRUE(result_a.has_value());
-  EXPECT_EQ(*result_a, "peer_x");
-
-  auto result_b = manager.find_peer_for_entity("remote_app_b");
-  ASSERT_TRUE(result_b.has_value());
-  EXPECT_EQ(*result_b, "peer_y");
-
-  // Unknown entity returns nullopt
-  EXPECT_FALSE(manager.find_peer_for_entity("unknown_entity").has_value());
+  EXPECT_TRUE(peer_targets_of(local).empty());
+  EXPECT_FALSE(manager.find_owning_peer(local).has_value());
+  EXPECT_EQ(manager.find_owning_peer(leaf), std::optional<std::string>("peer_x"));
 }
 
-TEST(AggregationManager, has_peer_contributors_covers_routing_and_merged_entities) {
-  auto config = make_config(0);
-  AggregationManager manager(config);
-
-  // Initially no contributions known - everything is "local-only".
-  EXPECT_FALSE(manager.has_peer_contributors("anything"));
-
-  // Routed leaf: entry in routing table means the entity lives on a peer,
-  // which implies it has a peer contributor.
-  std::unordered_map<std::string, std::string> routing;
-  routing["remote_leaf"] = "peer_x";
-  manager.update_routing_table(routing);
-  EXPECT_TRUE(manager.has_peer_contributors("remote_leaf"));
-
-  // Merged / hierarchical: no routing entry, but gateway tracks peer
-  // contributions separately. Without this signal the fan-out gate would
-  // treat aggregated Areas/Functions/parent Components as local-only.
-  manager.update_peer_contributors({
-      {"merged_area", {"peer_a", "peer_b"}},
-      {"hierarchical_parent", {"peer_b"}},
-  });
-  EXPECT_TRUE(manager.has_peer_contributors("merged_area"));
-  EXPECT_TRUE(manager.has_peer_contributors("hierarchical_parent"));
-
-  // Still false for genuinely local entities (not in either map).
-  EXPECT_FALSE(manager.has_peer_contributors("local_only"));
-
-  // Replacing the contributor map drops entries no longer reported.
-  manager.update_peer_contributors({{"merged_area", {"peer_a"}}});
-  EXPECT_TRUE(manager.has_peer_contributors("merged_area"));
-  EXPECT_FALSE(manager.has_peer_contributors("hierarchical_parent"));
-  // Routing table is independent and still applies.
-  EXPECT_TRUE(manager.has_peer_contributors("remote_leaf"));
-}
-
-TEST(AggregationManager, get_peer_contributors_unions_routing_and_contributor_map) {
-  auto config = make_config(0);
-  AggregationManager manager(config);
-
-  // Unknown entity: empty result.
-  EXPECT_TRUE(manager.get_peer_contributors("unknown").empty());
-
-  // Routed-leaf only: single peer from routing table.
-  manager.update_routing_table({{"routed_leaf", "peer_x"}});
-  EXPECT_EQ(manager.get_peer_contributors("routed_leaf"), std::vector<std::string>{"peer_x"});
-
-  // Merged-only (not in routing table): peers come from contributor map.
-  manager.update_peer_contributors({{"merged", {"peer_a", "peer_b"}}});
-  auto merged_peers = manager.get_peer_contributors("merged");
+TEST(AggregationManager, peer_targets_read_the_entity_not_its_id) {
+  // Routed leaf: the peer it is forwarded to comes from its contributors.
+  // Merged (not in routing table): every contributing peer, in order.
+  App routed;
+  routed.id = "routed_leaf";
+  routed.source = "peer:peer_x";
+  routed.contributors = {"peer:peer_x"};
+  Function merged;
+  merged.id = "merged";
+  merged.contributors = {"local", "peer:peer_a", "peer:peer_b"};
+  EXPECT_EQ(peer_targets_of(routed), (std::vector<PeerTarget>{{"peer_x", "routed_leaf"}}));
+  auto merged_peers = peer_targets_of(merged);
   ASSERT_EQ(merged_peers.size(), 2u);
-  EXPECT_EQ(merged_peers[0], "peer_a");
-  EXPECT_EQ(merged_peers[1], "peer_b");
+  EXPECT_EQ(merged_peers[0].peer, "peer_a");
+  EXPECT_EQ(merged_peers[1].peer, "peer_b");
 
-  // Entity present in both: routing-table owner first, extra contributors
-  // appended without duplicates.
-  manager.update_routing_table({{"both", "peer_x"}});
-  manager.update_peer_contributors({{"both", {"peer_x", "peer_y"}}});
-  auto both_peers = manager.get_peer_contributors("both");
-  ASSERT_EQ(both_peers.size(), 2u);
-  EXPECT_EQ(both_peers[0], "peer_x");
-  EXPECT_EQ(both_peers[1], "peer_y");
+  // Another entity sharing the id carries its own contributors: a local-only
+  // Area named like the merged Function has no peer to ask.
+  Area same_id;
+  same_id.id = "merged";
+  same_id.contributors = {"local"};
+  EXPECT_TRUE(peer_targets_of(same_id).empty());
+
+  // An entity the merge renamed is known to its peer by the id it was renamed
+  // from, and only to that peer.
+  App renamed;
+  renamed.id = "peer_x__shared";
+  renamed.original_id = "shared";
+  renamed.source = "peer:peer_x";
+  renamed.contributors = {"peer:peer_x"};
+  EXPECT_EQ(peer_targets_of(renamed), (std::vector<PeerTarget>{{"peer_x", "shared"}}));
 }
 
-TEST(AggregationManager, local_member_id_reads_a_peers_own_name_through_the_collision_rename) {
-  auto config = make_config(0);
-  AggregationManager manager(config);
+TEST(AggregationManager, served_member_id_reads_a_peers_own_name_through_the_recorded_rename) {
+  ThreadSafeEntityCache cache;
+  auto app = [](const std::string & id, const std::string & original_id, const std::string & peer) {
+    App a;
+    a.id = id;
+    a.original_id = original_id;
+    a.source = "peer:" + peer;
+    a.contributors = {"peer:" + peer};
+    return a;
+  };
+  // The cache publishes what the merge renamed and dropped with the entities.
+  auto publish = [&cache](std::vector<App> apps, const std::unordered_map<std::string, PeerDrops> & drops = {}) {
+    auto index = std::make_shared<const PeerIdIndex>(make_peer_id_index({}, {}, apps, {}, drops));
+    cache.update_all({}, {}, std::move(apps), {}, {}, index);
+  };
 
   // A member nothing collided with keeps the name its peer uses.
-  manager.update_routing_table({{"pressure_sensor", "peer_a"}});
-  EXPECT_EQ(manager.local_member_id("peer_a", "pressure_sensor"), "pressure_sensor");
+  publish({app("pressure_sensor", "", "peer_a")});
+  EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "peer_a", "pressure_sensor"),
+            std::optional<std::string>("pressure_sensor"));
 
   // A member whose id collided is merged under the prefixed id, and that is
   // the only name that addresses it here.
-  manager.update_routing_table({{"peer_a__shared_sensor", "peer_a"}});
-  EXPECT_EQ(manager.local_member_id("peer_a", "shared_sensor"), "peer_a__shared_sensor");
+  publish({app("peer_a__shared_sensor", "shared_sensor", "peer_a")});
+  EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "peer_a", "shared_sensor"),
+            std::optional<std::string>("peer_a__shared_sensor"));
 
-  // The prefixed id has to be routed to the peer that sent the item. Another
-  // peer can own an entity whose id reads like this peer's prefix, and
-  // answering with it would re-address the item to a gateway that never sent
-  // it - here peer_b owns an entity literally called `peer_a__shared_sensor`,
-  // so peer_a's own uncollided `shared_sensor` must not be rewritten to it.
-  manager.update_routing_table({{"peer_a__shared_sensor", "peer_b"}});
-  EXPECT_EQ(manager.local_member_id("peer_a", "shared_sensor"), "shared_sensor");
+  // Only a recorded rename is reversed. Another peer can own an entity whose id
+  // reads like this peer's prefix - here peer_b owns one literally called
+  // `peer_a__shared_sensor` - and peer_a can own one itself that was never
+  // renamed; neither re-addresses peer_a's own uncollided `shared_sensor`,
+  // which peer_a declares alongside.
+  publish({app("peer_a__shared_sensor", "", "peer_b"), app("shared_sensor", "", "peer_a")});
+  EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "peer_a", "shared_sensor"),
+            std::optional<std::string>("shared_sensor"));
+  publish({app("peer_a__shared_sensor", "", "peer_a"), app("shared_sensor", "", "peer_a")});
+  EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "peer_a", "shared_sensor"),
+            std::optional<std::string>("shared_sensor"));
+
+  // A member the merge dropped is served under no id: its own names the local
+  // entity that took its place.
+  PeerDrops dropped;
+  dropped.apps = {"shared_sensor"};
+  publish({}, {{"peer_a", dropped}});
+  EXPECT_FALSE(served_member_id(cache.get_peer_id_index(), "peer_a", "shared_sensor").has_value());
 
   // An empty half names nothing to look up.
-  EXPECT_EQ(manager.local_member_id("", "shared_sensor"), "shared_sensor");
-  EXPECT_EQ(manager.local_member_id("peer_a", ""), "");
+  EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "", "shared_sensor"),
+            std::optional<std::string>("shared_sensor"));
+  EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "peer_a", ""), std::optional<std::string>(""));
 }
 
-TEST(AggregationManager, update_peer_contributors_drops_empty_entries) {
-  auto config = make_config(0);
-  AggregationManager manager(config);
+TEST(PeerIds, served_entity_id_follows_what_the_merge_did_to_the_id) {
+  ThreadSafeEntityCache cache;
+  auto entity = [](auto e, const std::string & id, const std::string & original_id, const std::string & peer) {
+    e.id = id;
+    e.original_id = original_id;
+    e.source = "peer:" + peer;
+    e.contributors = {"peer:" + peer};
+    return e;
+  };
+  auto publish = [&cache](std::vector<Component> components, std::vector<App> apps,
+                          const std::unordered_map<std::string, PeerDrops> & drops = {}) {
+    auto index = std::make_shared<const PeerIdIndex>(make_peer_id_index({}, components, apps, {}, drops));
+    cache.update_all({}, std::move(components), std::move(apps), {}, {}, index);
+  };
+  auto served = [&cache](SovdEntityType type, const std::string & peer, const std::string & id) {
+    return served_entity_id(cache.get_peer_id_index(), type, peer, id);
+  };
 
-  manager.update_peer_contributors({
-      {"with_peers", {"peer_a"}}, {"empty_entry", {}},  // caller bug / stale placeholder - must be dropped
-  });
-  EXPECT_TRUE(manager.has_peer_contributors("with_peers"));
-  // Empty list must not count as "has peer contributors" - otherwise the
-  // fan-out gate would skip fan-out with no contributor to fall back on.
-  EXPECT_FALSE(manager.has_peer_contributors("empty_entry"));
-  EXPECT_TRUE(manager.get_peer_contributors("empty_entry").empty());
+  // Nothing published yet: every ID is taken as it is.
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "sensor"), std::optional<std::string>("sensor"));
+
+  // Admitted under the peer's own ID.
+  publish({}, {entity(App{}, "sensor", "", "peer_a")});
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "sensor"), std::optional<std::string>("sensor"));
+
+  // Renamed: the prefixed ID is the one served here.
+  publish({}, {entity(App{}, "peer_a__shared", "shared", "peer_a")});
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "shared"), std::optional<std::string>("peer_a__shared"));
+  // The rename is of the peer that was renamed; another peer never declared the ID.
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_b", "shared").has_value());
+
+  // A rename recorded for an App does not apply to a Component or a Function of the same ID.
+  EXPECT_FALSE(served(SovdEntityType::COMPONENT, "peer_a", "shared").has_value());
+  EXPECT_FALSE(served(SovdEntityType::FUNCTION, "peer_a", "shared").has_value());
+  EXPECT_FALSE(served(SovdEntityType::AREA, "peer_a", "shared").has_value());
+  publish({entity(Component{}, "peer_a__ecu", "ecu", "peer_a")}, {entity(App{}, "ecu", "", "peer_a")});
+  EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "ecu"), std::optional<std::string>("peer_a__ecu"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "ecu"), std::optional<std::string>("ecu"));
+
+  // Dropped: no ID names the entity here, and a drop is of one type only.
+  PeerDrops dropped;
+  dropped.apps = {"gone"};
+  publish({entity(Component{}, "gone", "", "peer_a")}, {}, {{"peer_a", dropped}});
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_a", "gone").has_value());
+  EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "gone"), std::optional<std::string>("gone"));
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_b", "gone").has_value());
+
+  // Only a recorded rename is reversed: an ID that reads like the peer's prefix is left alone,
+  // whoever owns it.
+  publish({}, {entity(App{}, "peer_a__x", "", "peer_a"), entity(App{}, "x", "", "peer_a"),
+               entity(App{}, "peer_a__y", "", "peer_b")});
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "peer_a__x"), std::optional<std::string>("peer_a__x"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "x"), std::optional<std::string>("x"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_b", "peer_a__y"), std::optional<std::string>("peer_a__y"));
+
+  // An empty peer or ID names nothing to look up.
+  EXPECT_EQ(served(SovdEntityType::APP, "", "sensor"), std::optional<std::string>("sensor"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", ""), std::optional<std::string>(""));
+
+  // An ID the peer never declared names whatever holds it here: a type without IDs of its own,
+  // a peer the merge recorded nothing for, and an ID of a peer that declared other IDs.
+  EXPECT_FALSE(served(SovdEntityType::UNKNOWN, "peer_a", "sensor").has_value());
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_z", "sensor").has_value());
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_a", "admin").has_value());
 }
 
-TEST(AggregationManager, routing_table_replaces_on_update) {
-  auto config = make_config(0);
-  AggregationManager manager(config);
+TEST(PeerIds, is_discovery_route_accepts_entity_details_and_relationship_collections_only) {
+  // Details of each collection, as the callers pass them (with the API prefix) and without it.
+  for (const char * collection : {"areas", "components", "apps", "functions"}) {
+    EXPECT_TRUE(is_discovery_route(std::string("/api/v1/") + collection + "/x")) << collection;
+    EXPECT_TRUE(is_discovery_route(std::string("/") + collection + "/x")) << collection;
+    EXPECT_TRUE(is_discovery_route(std::string("/api/v1/") + collection + "/x?view=full")) << collection;
+  }
 
-  std::unordered_map<std::string, std::string> table1;
-  table1["entity_a"] = "peer_1";
-  manager.update_routing_table(table1);
-  EXPECT_TRUE(manager.find_peer_for_entity("entity_a").has_value());
+  // Every relationship collection, under the entity it belongs to.
+  const std::vector<std::pair<std::string, std::vector<std::string>>> relationships = {
+      {"areas", {"subareas", "components", "contains"}},
+      {"components", {"subcomponents", "hosts", "depends-on"}},
+      {"apps", {"depends-on", "is-located-on", "belongs-to"}},
+      {"functions", {"hosts"}},
+  };
+  for (const auto & [collection, relations] : relationships) {
+    for (const auto & relation : relations) {
+      std::string path = "/api/v1/";
+      path.append(collection).append("/x/").append(relation);
+      EXPECT_TRUE(is_discovery_route(path)) << path;
+      EXPECT_TRUE(is_discovery_route(path + "?limit=1")) << path;
+    }
+  }
 
-  // Replace with different table
-  std::unordered_map<std::string, std::string> table2;
-  table2["entity_b"] = "peer_2";
-  table2["entity_c"] = "peer_3";
-  manager.update_routing_table(table2);
+  // Resources of an entity are not discovery.
+  for (const char * resource : {"data", "operations", "faults", "configurations", "logs", "bulk-data", "triggers",
+                                "cyclic-subscriptions", "scripts", "data/temperature", "faults/F1"}) {
+    for (const char * collection : {"areas", "components", "apps", "functions"}) {
+      const std::string path = std::string("/api/v1/") + collection + "/x/" + resource;
+      EXPECT_FALSE(is_discovery_route(path)) << path;
+    }
+  }
+  // The one trailing slash every route accepts is not part of the route.
+  EXPECT_TRUE(is_discovery_route("/api/v1/apps/x/"));
+  EXPECT_TRUE(is_discovery_route("/api/v1/apps/x/?view=full"));
+  EXPECT_TRUE(is_discovery_route("/api/v1/apps/x/depends-on/"));
+  EXPECT_TRUE(is_discovery_route("/api/v1/areas/x/subareas/?limit=1"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/data/"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x//"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/depends-on//"));
+  // A relationship name in the query does not make a resource a relationship.
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/data?q=hosts"));
 
-  EXPECT_FALSE(manager.find_peer_for_entity("entity_a").has_value());  // Old entry gone
+  // Not an entity route: the collection list, an empty ID, a path one level too deep, an unknown
+  // collection, a relationship that is not one, and degenerate input.
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/areas/x/subareas/y"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/areas/x/subareas/y/data"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/areas/x/hosts/y"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/widgets/x"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/widgets"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/health"));
+  EXPECT_FALSE(is_discovery_route("/api/v1"));
+  EXPECT_FALSE(is_discovery_route("apps/x"));
+  EXPECT_FALSE(is_discovery_route(""));
+  EXPECT_FALSE(is_discovery_route("/"));
+}
 
-  auto result_b = manager.find_peer_for_entity("entity_b");
-  ASSERT_TRUE(result_b.has_value());
-  EXPECT_EQ(*result_b, "peer_2");
+namespace {
 
-  auto result_c = manager.find_peer_for_entity("entity_c");
-  ASSERT_TRUE(result_c.has_value());
-  EXPECT_EQ(*result_c, "peer_3");
+/// An App `peer` contributes, served here as `id`; renamed from `original_id` when that is set.
+App peer_app(const std::string & id, const std::string & original_id, const std::string & peer,
+             const std::string & name = "") {
+  App app;
+  app.id = id;
+  app.name = name.empty() ? id : name;
+  app.original_id = original_id;
+  app.source = "peer:" + peer;
+  app.contributors = {"peer:" + peer};
+  return app;
+}
+
+/// The index a refresh publishes with `apps` and the merge's `drops`.
+std::shared_ptr<const PeerIdIndex> index_of(const std::vector<App> & apps,
+                                            const std::unordered_map<std::string, PeerDrops> & drops = {}) {
+  return std::make_shared<const PeerIdIndex>(make_peer_id_index({}, {}, apps, {}, drops));
+}
+
+std::optional<std::string> some(const std::string & text) {
+  return text;
+}
+
+constexpr const char * kPeerUrl = "http://127.0.0.1:9000";
+
+}  // namespace
+
+TEST(PeerIds, rewrite_to_served_ids_removes_references_the_peer_never_declared) {
+  const auto index = index_of({peer_app("sensor", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")});
+  auto body = nlohmann::json::parse(R"({
+    "id": "sensor", "name": "sensor", "type": "app",
+    "_links": {"self": "/api/v1/apps/sensor", "admin": "/api/v1/apps/admin", "shared": "/api/v1/apps/shared/data"},
+    "x-medkit": {"component_id": "ecu", "hosts": ["sensor", "admin"]}
+  })");
+  ASSERT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerUrl, index), ServedIdRewrite::kRewritten);
+  // Through this gateway `admin` and `ecu` name local entities: the peer declared neither.
+  EXPECT_EQ(body["_links"]["self"], "/api/v1/apps/sensor");
+  EXPECT_FALSE(body["_links"].contains("admin")) << body.dump();
+  EXPECT_EQ(body["_links"]["shared"], "/api/v1/apps/peer_a__shared/data");
+  EXPECT_FALSE(body["x-medkit"].contains("component_id")) << body.dump();
+  EXPECT_EQ(body["x-medkit"]["hosts"], nlohmann::json::array({"sensor"}));
+
+  // Before any index is published, every ID is taken as it is.
+  auto unindexed =
+      nlohmann::json::parse(R"({"id": "sensor", "type": "app", "_links": {"admin": "/api/v1/apps/admin"}})");
+  EXPECT_EQ(rewrite_to_served_ids(unindexed, "peer_a", kPeerUrl, nullptr), ServedIdRewrite::kUnchanged);
+  EXPECT_EQ(unindexed["_links"]["admin"], "/api/v1/apps/admin");
+}
+
+TEST(PeerIds, served_entity_uri_names_the_entity_of_a_location_as_it_is_served_here) {
+  PeerDrops drops;
+  drops.apps = {"dropped"};
+  const auto index = index_of({peer_app("camera_driver", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")},
+                              {{"peer_a", drops}});
+  const auto served = [&index](const std::string & uri) {
+    return served_entity_uri(index, "peer_a", kPeerUrl, uri);
+  };
+  EXPECT_EQ(served("/api/v1/apps/shared/operations/op/executions/e1"),
+            some("/api/v1/apps/peer_a__shared/operations/op/executions/e1"));
+  EXPECT_EQ(served("/api/v1/apps/shared/locks?owner=/apps/x"), some("/api/v1/apps/peer_a__shared/locks?owner=/apps/x"));
+  EXPECT_EQ(served("/api/v1/apps/camera_driver/locks/l1"), some("/api/v1/apps/camera_driver/locks/l1"));
+  // A dropped entity, or one the peer never declared, has no address here.
+  EXPECT_FALSE(served("/api/v1/apps/dropped/locks/l1").has_value());
+  EXPECT_FALSE(served("/api/v1/apps/admin/locks/l1").has_value());
+  // The ID is read percent-decoded and written back decoded.
+  EXPECT_EQ(served("/api/v1/apps/camera%5Fdriver/locks/l1"), some("/api/v1/apps/camera_driver/locks/l1"));
+  EXPECT_EQ(served("/api/v1/apps/%73hared/locks/l1"), some("/api/v1/apps/peer_a__shared/locks/l1"));
+  // An escape that decodes to no valid entity ID, and a malformed one, name nothing.
+  EXPECT_FALSE(served("/api/v1/apps/camera%2Fdriver/locks/l1").has_value());
+  EXPECT_FALSE(served("/api/v1/apps/camera%5/locks/l1").has_value());
+  EXPECT_FALSE(served("/api/v1/apps/camera%zzdriver/locks/l1").has_value());
+  // A URI that names no entity is passed on as sent.
+  EXPECT_EQ(served("/api/v1/updates/u1/status"), some("/api/v1/updates/u1/status"));
+  EXPECT_EQ(served_entity_uri(index, "", kPeerUrl, "/api/v1/apps/admin"), some("/api/v1/apps/admin"));
+}
+
+TEST(PeerIds, an_absolute_entity_uri_is_the_peers_only_on_its_origin_and_is_served_as_a_path) {
+  const auto index =
+      index_of({peer_app("camera_driver", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")});
+  const auto served = [&index](const std::string & peer_url, const std::string & uri) {
+    return served_entity_uri(index, "peer_a", peer_url, uri);
+  };
+  EXPECT_EQ(served(kPeerUrl, "http://127.0.0.1:9000/api/v1/apps/shared/x?q=1"),
+            some("/api/v1/apps/peer_a__shared/x?q=1"));
+  EXPECT_EQ(served(kPeerUrl, "http://127.0.0.1:9000/api/v1/apps/camera_driver/x"),
+            some("/api/v1/apps/camera_driver/x"));
+  EXPECT_EQ(served(kPeerUrl, "HTTP://127.0.0.1:09000/api/v1/apps/shared"), some("/api/v1/apps/peer_a__shared"));
+  EXPECT_EQ(served("http://peer.local", "http://PEER.local:80/api/v1/apps/shared"),
+            some("/api/v1/apps/peer_a__shared"));
+  EXPECT_EQ(served("https://peer.local:443/", "https://peer.local/api/v1/apps/shared"),
+            some("/api/v1/apps/peer_a__shared"));
+  EXPECT_EQ(served("http://[::1]:9000", "http://[::1]:9000/api/v1/apps/shared"), some("/api/v1/apps/peer_a__shared"));
+  // On another port, scheme or host, behind a user, or past the API root of the
+  // path, an absolute URI is a link elsewhere and is left as sent, even when
+  // its path names an ID the peer never declared.
+  for (const std::string other :
+       {"http://127.0.0.1:9001/api/v1/apps/admin", "https://127.0.0.1:9000/api/v1/apps/admin",
+        "https://vendor.example/api/v1/components/ecu/manual", "http://user@127.0.0.1:9000/api/v1/apps/admin",
+        "http://127.0.0.1:9000/docs/api/v1/apps/admin", "ftp://127.0.0.1:9000/api/v1/apps/admin"}) {
+    EXPECT_EQ(served(kPeerUrl, other), some(other)) << other;
+  }
+  // With no base URL for the peer, no absolute URI is its own.
+  EXPECT_EQ(served("", "http://127.0.0.1:9000/api/v1/apps/admin"), some("http://127.0.0.1:9000/api/v1/apps/admin"));
+
+  // The walk over a discovery response reads every string the same way.
+  auto body = nlohmann::json::parse(R"({
+    "id": "camera_driver", "type": "app",
+    "description": "https://vendor.example/api/v1/apps/admin/manual",
+    "_links": {"self": "http://127.0.0.1:9000/api/v1/apps/camera_driver", "shared": "http://127.0.0.1:9000/api/v1/apps/shared"}
+  })");
+  ASSERT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerUrl, index), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(body["description"], "https://vendor.example/api/v1/apps/admin/manual");
+  EXPECT_EQ(body["_links"]["self"], "/api/v1/apps/camera_driver");
+  EXPECT_EQ(body["_links"]["shared"], "/api/v1/apps/peer_a__shared");
+}
+
+TEST(PeerIds, a_rewrite_that_would_grow_past_the_bound_is_not_made) {
+  // A renamed App whose served name, and in the second index ID, is 1 MB:
+  // every object that names it grows by about that much.
+  constexpr size_t kLong = 1024 * 1024;
+  constexpr size_t kFits = kMaxServedIdRewriteGrowth / kLong - 1;
+  constexpr size_t kPast = kMaxServedIdRewriteGrowth / kLong + 1;
+  const auto by_name = index_of({peer_app("peer_a__shared", "shared", "peer_a", std::string(kLong, 'n'))});
+  const auto naming = [](size_t objects) {
+    nlohmann::json items = nlohmann::json::array();
+    for (size_t i = 0; i < objects; ++i) {
+      items.push_back({{"id", "shared"}, {"type", "app"}, {"name", "x"}});
+    }
+    return nlohmann::json{{"items", items}};
+  };
+  auto fits = naming(kFits);
+  EXPECT_EQ(rewrite_to_served_ids(fits, "peer_a", kPeerUrl, by_name), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(fits["items"][kFits - 1]["name"].get_ref<const std::string &>().size(), kLong);
+  auto past = naming(kPast);
+  EXPECT_EQ(rewrite_to_served_ids(past, "peer_a", kPeerUrl, by_name), ServedIdRewrite::kTooLarge);
+
+  // A resource answer is charged the same way, per field it rewrites.
+  const auto by_id = index_of({peer_app("peer_a__" + std::string(kLong, 'i'), "shared", "peer_a")});
+  const auto entity_ids = [](size_t items) {
+    nlohmann::json list = nlohmann::json::array();
+    for (size_t i = 0; i < items; ++i) {
+      list.push_back({{"id", "t" + std::to_string(i)}, {"x-medkit", {{"entity_id", "shared"}}}});
+    }
+    return nlohmann::json{{"items", list}};
+  };
+  auto answer_fits = entity_ids(kFits);
+  EXPECT_EQ(rewrite_resource_to_served_ids(answer_fits, "/api/v1/apps/shared/data", 200, "peer_a", kPeerUrl, by_id),
+            ServedIdRewrite::kRewritten);
+  auto answer_past = entity_ids(kPast);
+  EXPECT_EQ(rewrite_resource_to_served_ids(answer_past, "/api/v1/apps/shared/data", 200, "peer_a", kPeerUrl, by_id),
+            ServedIdRewrite::kTooLarge);
+}
+
+TEST(PeerIds, served_member_qualified_id_names_the_member_half_as_it_is_served_here) {
+  PeerDrops drops;
+  drops.apps = {"dropped"};
+  const auto index = index_of({peer_app("calibration", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")},
+                              {{"peer_a", drops}});
+  const auto qualified = [&index](const std::string & id) {
+    return served_member_qualified_id(index, "peer_a", id);
+  };
+  EXPECT_EQ(qualified("shared:gain"), some("peer_a__shared:gain"));
+  EXPECT_EQ(qualified("calibration:gain"), some("calibration:gain"));
+  // Split at the first colon: the rest is the item's own name.
+  EXPECT_EQ(qualified("shared:qos:depth"), some("peer_a__shared:qos:depth"));
+  // A member the merge dropped, or one the peer never declared, addresses nothing here.
+  EXPECT_FALSE(qualified("dropped:gain").has_value());
+  EXPECT_FALSE(qualified("admin:gain").has_value());
+  // No member half: a bare name, and a colon after text that is no entity ID.
+  EXPECT_EQ(qualified("gain"), some("gain"));
+  EXPECT_EQ(qualified("ns.a:b"), some("ns.a:b"));
+  EXPECT_EQ(served_member_qualified_id(index, "", "shared:gain"), some("shared:gain"));
+}
+
+TEST(AggregationManager, peer_targets_skip_contributors_that_name_no_peer) {
+  Area area;
+  area.id = "with_peers";
+  // A "peer:" entry with no name is a caller bug or a stale placeholder: it
+  // names no peer to ask. A peer listed twice is asked once.
+  area.contributors = {"local", "peer:", "peer:peer_a", "peer:peer_a"};
+  EXPECT_EQ(peer_targets_of(area), (std::vector<PeerTarget>{{"peer_a", "with_peers"}}));
 }
 
 // =============================================================================
@@ -540,10 +884,11 @@ TEST(AggregationManager, get_peer_url_returns_empty_for_unknown_peer) {
 // =============================================================================
 
 // @verifies REQ_INTEROP_003
-TEST(AggregationManager, forward_strips_peer_prefix_from_path) {
-  // This tests the path rewriting logic: when a collision-renamed entity
-  // (e.g., peer_0__camera_driver) is forwarded to the peer, the peer prefix
-  // must be stripped so the peer receives the original entity ID.
+TEST(AggregationManager, forward_sends_a_peer_prefixed_path_as_given) {
+  // The path is not rewritten here: a caller forwarding a request for an entity
+  // renamed on collision (e.g., peer_0__camera_driver) names it by the id the
+  // peer knows it by, from the rename recorded on the entity. A path that still
+  // carries the prefix is sent as it is, because it can be a peer's own id.
   auto config = make_config(1);
   AggregationManager manager(config);
 
@@ -553,10 +898,8 @@ TEST(AggregationManager, forward_strips_peer_prefix_from_path) {
   req.path = "/api/v1/apps/peer_0__camera_driver/data";
   httplib::Response res;
 
-  // The peer is unreachable, so we get 502. But the test verifies the path
-  // rewriting happened. The peer_client receives the stripped path.
-  // We verify the forward completes without crashing and returns 502
-  // (peer unreachable), not 404 (wrong entity ID).
+  // The peer is unreachable, so we get 502. We verify the forward completes
+  // without crashing and returns 502 (peer unreachable).
   manager.forward_request("peer_0", req, res);
 
   // The peer is unreachable, so we get 502 (not a routing error like 404)
@@ -580,9 +923,10 @@ TEST(AggregationManager, forward_preserves_path_without_prefix) {
   EXPECT_EQ(res.status, 502);
 }
 
-TEST(AggregationManager, forward_strips_only_matching_peer_prefix) {
-  // Verify that prefix stripping only removes the correct peer prefix,
-  // not an arbitrary occurrence of the separator.
+TEST(AggregationManager, forward_to_the_peer_a_path_prefix_names_sends_it_as_given) {
+  // Forwarding to the peer whose name the entity id starts with does not
+  // strip it either: whether `peer_1__` is a rename is recorded on the entity,
+  // not spelled in the path.
   auto config = make_config(2);
   AggregationManager manager(config);
 
@@ -929,10 +1273,11 @@ TEST(AggregationManager, forward_to_target_path_addresses_the_path_the_caller_ch
   EXPECT_EQ(seen_path, "/api/v1/apps/pressure_sensor/data/chassis/brakes/pressure");
 }
 
-TEST(AggregationManager, forward_to_target_path_strips_the_peer_prefix_from_the_target) {
+TEST(AggregationManager, forward_to_target_path_sends_the_target_as_given) {
   // A member renamed on collision is known to its own gateway by the original
-  // id, and the target path is built from the merged id, so the rewrite has to
-  // reach the path the caller supplied rather than the one the client sent.
+  // id, and the caller builds the target path from the rename recorded on the
+  // member. The target is sent as given: one that still reads `peer_0__...` is
+  // the peer's own id, which stripping by spelling would turn into another.
   MockPeerServer mock;
   std::string seen_path;
   mock.server().Get(R"(/api/v1/(.+))", [&seen_path](const httplib::Request & req, httplib::Response & res) {
@@ -958,7 +1303,7 @@ TEST(AggregationManager, forward_to_target_path_strips_the_peer_prefix_from_the_
   manager.forward_request("peer_0", req, res, "/api/v1/apps/peer_0__shared_sensor/data/chassis/brakes/pressure");
 
   EXPECT_EQ(res.status, 200);
-  EXPECT_EQ(seen_path, "/api/v1/apps/shared_sensor/data/chassis/brakes/pressure");
+  EXPECT_EQ(seen_path, "/api/v1/apps/peer_0__shared_sensor/data/chassis/brakes/pressure");
 }
 
 TEST(AggregationManager, forward_to_target_path_refuses_a_target_outside_the_api) {
@@ -1156,10 +1501,11 @@ TEST(AggregationManager, fetch_and_merge_remaps_function_hosts_after_app_collisi
                       res.set_content(R"({"items":[]})", "application/json");
                     });
 
-  // Apps: one app "camera_driver" that will collide with local
+  // Apps: "camera_driver", which will collide with local, and "lidar_driver"
   mock.server().Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
     nlohmann::json items = nlohmann::json::array();
     items.push_back({{"id", "camera_driver"}, {"name", "Camera Driver"}});
+    items.push_back({{"id", "lidar_driver"}, {"name", "Lidar Driver"}});
     res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
   });
 
@@ -1205,9 +1551,10 @@ TEST(AggregationManager, fetch_and_merge_remaps_function_hosts_after_app_collisi
   auto result = manager.fetch_and_merge_peer_entities({}, {}, {local_app}, {});
 
   // The remote app should be prefixed
-  ASSERT_EQ(result.apps.size(), 2u);
+  ASSERT_EQ(result.apps.size(), 3u);
   EXPECT_EQ(result.apps[0].id, "camera_driver");            // local
   EXPECT_EQ(result.apps[1].id, "peer_cam__camera_driver");  // remote, prefixed
+  EXPECT_EQ(result.apps[2].id, "lidar_driver");             // remote, no collision
 
   // The remote function's hosts should reference the prefixed app ID
   ASSERT_EQ(result.functions.size(), 1u);
@@ -1326,7 +1673,8 @@ void install_complete_peer(httplib::Server & svr, PeerFaults & faults) {
   });
 
   svr.Get("/api/v1/components", [](const httplib::Request &, httplib::Response & res) {
-    res.set_content(R"({"items":[{"id":"robot_alpha","name":"Robot Alpha","x-medkit":{"source":"manifest"}}]})",
+    res.set_content(R"({"items":[{"id":"robot_alpha","name":"Robot Alpha","x-medkit":{"source":"manifest"}},)"
+                    R"({"id":"compute_unit","name":"Compute Unit","x-medkit":{"source":"manifest"}}]})",
                     "application/json");
   });
   // The nested list carries ids and names, as the gateway's own collection
@@ -1340,6 +1688,11 @@ void install_complete_peer(httplib::Server & svr, PeerFaults & faults) {
     res.set_content(R"({"items":[]})", "application/json");
   });
   svr.Get(R"(/api/v1/components/([^/]+))", [&faults](const httplib::Request & req, httplib::Response & res) {
+    if (req.matches[1].str() == "compute_unit") {
+      res.set_content(R"({"id":"compute_unit","name":"Compute Unit","x-medkit":{"source":"manifest"}})",
+                      "application/json");
+      return;
+    }
     if (req.matches[1].str() != "perception_ecu") {
       res.set_content(R"({"id":"robot_alpha","name":"Robot Alpha","x-medkit":{"source":"manifest"}})",
                       "application/json");
@@ -1529,7 +1882,7 @@ TEST(AggregationManager, a_peer_reporting_one_entity_as_not_responding_still_des
                       "application/json");
       return;
     }
-    res.set_content(R"({"id":"ecu_b","name":"ECU B","x-medkit":{"source":"manifest","dependsOn":["compute_unit"]}})",
+    res.set_content(R"({"id":"ecu_b","name":"ECU B","x-medkit":{"source":"manifest","dependsOn":["ecu_c"]}})",
                     "application/json");
   });
   mock.server().Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
@@ -1796,6 +2149,61 @@ TEST(AggregationManager, fan_out_get_partial_results_one_peer_fails) {
   EXPECT_EQ(result.failed_peers[0], "peer_bad");
 }
 
+TEST(AggregationManager, fan_out_get_counts_a_peer_that_does_not_serve_the_resource_as_an_answer) {
+  // One peer has faults.enabled: false and answers 404
+  // x-medkit-resource-not-supported. It holds no faults: the result is
+  // complete, not partial with that peer failed. Another 404 (no vendor code)
+  // still fails, so the rule is the vendor code and not the status.
+  auto make_peer = [](MockPeerServer & mock, int status, const std::string & body) {
+    mock.server().Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+      res.set_content(R"({"status":"healthy"})", "application/json");
+    });
+    mock.server().Get("/api/v1/faults", [status, body](const httplib::Request &, httplib::Response & res) {
+      res.status = status;
+      res.set_content(body, "application/json");
+    });
+  };
+  MockPeerServer mock_ok;
+  make_peer(mock_ok, 200, R"({"items":[{"code":"F1"}]})");
+  MockPeerServer mock_off;
+  make_peer(mock_off, 404,
+            R"({"error_code":"vendor-error","vendor_code":"x-medkit-resource-not-supported",)"
+            R"("message":"Resource 'faults' is not supported on this gateway","parameters":{"resource":"faults"}})");
+  MockPeerServer mock_404;
+  make_peer(mock_404, 404, R"({"error_code":"vendor-error","vendor_code":"x-medkit-other","message":"no"})");
+  const int port_ok = mock_ok.start();
+  const int port_off = mock_off.start();
+  const int port_404 = mock_404.start();
+  auto config_for = [](const std::string & second, int second_port, int first_port) {
+    AggregationConfig config;
+    config.enabled = true;
+    config.timeout_ms = 5000;
+    for (const auto & [name, port] : {std::pair<std::string, int>{"peer_ok", first_port}, {second, second_port}}) {
+      AggregationConfig::PeerConfig peer;
+      peer.name = name;
+      peer.url = "http://127.0.0.1:" + std::to_string(port);
+      config.peers.push_back(peer);
+    }
+    return config;
+  };
+
+  AggregationManager manager(config_for("peer_off", port_off, port_ok));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto result = manager.fan_out_get("/api/v1/faults", "");
+  ASSERT_EQ(result.merged_items.size(), 1u);
+  EXPECT_FALSE(result.is_partial);
+  EXPECT_TRUE(result.failed_peers.empty());
+
+  AggregationManager other(config_for("peer_404", port_404, port_ok));
+  other.check_all_health();
+  ASSERT_EQ(other.healthy_peer_count(), 2u);
+  auto failed = other.fan_out_get("/api/v1/faults", "");
+  EXPECT_TRUE(failed.is_partial);
+  ASSERT_EQ(failed.failed_peers.size(), 1u);
+  EXPECT_EQ(failed.failed_peers[0], "peer_404");
+}
+
 TEST(AggregationManager, instance_id_is_random_per_manager) {
   AggregationConfig config;
   config.enabled = true;
@@ -2057,13 +2465,14 @@ TEST(AggregationManager, concurrent_add_remove_and_health_check_no_crash) {
     }
   });
 
-  // Thread 4: routing table mutations (exclusive lock contention)
+  // Thread 4: leaf warning publication (exclusive lock contention)
   auto routing = std::async(std::launch::async, [&]() {
     for (int i = 0; i < NUM_ITERATIONS; ++i) {
-      std::unordered_map<std::string, std::string> table;
-      table["entity_" + std::to_string(i)] = "peer_" + std::to_string(i % 10);
-      manager.update_routing_table(table);
-      (void)manager.find_peer_for_entity("entity_" + std::to_string(i));
+      LeafCollisionWarning warning;
+      warning.entity_id = "entity_" + std::to_string(i);
+      warning.peer_names = {"peer_" + std::to_string(i % 10)};
+      manager.set_leaf_warnings({warning});
+      (void)manager.get_leaf_warnings();
     }
   });
 
@@ -2079,7 +2488,7 @@ TEST(AggregationManager, concurrent_add_remove_and_health_check_no_crash) {
 }
 
 TEST(AggregationManager, concurrent_fan_out_with_peer_mutations) {
-  // Similar stress test but includes fan_out_get and routing table operations
+  // Similar stress test but includes fan_out_get and leaf warning publication
   MockPeerServer mock;
   mock.server().Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
     res.set_content(R"({"status":"healthy"})", "application/json");
@@ -2113,13 +2522,14 @@ TEST(AggregationManager, concurrent_fan_out_with_peer_mutations) {
     }
   });
 
-  // Thread 2: routing table mutations
+  // Thread 2: leaf warning publication
   auto routing_writer = std::async(std::launch::async, [&]() {
     for (int i = 0; i < ITERATIONS; ++i) {
-      std::unordered_map<std::string, std::string> table;
-      table["entity_" + std::to_string(i)] = "stable_peer";
-      manager.update_routing_table(table);
-      (void)manager.find_peer_for_entity("entity_" + std::to_string(i));
+      LeafCollisionWarning warning;
+      warning.entity_id = "entity_" + std::to_string(i);
+      warning.peer_names = {"stable_peer"};
+      manager.set_leaf_warnings({warning});
+      (void)manager.get_leaf_warnings();
     }
   });
 
@@ -2442,4 +2852,1019 @@ TEST(AggregationManager, retains_nothing_for_a_peer_that_never_answered) {
   EXPECT_TRUE(result.apps.empty());
   EXPECT_TRUE(result.components.empty());
   EXPECT_TRUE(result.routing_table.empty());
+}
+
+// The ID a peer entity is served under when another peer declares the same ID.
+namespace {
+
+/// Mock peer declaring `apps`, `functions` and `components` (manifest source). `/apps` answers 500 while
+/// `fail_apps` is set.
+void install_declaring_peer(httplib::Server & svr, const nlohmann::json & apps, const nlohmann::json & functions,
+                            const std::atomic<bool> & fail_apps,
+                            const nlohmann::json & components = nlohmann::json::array()) {
+  svr.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  svr.Get("/api/v1/areas", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/components", [components](const httplib::Request &, httplib::Response & res) {
+    res.set_content(nlohmann::json({{"items", components}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/components/([^/]+))", [components](const httplib::Request & req, httplib::Response & res) {
+    for (const auto & c : components) {
+      if (c.value("id", "") == req.matches[1].str()) {
+        res.set_content(c.dump(), "application/json");
+        return;
+      }
+    }
+    res.status = 404;
+  });
+  svr.Get(R"(/api/v1/components/([^/]+)/subcomponents)", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/apps", [apps, &fail_apps](const httplib::Request &, httplib::Response & res) {
+    if (fail_apps.load()) {
+      res.status = 500;
+      res.set_content(R"({"error_code":"internal-error","message":"x"})", "application/json");
+      return;
+    }
+    res.set_content(nlohmann::json({{"items", apps}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/apps/([^/]+)/(operations|data))", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/functions", [functions](const httplib::Request &, httplib::Response & res) {
+    res.set_content(nlohmann::json({{"items", functions}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/functions/([^/]+))", [functions](const httplib::Request & req, httplib::Response & res) {
+    for (const auto & f : functions) {
+      if (f.value("id", "") == req.matches[1].str()) {
+        res.set_content(f.dump(), "application/json");
+        return;
+      }
+    }
+    res.status = 404;
+  });
+}
+
+nlohmann::json declared(const std::string & id) {
+  return nlohmann::json{{"id", id}, {"name", id}, {"x-medkit", {{"source", "manifest"}}}};
+}
+
+template <class Entity>
+const Entity * find_by_id(const std::vector<Entity> & entities, const std::string & id) {
+  for (const auto & e : entities) {
+    if (e.id == id) {
+      return &e;
+    }
+  }
+  return nullptr;
+}
+
+AggregationConfig two_peer_config(int port_a, int port_b) {
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 2000;
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(port_a), "peer_a"});
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(port_b), "peer_b"});
+  return config;
+}
+
+}  // namespace
+
+TEST(AggregationManagerBareId, an_app_id_two_peers_declare_stays_with_the_same_peer_across_refreshes) {
+  std::atomic<bool> a_fails{false};
+  std::atomic<bool> b_fails{false};
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(), a_fails);
+  install_declaring_peer(b.server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(), b_fails);
+  AggregationManager manager(two_peer_config(a.start(), b.start()));
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const App * camera = find_by_id(first.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  ASSERT_EQ(camera->source, "peer:peer_a");
+  ASSERT_NE(find_by_id(first.apps, "peer_b__camera"), nullptr);
+
+  // peer_a stays reachable; one read of its /apps fails.
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto second = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(second.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  EXPECT_EQ(camera->source, "peer:peer_a")
+      << "App 'camera' moved to " << camera->source << " (routed to '" << camera->routed_to << "')";
+  EXPECT_EQ(find_by_id(second.apps, "peer_a__camera"), nullptr) << "peer_a's camera was renamed peer_a__camera";
+}
+
+TEST(AggregationManagerBareId, a_cross_type_id_two_peers_declare_stays_with_the_same_peer_across_refreshes) {
+  std::atomic<bool> a_fails{false};
+  std::atomic<bool> b_fails{false};
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("x")}), nlohmann::json::array(), a_fails);
+  install_declaring_peer(b.server(), nlohmann::json::array(), nlohmann::json::array({declared("x")}), b_fails);
+  AggregationManager manager(two_peer_config(a.start(), b.start()));
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  ASSERT_NE(find_by_id(first.apps, "x"), nullptr);
+  ASSERT_NE(find_by_id(first.functions, "peer_b__x"), nullptr);
+
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto second = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  EXPECT_NE(find_by_id(second.apps, "x"), nullptr) << "peer_a's App 'x' is no longer served as 'x'";
+  EXPECT_NE(find_by_id(second.functions, "peer_b__x"), nullptr) << "peer_b's Function is no longer peer_b__x";
+  EXPECT_EQ(find_by_id(second.functions, "x"), nullptr) << "peer_b's Function took the id 'x'";
+}
+
+TEST(AggregationManagerBareId, a_component_merged_with_a_local_one_stays_merged_while_an_earlier_peer_is_replayed) {
+  // peer_a's App `x` is served as peer_a__x, so it does not keep peer_b's Component off the local Component `x`.
+  std::atomic<bool> a_fails{false};
+  std::atomic<bool> b_fails{false};
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("x")}), nlohmann::json::array(), a_fails);
+  install_declaring_peer(b.server(), nlohmann::json::array(), nlohmann::json::array(), b_fails,
+                         nlohmann::json::array({declared("x")}));
+  AggregationManager manager(two_peer_config(a.start(), b.start()));
+  Component local;
+  local.id = "x";
+  local.name = "x";
+  local.source = "manifest";
+  const std::vector<Component> locals{local};
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, locals, {}, {});
+  const Component * x = find_by_id(first.components, "x");
+  ASSERT_NE(x, nullptr);
+  ASSERT_EQ(x->routed_to, "peer_b");
+  ASSERT_NE(find_by_id(first.apps, "peer_a__x"), nullptr);
+
+  // peer_a stays reachable; one read of its /apps fails.
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto second = manager.fetch_and_merge_peer_entities({}, locals, {}, {});
+  x = find_by_id(second.components, "x");
+  ASSERT_NE(x, nullptr);
+  EXPECT_EQ(x->routed_to, "peer_b") << "Component 'x' is routed to '" << x->routed_to << "'";
+  EXPECT_EQ(find_by_id(second.components, "peer_b__x"), nullptr) << "peer_b's Component was moved to peer_b__x";
+  EXPECT_NE(find_by_id(second.apps, "peer_a__x"), nullptr) << "peer_a's App is no longer peer_a__x";
+}
+
+TEST(AggregationManagerBareId,
+     a_component_merged_with_an_earlier_peers_one_stays_merged_while_another_earlier_peer_is_replayed) {
+  std::atomic<bool> no_fail{false};
+  std::atomic<bool> a_fails{false};
+  MockPeerServer z;
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(z.server(), nlohmann::json::array(), nlohmann::json::array(), no_fail,
+                         nlohmann::json::array({declared("x")}));
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("x")}), nlohmann::json::array(), a_fails);
+  install_declaring_peer(b.server(), nlohmann::json::array(), nlohmann::json::array(), no_fail,
+                         nlohmann::json::array({declared("x")}));
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 2000;
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(z.start()), "peer_z"});
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(a.start()), "peer_a"});
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(b.start()), "peer_b"});
+  AggregationManager manager(config);
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 3u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Component * x = find_by_id(first.components, "x");
+  ASSERT_NE(x, nullptr);
+  ASSERT_NE(std::find(x->contributors.begin(), x->contributors.end(), "peer:peer_b"), x->contributors.end());
+  const std::string first_route = x->routed_to;
+  ASSERT_NE(find_by_id(first.apps, "peer_a__x"), nullptr);
+
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 3u);
+  auto second = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  x = find_by_id(second.components, "x");
+  ASSERT_NE(x, nullptr);
+  EXPECT_NE(std::find(x->contributors.begin(), x->contributors.end(), "peer:peer_b"), x->contributors.end())
+      << "peer_b no longer contributes to Component 'x'";
+  EXPECT_EQ(x->routed_to, first_route) << "Component 'x' moved from '" << first_route << "' to '" << x->routed_to
+                                       << "'";
+  EXPECT_EQ(find_by_id(second.components, "peer_b__x"), nullptr) << "peer_b's Component was moved to peer_b__x";
+  EXPECT_NE(find_by_id(second.apps, "peer_a__x"), nullptr) << "peer_a's App is no longer peer_a__x";
+}
+
+TEST(AggregationManagerBareId, a_prefixed_id_stays_with_its_peer_while_that_peer_is_replayed) {
+  // Local Apps hold `camera` and `arm`, so peer_a's App `camera` and Component `arm` are served as peer_a__camera
+  // and peer_a__arm, and peer_b's own App `peer_a__camera` and Component `peer_a__arm` are prefixed in turn.
+  std::atomic<bool> a_fails{false};
+  std::atomic<bool> b_fails{false};
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(), a_fails,
+                         nlohmann::json::array({declared("arm")}));
+  install_declaring_peer(b.server(), nlohmann::json::array({declared("peer_a__camera")}), nlohmann::json::array(),
+                         b_fails, nlohmann::json::array({declared("peer_a__arm")}));
+  AggregationManager manager(two_peer_config(a.start(), b.start()));
+  std::vector<App> locals;
+  for (const char * id : {"camera", "arm"}) {
+    App local;
+    local.id = id;
+    local.name = id;
+    local.source = "manifest";
+    locals.push_back(local);
+  }
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, locals, {});
+  const App * pa = find_by_id(first.apps, "peer_a__camera");
+  ASSERT_NE(pa, nullptr);
+  ASSERT_EQ(pa->source, "peer:peer_a");
+  ASSERT_NE(find_by_id(first.apps, "peer_b__peer_a__camera"), nullptr);
+  const Component * pa_arm = find_by_id(first.components, "peer_a__arm");
+  ASSERT_NE(pa_arm, nullptr);
+  ASSERT_EQ(pa_arm->source, "peer:peer_a");
+  ASSERT_NE(find_by_id(first.components, "peer_b__peer_a__arm"), nullptr);
+
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto second = manager.fetch_and_merge_peer_entities({}, {}, locals, {});
+  pa = find_by_id(second.apps, "peer_a__camera");
+  ASSERT_NE(pa, nullptr) << "peer_a's App 'camera' is no longer served";
+  EXPECT_EQ(pa->source, "peer:peer_a") << "peer_a__camera moved to " << pa->source;
+  EXPECT_NE(find_by_id(second.apps, "peer_b__peer_a__camera"), nullptr)
+      << "peer_b's App is no longer peer_b__peer_a__camera";
+  pa_arm = find_by_id(second.components, "peer_a__arm");
+  ASSERT_NE(pa_arm, nullptr) << "peer_a's Component 'arm' is no longer served";
+  EXPECT_EQ(pa_arm->source, "peer:peer_a") << "peer_a__arm moved to " << pa_arm->source;
+  EXPECT_NE(find_by_id(second.components, "peer_b__peer_a__arm"), nullptr)
+      << "peer_b's Component is no longer peer_b__peer_a__arm";
+}
+
+// Discovered peers: a peer found over mDNS needs an address other than
+// loopback, so these peers listen on every interface and are addressed by the
+// first non-loopback IPv4 address of this host.
+namespace {
+
+std::string non_loopback_ipv4() {
+  struct ifaddrs * interfaces = nullptr;
+  std::string found;
+  if (getifaddrs(&interfaces) != 0) {
+    return found;
+  }
+  for (auto * it = interfaces; it != nullptr && found.empty(); it = it->ifa_next) {
+    if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) {
+      continue;
+    }
+    std::array<char, INET_ADDRSTRLEN> text{};
+    const auto * address = reinterpret_cast<const struct sockaddr_in *>(it->ifa_addr);
+    if (inet_ntop(AF_INET, &address->sin_addr, text.data(), text.size()) != nullptr &&
+        std::string(text.data()).rfind("127.", 0) != 0) {
+      found = text.data();
+    }
+  }
+  freeifaddrs(interfaces);
+  return found;
+}
+
+/// A mock peer listening on every interface, stopped once.
+class DiscoveredPeerServer {
+ public:
+  DiscoveredPeerServer() = default;
+  ~DiscoveredPeerServer() {
+    stop();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+  DiscoveredPeerServer(const DiscoveredPeerServer &) = delete;
+  DiscoveredPeerServer & operator=(const DiscoveredPeerServer &) = delete;
+  DiscoveredPeerServer(DiscoveredPeerServer &&) = delete;
+  DiscoveredPeerServer & operator=(DiscoveredPeerServer &&) = delete;
+
+  httplib::Server & server() {
+    return server_;
+  }
+  /// Starts listening and returns the URL a discovered peer is added with.
+  std::string start(const std::string & ip) {
+    const int port = server_.bind_to_any_port("0.0.0.0");
+    thread_ = std::thread([this]() {
+      server_.listen_after_bind();
+    });
+    server_.wait_until_ready();
+    return "http://" + ip + ":" + std::to_string(port);
+  }
+  void stop() {
+    if (!stop_issued_) {
+      stop_issued_ = true;
+      server_.stop();
+    }
+  }
+
+ private:
+  httplib::Server server_;
+  std::thread thread_;
+  bool stop_issued_{false};
+};
+
+}  // namespace
+
+// A discovered peer keeps its first-seen place in the peer order, through an
+// expiry and through a goodbye, so the bare ID it held comes back to it.
+TEST(AggregationManagerBareId, a_discovered_peer_that_announces_again_gets_its_bare_id_back) {
+  const std::string ip = non_loopback_ipv4();
+  ASSERT_FALSE(ip.empty()) << "no non-loopback IPv4 address on this host";
+  const std::atomic<bool> no_failure{false};
+  DiscoveredPeerServer a;
+  DiscoveredPeerServer b;
+  DiscoveredPeerServer a_again;
+  DiscoveredPeerServer a_third;
+  for (auto * peer : {&a, &b, &a_again, &a_third}) {
+    install_declaring_peer(peer->server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(),
+                           no_failure);
+  }
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 1000;
+  config.discovered_peer_expiry_ms = 0;
+  AggregationManager manager(config);
+  manager.add_discovered_peer(a.start(ip), "d_a");
+  manager.add_discovered_peer(b.start(ip), "d_b");
+  ASSERT_EQ(manager.peer_count(), 2u);
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const App * camera = find_by_id(first.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  ASSERT_EQ(camera->source, "peer:d_a");
+
+  a.stop();
+  manager.check_all_health();
+  manager.expire_discovered_peers();
+  ASSERT_EQ(manager.peer_count(), 1u) << "d_a was not removed";
+  auto during = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(during.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  ASSERT_EQ(camera->source, "peer:d_b");
+
+  manager.add_discovered_peer(a_again.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto back = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(back.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  EXPECT_EQ(camera->source, "peer:d_a") << "after an expiry, 'camera' stays with " << camera->source;
+
+  manager.remove_discovered_peer("d_a");
+  manager.add_discovered_peer(a_third.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto after_goodbye = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(after_goodbye.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  EXPECT_EQ(camera->source, "peer:d_a") << "after a goodbye, 'camera' stays with " << camera->source;
+}
+
+// Past the slot limit a new name takes the newest slot no listed peer holds.
+// The names seen first keep their slots, a listed one and one that said
+// goodbye, so the early peer that comes back gets its bare ID back.
+TEST(AggregationManagerBareId, an_early_peer_keeps_its_bare_id_through_fresh_names_past_the_slot_limit) {
+  const std::string ip = non_loopback_ipv4();
+  ASSERT_FALSE(ip.empty()) << "no non-loopback IPv4 address on this host";
+  const std::atomic<bool> no_failure{false};
+  DiscoveredPeerServer a;
+  DiscoveredPeerServer b;
+  DiscoveredPeerServer a_again;
+  for (auto * peer : {&a, &b, &a_again}) {
+    install_declaring_peer(peer->server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(),
+                           no_failure);
+  }
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 1000;
+  config.max_discovered_peers = 3;
+  config.max_discovered_peer_slots = 3;
+  AggregationManager manager(config);
+  manager.add_discovered_peer(a.start(ip), "d_a");
+  manager.add_discovered_peer(b.start(ip), "d_b");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const App * camera = find_by_id(first.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  ASSERT_EQ(camera->source, "peer:d_a");
+
+  manager.remove_discovered_peer("d_a");
+  for (size_t i = 0; i < 100; ++i) {
+    const std::string name = "fresh_" + std::to_string(i);
+    manager.add_discovered_peer("http://192.168.1.50:8081", name);
+    manager.remove_discovered_peer(name);
+  }
+  ASSERT_EQ(manager.peer_count(), 1u);
+
+  manager.add_discovered_peer(a_again.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto back = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(back.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  EXPECT_EQ(camera->source, "peer:d_a") << "'camera' stays with " << camera->source;
+  EXPECT_NE(find_by_id(back.apps, "d_b__camera"), nullptr) << "d_b's App is not d_b__camera";
+}
+
+// A goodbye can arrive while a refresh is reading the peer. No real process
+// can order the two, so the peer's read is held open until the goodbye is in.
+TEST(AggregationManager, a_peer_removed_while_a_refresh_reads_it_leaves_no_declaration_behind) {
+  const std::string ip = non_loopback_ipv4();
+  ASSERT_FALSE(ip.empty()) << "no non-loopback IPv4 address on this host";
+  std::promise<void> entered;
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  std::atomic<bool> hold{true};
+  DiscoveredPeerServer peer;
+  auto & svr = peer.server();
+  svr.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  for (const char * route : {"/api/v1/areas", "/api/v1/components"}) {
+    svr.Get(route, [](const httplib::Request &, httplib::Response & res) {
+      res.set_content(R"({"items":[]})", "application/json");
+    });
+  }
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(nlohmann::json({{"items", {declared("old_app")}}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/apps/([^/]+)/(operations|data))", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/functions", [&](const httplib::Request &, httplib::Response & res) {
+    if (hold.exchange(false)) {
+      entered.set_value();
+      released.wait();
+    }
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 5000;
+  AggregationManager manager(config);
+  manager.add_discovered_peer(peer.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+
+  auto refresh = std::async(std::launch::async, [&manager]() {
+    return manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  });
+  ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  manager.remove_discovered_peer("d_a");
+  release.set_value();
+  auto during = refresh.get();
+  ASSERT_NE(find_by_id(during.apps, "old_app"), nullptr) << "precondition: the held read completed";
+
+  // A peer of that name announces again and cannot be reached.
+  test_support::RefusedPort refused;
+  manager.add_discovered_peer("http://" + ip + ":" + std::to_string(refused.port()), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto after = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  EXPECT_EQ(find_by_id(after.apps, "old_app"), nullptr) << "the removed peer's declaration was replayed";
+}
+
+// =============================================================================
+// Peer ID rewrite of discovery responses
+// =============================================================================
+
+namespace {
+
+/// peer_a's base URL: an absolute link is peer_a's entity URI on this origin only.
+constexpr const char * kPeerAUrl = "http://peer:8080";
+
+/// A cache that publishes what the merge did to peer_a's IDs: App `shared` and Area `zone` renamed, Component
+/// `gone` dropped, and Component `keep` and App `other` served under peer_a's own ids.
+ThreadSafeEntityCache & cache_with_peer_a_renames(ThreadSafeEntityCache & cache) {
+  App app;
+  app.id = "peer_a__shared";
+  app.name = "peer_a__Shared";
+  app.original_id = "shared";
+  app.source = "peer:peer_a";
+  app.contributors = {"peer:peer_a"};
+  App other;
+  other.id = "other";
+  other.name = "Other";
+  other.source = "peer:peer_a";
+  other.contributors = {"peer:peer_a"};
+  Area area;
+  area.id = "peer_a__zone";
+  area.name = "peer_a__Zone";
+  area.original_id = "zone";
+  area.source = "peer:peer_a";
+  area.contributors = {"peer:peer_a"};
+  Component keep;
+  keep.id = "keep";
+  keep.name = "Keep";
+  keep.source = "peer:peer_a";
+  keep.contributors = {"peer:peer_a"};
+  PeerDrops dropped;
+  dropped.components = {"gone"};
+  std::vector<Area> areas{area};
+  std::vector<Component> components{keep};
+  std::vector<App> apps{app, other};
+  auto index =
+      std::make_shared<const PeerIdIndex>(make_peer_id_index(areas, components, apps, {}, {{"peer_a", dropped}}));
+  cache.update_all(std::move(areas), std::move(components), std::move(apps), {}, {}, index);
+  return cache;
+}
+
+}  // namespace
+
+TEST(PeerIdRewrite, a_renamed_entity_takes_its_served_id_and_name) {
+  ThreadSafeEntityCache cache;
+  cache_with_peer_a_renames(cache);
+  nlohmann::json body = {{"id", "shared"}, {"name", "Shared"}, {"type", "app"}};
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(body["id"], "peer_a__shared");
+  EXPECT_EQ(body["name"], "peer_a__Shared");
+}
+
+TEST(PeerIdRewrite, a_dropped_entity_is_removed_from_a_collection) {
+  ThreadSafeEntityCache cache;
+  cache_with_peer_a_renames(cache);
+  nlohmann::json body = {{"items", {{{"id", "gone"}, {"type", "component"}}, {{"id", "keep"}, {"type", "component"}}}}};
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  ASSERT_EQ(body["items"].size(), 1u);
+  EXPECT_EQ(body["items"][0]["id"], "keep");
+}
+
+TEST(PeerIdRewrite, entity_uris_are_rewritten_only_when_they_start_with_the_api_prefix) {
+  ThreadSafeEntityCache cache;
+  cache_with_peer_a_renames(cache);
+  nlohmann::json body = {{"self", "/api/v1/apps/shared/data"},
+                         {"absolute", "http://peer:8080/api/v1/areas/zone"},
+                         {"inside_text", "see /api/v1/apps/shared"},
+                         {"after_other_prefix", "x/api/v1/apps/shared"}};
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(body["self"], "/api/v1/apps/peer_a__shared/data");
+  EXPECT_EQ(body["absolute"], "/api/v1/areas/peer_a__zone");
+  EXPECT_EQ(body["inside_text"], "see /api/v1/apps/shared");
+  EXPECT_EQ(body["after_other_prefix"], "x/api/v1/apps/shared");
+}
+
+TEST(PeerIdRewrite, relationship_ids_of_x_medkit_are_rewritten_and_references_to_dropped_entities_removed) {
+  ThreadSafeEntityCache cache;
+  cache_with_peer_a_renames(cache);
+  nlohmann::json body = {{"x-medkit",
+                          {{"parent_area_id", "zone"},
+                           {"area", "zone"},
+                           {"component_id", "gone"},
+                           {"parentComponentId", "gone"},
+                           {"dependsOn", {"gone", "keep"}},
+                           {"hosts", {"shared", "gone"}}}}};
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  const auto & xm = body["x-medkit"];
+  EXPECT_EQ(xm["parent_area_id"], "peer_a__zone");
+  EXPECT_EQ(xm["area"], "peer_a__zone");
+  EXPECT_FALSE(xm.contains("component_id"));
+  EXPECT_FALSE(xm.contains("parentComponentId"));
+  EXPECT_EQ(xm["dependsOn"], nlohmann::json::array({"keep"}));
+  EXPECT_EQ(xm["hosts"], nlohmann::json::array({"peer_a__shared"}));
+}
+
+TEST(PeerIdRewrite, a_body_that_names_nothing_renamed_keeps_its_ids) {
+  ThreadSafeEntityCache cache;
+  cache_with_peer_a_renames(cache);
+  nlohmann::json body = {{"id", "other"}, {"type", "app"}, {"self", "/api/v1/apps/other"}};
+  const auto before = body;
+  // The ids stay as sent; the detail takes this gateway's provenance of the entity.
+  auto expected = before;
+  expected["x-medkit"] = {{"source", "peer:peer_a"}, {"contributors", {"peer:peer_a"}}};
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(body, expected);
+  nlohmann::json no_peer = before;
+  EXPECT_EQ(rewrite_to_served_ids(no_peer, "", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
+  EXPECT_EQ(no_peer, before);
+}
+
+TEST(PeerIdRewrite, a_body_nested_past_the_bound_is_reported_too_deep) {
+  ThreadSafeEntityCache cache;
+  cache_with_peer_a_renames(cache);
+  nlohmann::json at_bound = "leaf";
+  for (size_t i = 0; i < kMaxPeerJsonDepth; ++i) {
+    at_bound = nlohmann::json::array({std::move(at_bound)});
+  }
+  nlohmann::json past_bound = nlohmann::json::array({at_bound});
+  EXPECT_NE(rewrite_to_served_ids(at_bound, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kTooDeep);
+  EXPECT_EQ(rewrite_to_served_ids(past_bound, "peer_a", kPeerAUrl, cache.get_peer_id_index()),
+            ServedIdRewrite::kTooDeep);
+}
+
+TEST(PeerIdRewrite, is_discovery_route_accepts_entity_details_and_relationship_collections_only) {
+  EXPECT_TRUE(is_discovery_route("/api/v1/apps/x"));
+  for (const char * relation :
+       {"subareas", "components", "contains", "subcomponents", "hosts", "depends-on", "is-located-on", "belongs-to"}) {
+    EXPECT_TRUE(is_discovery_route(std::string("/api/v1/areas/x/") + relation)) << relation;
+  }
+  EXPECT_TRUE(is_discovery_route("/api/v1/areas/x/hosts?limit=1"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/data"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/health"));
+}
+
+TEST(PeerIdRewrite, judge_peer_json_counts_brackets_outside_strings) {
+  auto nested = [](size_t depth) {
+    return std::string(depth, '[') + std::string(depth, ']');
+  };
+  EXPECT_EQ(judge_peer_json(nested(4), 4), PeerJsonShape::kAcceptable);
+  EXPECT_EQ(judge_peer_json(nested(5), 4), PeerJsonShape::kTooDeep);
+  EXPECT_EQ(judge_peer_json(R"(["[[[[[[[["])", 4), PeerJsonShape::kAcceptable);
+  // An escaped quote does not end the string.
+  EXPECT_EQ(judge_peer_json(R"(["\"[[[[[[[["])", 4), PeerJsonShape::kAcceptable);
+}
+
+// =============================================================================
+// Peer name
+// =============================================================================
+
+namespace {
+
+/// Every log line of the process, for a test that waits on a warning.
+class RecordingSink : public log::Sink {
+ public:
+  bool enabled(const std::string & /*logger*/, log::Level level) const override {
+    return level >= log::Level::kWarn;
+  }
+
+  void write(const std::string & /*logger*/, log::Level /*level*/, std::string_view message,
+             const log::Location & /*location*/) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    text_.append(message.data(), message.size());
+    text_ += '\n';
+  }
+
+  std::string text() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return text_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::string text_;
+};
+
+}  // namespace
+
+TEST(AggregationManager, a_static_peer_name_that_is_not_a_valid_entity_id_is_logged_at_startup) {
+  auto sink = std::make_shared<RecordingSink>();
+  log::set_sink(sink);
+  AggregationConfig config;
+  config.enabled = true;
+  config.peers.push_back({"http://127.0.0.1:1", "arm.controller"});
+  config.peers.push_back({"http://127.0.0.1:2", "valid_peer"});
+  AggregationManager manager(config);
+  log::set_sink(nullptr);
+
+  EXPECT_EQ(manager.peer_count(), 2u);
+  const auto text = sink->text();
+  EXPECT_NE(text.find("peer name 'arm.controller' is not a valid entity ID"), std::string::npos) << text;
+  EXPECT_NE(text.find("cannot be served"), std::string::npos) << text;
+  EXPECT_EQ(text.find("valid_peer"), std::string::npos) << text;
+}
+
+// =============================================================================
+// Retained declarations merged with the peers that still answer
+// =============================================================================
+
+namespace {
+
+/// A peer declaring the given Areas, Components and Functions (all manifest).
+/// Component and Function bodies are served as their detail; a Component with
+/// `parentComponentId` is served under its parent's subcomponents route
+/// instead of the top-level list. `fail_reads` makes /functions answer 500
+/// while /health still answers. `answering` false makes every route answer 503,
+/// /health included. The declaration may change while the server runs.
+struct ScriptedPeer {
+  std::mutex mutex;
+  nlohmann::json areas = nlohmann::json::array();
+  nlohmann::json components = nlohmann::json::array();
+  nlohmann::json functions = nlohmann::json::array();
+  std::atomic<bool> fail_reads{false};
+  std::atomic<bool> answering{true};
+};
+
+nlohmann::json listed(const nlohmann::json & entity) {
+  return {{"id", entity["id"]}, {"name", entity["name"]}, {"x-medkit", {{"source", "manifest"}}}};
+}
+
+void install_scripted_peer(httplib::Server & svr, ScriptedPeer & peer) {
+  svr.set_pre_routing_handler([&peer](const httplib::Request &, httplib::Response & res) {
+    if (peer.answering.load()) {
+      return httplib::Server::HandlerResponse::Unhandled;
+    }
+    res.status = 503;
+    return httplib::Server::HandlerResponse::Handled;
+  });
+  svr.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  svr.Get("/api/v1/areas", [&peer](const httplib::Request &, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    res.set_content(nlohmann::json({{"items", peer.areas}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/areas/([^/]+)/subareas)", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/components", [&peer](const httplib::Request &, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto & comp : peer.components) {
+      if (!comp["x-medkit"].contains("parentComponentId")) {
+        items.push_back(listed(comp));
+      }
+    }
+    res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/components/([^/]+)/subcomponents)",
+          [&peer](const httplib::Request & req, httplib::Response & res) {
+            std::lock_guard<std::mutex> lock(peer.mutex);
+            nlohmann::json items = nlohmann::json::array();
+            for (const auto & comp : peer.components) {
+              if (comp["x-medkit"].value("parentComponentId", "") == req.matches[1].str()) {
+                items.push_back(listed(comp));
+              }
+            }
+            res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+          });
+  svr.Get(R"(/api/v1/components/([^/]+))", [&peer](const httplib::Request & req, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    for (const auto & comp : peer.components) {
+      if (comp["id"] == req.matches[1].str()) {
+        res.set_content(comp.dump(), "application/json");
+        return;
+      }
+    }
+    res.status = 404;
+    res.set_content(R"({"error_code":"entity-not-found","message":"no"})", "application/json");
+  });
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/functions", [&peer](const httplib::Request &, httplib::Response & res) {
+    if (peer.fail_reads.load()) {
+      res.status = 500;
+      return;
+    }
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto & func : peer.functions) {
+      items.push_back(listed(func));
+    }
+    res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/functions/([^/]+))", [&peer](const httplib::Request & req, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    for (const auto & func : peer.functions) {
+      if (func["id"] == req.matches[1].str()) {
+        res.set_content(func.dump(), "application/json");
+        return;
+      }
+    }
+    res.status = 404;
+    res.set_content(R"({"error_code":"entity-not-found","message":"no"})", "application/json");
+  });
+}
+
+nlohmann::json declared_area(const std::string & id) {
+  return {{"id", id}, {"name", id}, {"x-medkit", {{"source", "manifest"}}}};
+}
+
+nlohmann::json declared_function(const std::string & id) {
+  return {{"id", id}, {"name", id}, {"x-medkit", {{"source", "manifest"}}}};
+}
+
+AggregationConfig two_peer_config(const std::string & first, int first_port, const std::string & second,
+                                  int second_port) {
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 2000;
+  const std::vector<std::pair<std::string, int>> peers = {{first, first_port}, {second, second_port}};
+  for (const auto & entry : peers) {
+    AggregationConfig::PeerConfig peer;
+    peer.name = entry.first;
+    peer.url = "http://127.0.0.1:" + std::to_string(entry.second);
+    config.peers.push_back(peer);
+  }
+  return config;
+}
+
+}  // namespace
+
+// The Area and the Function a peer alone declared stay in the tree while it is
+// silent, routed to it and marked unavailable.
+TEST(AggregationManager, a_silent_peers_own_area_and_function_are_retained_as_unavailable) {
+  ScriptedPeer x;
+  x.areas.push_back(declared_area("zone"));
+  x.functions.push_back(declared_function("fn"));
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(config_for("X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Area * live_zone = find_entity(live.areas, "zone");
+  const Function * live_fn = find_entity(live.functions, "fn");
+  ASSERT_NE(live_zone, nullptr);
+  ASSERT_NE(live_fn, nullptr);
+  EXPECT_TRUE(live_zone->available);
+  EXPECT_TRUE(live_fn->available);
+
+  x_mock.stop();
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Area * zone = find_entity(silent.areas, "zone");
+  const Function * fn = find_entity(silent.functions, "fn");
+  ASSERT_NE(zone, nullptr) << "the Area the peer declared left the tree";
+  ASSERT_NE(fn, nullptr) << "the Function the peer declared left the tree";
+  EXPECT_FALSE(zone->available);
+  EXPECT_FALSE(fn->available);
+  EXPECT_EQ(zone->routed_to, "X");
+  EXPECT_EQ(fn->routed_to, "X");
+}
+
+// A peer that answers again is described by what it answers: the declaration
+// retained while it was silent is not merged beside it, and the next silence
+// retains the new declaration.
+TEST(AggregationManager, a_peer_that_answers_again_replaces_the_declaration_retained_for_it) {
+  ScriptedPeer x;
+  x.areas.push_back(declared_area("old_zone"));
+  x.functions.push_back(declared_function("old_fn"));
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(config_for("X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+
+  x.answering.store(false);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  ASSERT_NE(find_entity(silent.areas, "old_zone"), nullptr);
+  ASSERT_NE(find_entity(silent.functions, "old_fn"), nullptr);
+
+  {
+    std::lock_guard<std::mutex> lock(x.mutex);
+    x.areas = nlohmann::json::array({declared_area("new_zone")});
+    x.functions = nlohmann::json::array();
+  }
+  x.answering.store(true);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto back = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  EXPECT_EQ(find_entity(back.areas, "old_zone"), nullptr) << "the retained Area was merged beside the live answer";
+  EXPECT_EQ(find_entity(back.functions, "old_fn"), nullptr)
+      << "the retained Function was merged beside the live answer";
+  const Area * new_zone = find_entity(back.areas, "new_zone");
+  ASSERT_NE(new_zone, nullptr);
+  EXPECT_TRUE(new_zone->available);
+
+  x.answering.store(false);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent_again = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  EXPECT_EQ(find_entity(silent_again.areas, "old_zone"), nullptr) << "an older declaration came back";
+  const Area * retained = find_entity(silent_again.areas, "new_zone");
+  ASSERT_NE(retained, nullptr) << "the declaration the peer answered with last is not retained";
+  EXPECT_FALSE(retained->available);
+}
+
+// A parent Component this gateway declares is served here from the merged
+// view, so it stays available while the peer merged into it is silent. The
+// child the peer alone declared is that peer's and is marked.
+TEST(AggregationManager, a_local_parent_component_stays_available_while_the_peer_merged_into_it_is_silent) {
+  ScriptedPeer x;
+  const nlohmann::json parent = {{"id", "P"}, {"name", "P"}, {"x-medkit", {{"source", "manifest"}}}};
+  const nlohmann::json child = {
+      {"id", "S"}, {"name", "S"}, {"x-medkit", {{"source", "manifest"}, {"parentComponentId", "P"}}}};
+  x.components = nlohmann::json::array({parent, child});
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  Component local_parent;
+  local_parent.id = "P";
+  local_parent.name = "P";
+  local_parent.source = "manifest";
+
+  AggregationManager manager(config_for("X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {local_parent}, {}, {});
+  ASSERT_NE(find_entity(live.components, "S"), nullptr);
+
+  x_mock.stop();
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {local_parent}, {}, {});
+  const Component * p = find_entity(silent.components, "P");
+  const Component * s = find_entity(silent.components, "S");
+  ASSERT_NE(p, nullptr);
+  ASSERT_NE(s, nullptr);
+  EXPECT_TRUE(p->routed_to.empty()) << "a parent is served here, not by the peer; routed_to=" << p->routed_to;
+  EXPECT_TRUE(p->available) << "the parent this gateway serves took the silent peer's reachability";
+  EXPECT_EQ(s->routed_to, "X");
+  EXPECT_FALSE(s->available);
+}
+
+// X is silent, and Z answers its health check but could not be read this
+// refresh, so both are replayed. Z can still be reached, so the Area both
+// declare is Z's to route and stays available.
+TEST(AggregationManager, area_declared_by_a_silent_and_a_reachable_unread_peer_stays_available) {
+  ScriptedPeer x;
+  ScriptedPeer z;
+  x.areas.push_back(declared_area("G"));
+  z.areas.push_back(declared_area("G"));
+  MockPeerServer z_mock;
+  install_scripted_peer(z_mock.server(), z);
+  const int z_port = z_mock.start();
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(two_peer_config("X", x_port, "Z", z_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  ASSERT_NE(find_entity(live.areas, "G"), nullptr);
+
+  x_mock.stop();
+  z.fail_reads.store(true);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u) << "Z must still answer its health check";
+  auto mixed = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Area * g = find_entity(mixed.areas, "G");
+  ASSERT_NE(g, nullptr);
+  EXPECT_TRUE(g->available) << "G is contributed by reachable peer Z and was marked unavailable; routed_to="
+                            << g->routed_to;
+}
+
+// A Component shared by live Z (no Area) and silent X, where only X declared
+// its Area A, tags and description. The replay of X yields the route to Z and
+// still merges what X declared of the Component.
+TEST(AggregationManager, replay_that_yields_a_component_keeps_what_the_silent_peer_declared_of_it) {
+  ScriptedPeer x;
+  ScriptedPeer z;
+  x.areas.push_back(declared_area("A"));
+  x.components.push_back({{"id", "C"},
+                          {"name", "C"},
+                          {"description", "declared by x"},
+                          {"tags", {"x_tag"}},
+                          {"x-medkit", {{"source", "manifest"}, {"area", "A"}}}});
+  z.components.push_back({{"id", "C"}, {"name", "C"}, {"tags", {"z_tag"}}, {"x-medkit", {{"source", "manifest"}}}});
+  MockPeerServer z_mock;
+  install_scripted_peer(z_mock.server(), z);
+  const int z_port = z_mock.start();
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(two_peer_config("Z", z_port, "X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Component * before = find_entity(live.components, "C");
+  ASSERT_NE(before, nullptr);
+  ASSERT_EQ(before->area, "A") << "precondition: while both answer, C is placed in X's Area";
+  ASSERT_NE(std::find(before->tags.begin(), before->tags.end(), "x_tag"), before->tags.end());
+  ASSERT_EQ(before->description, "declared by x");
+
+  x_mock.stop();
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  ASSERT_NE(find_entity(silent.areas, "A"), nullptr) << "X's Area A is retained";
+  const Component * after = find_entity(silent.components, "C");
+  ASSERT_NE(after, nullptr);
+  EXPECT_EQ(after->routed_to, "Z") << "the yield itself: C stays routed to the live peer";
+  EXPECT_TRUE(after->available);
+  EXPECT_EQ(after->area, "A") << "C left Area A when X went silent, so /areas/A/components no longer lists it";
+  EXPECT_NE(std::find(after->tags.begin(), after->tags.end(), "x_tag"), after->tags.end()) << "X's tag on C is gone";
+  EXPECT_EQ(after->description, "declared by x") << "X's description of C is gone";
 }
