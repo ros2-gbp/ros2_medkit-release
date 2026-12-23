@@ -20,9 +20,10 @@ build acceleration, and centralized linting configuration across all packages.
 Resolves dependency differences across ROS 2 distributions:
 
 - `medkit_find_yaml_cpp()` - Finds yaml-cpp (namespaced targets on Jazzy, manual fallback on Humble)
-- `medkit_find_cpp_httplib()` - Finds cpp-httplib >= 0.14 via pkg-config, CMake config, or vendored fallback (`VENDORED_DIR` param)
+- `medkit_find_cpp_httplib()` - Finds cpp-httplib 0.14 or newer, below 0.20, via pkg-config or CMake config; otherwise uses the vendored copy (`VENDORED_DIR` param)
 - `medkit_target_dependencies()` - Drop-in replacement for `ament_target_dependencies` (removed on Lyrical)
 - `medkit_detect_compat_defs()` / `medkit_apply_compat_defs()` - Compile definitions for version-specific APIs
+- `medkit_link_std_filesystem(<target>)` - Links `stdc++fs` for GCC older than 9.1 (Humble on RHEL 8 builds with GCC 8.5). Call it on every target whose own sources use `std::filesystem`; a static library passes it on to the targets that link it
 
 ### ROS2MedkitLinting
 
@@ -56,8 +57,11 @@ runs `run-clang-tidy` over the compilation database instead.
 
 A participating package registers exactly one such test - packages that exclude
 `ament_cmake_clang_tidy` and never call `ros2_medkit_clang_tidy()` register none.
-colcon runs a separate `ctest` per package, so `--ctest-args -j` has nothing to
-parallelise: CTest only ever sees one matching test. The analysis is therefore
+A CTest setup fixture, `clang_tidy_prepare`, refreshes a separate compilation
+database before each analysis, keeping the first compile command for each
+source path. The original database remains available to editors and other
+tools. The fixture also runs automatically when selecting only `clang_tidy`.
+CTest-level parallelism does not speed up the analysis itself; it is
 parallelised **inside** the test:
 
 - `-DROS2_MEDKIT_CLANG_TIDY_JOBS=<n>` at configure time sets how many
@@ -183,11 +187,75 @@ which binds a TCP socket on `32768 + domain`. Because it is an OS-level lock rat
 CTest property, it reaches across the separate `ctest` runs colcon starts per package, which
 is what a `RESOURCE_LOCK` never could.
 
-When the test command returns, and before the domain is released, the wrapper runs
-`fastdds shm clean`. It removes the shared memory of participants that were killed rather
-than shut down, and leaves every file a live process still holds. A line starting with
-`[medkit-domain] reclaimed shared memory` in the test output says it removed something. A line
-with `shm clean failed (rc=N)` says the tool failed, and carries the last line of its stderr.
+Both runners (this one and `medkit_run_with_domain.py`) also set `PYTHONUNBUFFERED=1` for the
+test, unless the caller set it already.
+ctest ends a test that overruns its `TIMEOUT` with SIGKILL, and a Python process loses
+the output still in its buffer when it is killed. With the variable set, the log of a timed-out
+launch test shows its lines up to the kill. It covers every test registered through these
+macros. A test added with plain `ament_add_pytest_test` does not run through the runner.
+
+The runner also keeps the test to its `TIMEOUT` itself, and keeps its processes
+(`medkit_test_watchdog.py`). At configure time the test's `TIMEOUT` becomes the runner's
+`MEDKIT_TEST_DEADLINE`, and ctest's `TIMEOUT` is raised by 30 s, so ctest only acts if the
+runner itself hangs. The test keeps exactly the time it had. When the deadline passes, the
+runner prints each process of the test (pid, parent, state, kernel wait channel, command
+line) and a stack of each one, then kills them all. Stacks come from `py-spy` for Python
+processes and from `eu-stack` or `gdb` otherwise, whichever is installed; each dump is cut
+off after 10 s, and all of them after 20 s. In a container, ptrace needs
+`--cap-add=SYS_PTRACE`, which the CI test jobs have.
+
+The runner is a child subreaper, so a process the test starts and then loses track of is
+still the runner's to see. Once the test command has exited, any of its processes still
+running after 5 s is reported by pid and command line, then killed. Before this, such a
+process kept running into the next tests, and one that held the test's output open kept the
+runner reading until ctest killed it at `TIMEOUT`. A leftover does not fail the test; the
+report is there so the test gets fixed to stop what it starts.
+
+The lock reaches one network namespace only, so it keeps the tests apart from each other but
+not from other ROS processes on the network: a stack in another container on the same Docker
+bridge, or on the same LAN, that uses the domain would see the test's nodes and answer its
+services. The wrapper therefore also keeps each test's DDS discovery on its host, with
+`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, or `ROS_LOCALHOST_ONLY=1` on Humble. On Humble it
+also adds `<Discovery><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex></Discovery>` to
+`CYCLONEDDS_URI`: `lo` has no multicast, so CycloneDDS numbers the participants of a domain and
+by default refuses one past index 9. The wrapper also removes an inherited `ROS_STATIC_PEERS`.
+A remote host that lists this host in its own `ROS_STATIC_PEERS` can still reach the tests.
+
+When the test command returns, and before the domain is released, the wrapper sweeps
+`/dev/shm`. It removes the Fast DDS data segments of participants that were killed rather than
+shut down, and leaves every segment a live process still holds. A port a participant built stays:
+Fast DDS replaces a dead owner's port itself when a participant opens that port number again. A
+port file that has stayed unbuilt for 10 seconds goes: its creator died or ran out of space
+before it wrote the file's header, and Fast DDS waits for that header with no timeout. Port
+numbers are shared across domains - every participant's graph subscription searches ports
+7000-7399 - so one such file hangs the node creation of every later participant on the machine
+that tries its number, and those processes do not exit on SIGINT or SIGTERM. The wrapper does
+not run `fastdds shm clean`: that tool can remove a port that a participant is creating, and the
+participant then receives nothing on it. A line starting with
+`[medkit-domain] reclaimed shared memory` in the test output says the sweep removed something.
+A file it cannot remove, such as another user's segment, is skipped. A line starting with
+`[medkit-domain] could not reclaim` names the first one, and the test's exit code stays.
+
+A sweep holds a shared `flock` on `/dev/shm/medkit_shm_sweep.lock` when it can open that file,
+so sweeps run side by side. When it cannot, the wrapper prints that and sweeps without the lock.
+A test that kills a participant and checks its own wrapper's sweep sets
+`MEDKIT_TEST_SHM_EXCLUSIVE=1`: its wrapper holds the lock exclusively from the start of the
+command to the end of its own sweep. A wrapper whose test ends meanwhile prints
+`the sweep waits until it ends` and sweeps once the holder lets go. The kernel releases the lock
+when the holder exits or is killed.
+
+A test that binds UDP 5353, the mDNS port, sets `MEDKIT_TEST_MDNS_EXCLUSIVE=1`: its wrapper holds
+an exclusive `flock` on `/dev/shm/medkit_mdns_5353.lock` from before the command starts to the end
+of the command. It serializes the tests of one test run, the way CI runs them (one container per
+job): the processes that share that `/dev/shm`, in one package or across packages. A wrapper
+that finds the lock taken prints `waiting for a test that holds UDP 5353 to end` and waits; the
+test's own CTest timeout still bounds the wait. When the lock file cannot be opened, the wrapper
+prints that and runs the test without the lock. The wrapper removes the variable from the
+environment of the command. Register a gtest with it through
+`set_property(TEST <name> APPEND PROPERTY ENVIRONMENT "MEDKIT_TEST_MDNS_EXCLUSIVE=1")` and a launch
+test through `ENV "MEDKIT_TEST_MDNS_EXCLUSIVE=1"`. When one package has several such tests, also
+give them a shared `RESOURCE_LOCK`, for example `medkit_mdns_5353`: CTest then starts them one at a
+time, and a test does not spend its timeout queued behind another one of the same package.
 
 A test that needs several domains at once - a multi-gateway test running a second and a third
 gateway - asks for them with `DOMAINS <n>`. The first arrives as `ROS_DOMAIN_ID` and the rest
@@ -408,6 +476,63 @@ band is reported rather than downgraded, that excess holders wait and are served
 free up, that a wrapper killed with `SIGKILL` frees its domain, and - with the control that
 makes the zero mean something - that two independently allocated ROS nodes hear nothing from
 each other while the same two on one domain hear each other fine.
+
+### medkit_test_harness (Python)
+
+A test that starts its own process (a gateway, a manager, a probe) uses
+`ManagedProcess` from the module `medkit_test_harness`, which this package installs on
+the Python path:
+
+```python
+from medkit_test_harness import ManagedProcess
+
+with ManagedProcess(['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node'], name='gateway') as gw:
+    seen, rc = gw.wait_for_line_or_exit('Gateway ready on', timeout=60)
+```
+
+The child gets a session of its own, and a thread reads its stdout and stderr from start
+to end, so a child that writes more than a pipe holds never blocks. Each line is echoed to
+stderr with a `[name]` prefix as it comes. `wait_for_line` returns the first matching line
+with the time it was read, or None as soon as the output ends, so a child that died is not
+waited for. Leaving the block sends SIGTERM to the process group and waits until no live
+process of the group is left, not only the child: `ros2 run` starts the node as a child of
+its own. After `stop_timeout` the group gets SIGKILL. When the block ends with an exception,
+the last output lines are printed. A subclass puts its start-up checks in `on_started()`:
+when one raises, the group is stopped before the error leaves the `with` statement.
+`die_with_parent=True` (the default) makes the kernel SIGKILL the child when the thread
+that started it ends, so a test killed by its runner leaves no child behind; a grandchild
+(the node under `ros2 run`) is not covered. `log_path` also writes each output line to a
+file, for tests that read a log. The child's stdin is `/dev/null` unless `stdin` is
+`subprocess.PIPE`: then `write_stdin()` writes to it, and `stop()` closes it and gives the
+group up to 1 s to end on that EOF before the signal. It lives here, not in
+`ros2_medkit_test_utils`, so every package's tests can use it without a dependency cycle.
+`pidfd_open(pid)` from the same module returns a pidfd that becomes readable when the process
+exits, also for a process that is not a child. It calls the syscall itself when `os.pidfd_open`
+is missing (conda-forge CPython, as in the Pixi environments).
+
+### medkit_test/wait_until.hpp (C++)
+
+The one poll for C++ tests, the counterpart of `ros2_medkit_test_utils.ros_graph.wait_until`.
+The test-wait gate (`.semgrep/test-waits.yml`) fails any other sleep in test code, so a test
+that waits for a state calls it and asserts on the result:
+
+```cpp
+#include <medkit_test/wait_until.hpp>
+
+ASSERT_TRUE(medkit_test::wait_until([&] { return client->service_is_ready(); }, 5s));
+```
+
+`wait_until(condition, timeout, interval = 10ms)` calls `condition` until it returns true,
+then returns true; it returns false once the timeout has passed. The condition is checked
+once more at the deadline, so a state reached during the last interval still counts. An
+interval below 1 ms is taken as 1 ms. The timeout is multiplied by `MEDKIT_TEST_TIME_SCALE`
+(the factor the sanitizer jobs also apply to every ctest `TIMEOUT`; unset or below 1 means 1),
+so pass the unscaled budget.
+
+The header is installed next to the CMake modules, and `MEDKIT_TEST_INCLUDE_DIR` holds its
+include directory. `medkit_add_gtest` and `medkit_add_gmock` add that directory to their
+target's include path. Any other target (a plain `ament_add_gtest`, a test node) calls
+`medkit_test_use_helpers(<target>)`, which adds it as a `PRIVATE` include directory.
 
 ## Usage
 

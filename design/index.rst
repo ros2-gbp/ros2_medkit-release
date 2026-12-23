@@ -197,19 +197,66 @@ Shared Memory Is Reclaimed Before the Domain Is Released
 A Fast DDS participant killed by a signal never frees its shared-memory segments and ports.
 Tests kill participants on purpose (peer failure, recovery), and ``/dev/shm`` is 64 MB in a
 default container, so the leftovers accumulate until an unrelated test fails for lack of
-space.
+space. Most of that space is data segments: about 0.5 MB each, under a random name that no
+participant opens again.
 
-Both wrappers therefore run ``fastdds shm clean`` when the test command returns, before the
-domain is released, and print one line when it removed anything or when the tool exited with an
-error. The tool removes a file only
-when no process holds its lock, so segments of tests still running elsewhere stay. It runs for
-every test, whatever RMW the test used, and is skipped when ``fastdds`` is not installed. It never
-changes the test's exit code.
+Both wrappers therefore sweep ``/dev/shm`` when the test command returns, before the domain is
+released, and print one line when the sweep removed anything. It runs for every test, whatever
+RMW the test used, and removes only data segments named the way Fast DDS 2.x (``fastrtps_``)
+and 3.x (``fastdds_``) name them. A file it cannot remove is skipped, and the first one is
+named on stderr. It never changes the test's exit code.
 
-The check is a non-blocking ``flock``. A participant that is creating a segment at that
-moment has a short window before it takes its lock; that window is accepted, because the
-alternative, sweeping only when no ROS process runs on the machine, never sweeps on a shared
-development box. ``scripts/sweep_shm.sh`` keeps that stricter rule for a manual sweep.
+Each data segment has a lock file that its owner holds while it lives, and Fast DDS takes that
+lock before it creates the segment. The sweep opens an existing lock file, never creates one,
+and takes a non-blocking exclusive ``flock`` on it. A lock it cannot take belongs to a live
+owner. With the lock taken, it checks that the file at the path is still the one it locked and
+removes the segment. Only when the segment was there does it remove the lock file, and only
+then does it let the lock go. A free lock without a segment can belong to a participant that is
+creating it, so it stays.
+
+Ports stay. Fast DDS creates a port before it takes the port's lock, so a free lock next to a
+port does not show that its participant is gone. Fast DDS reclaims a dead port itself, under
+its port mutex, when a participant opens that port number again. A port is about 50 KB, and
+port numbers are reused, so the leftovers stay bounded.
+
+``fastdds shm clean`` is not used for this sweep. It removes ports, and its check opens the
+lock file with ``O_CREAT`` and lets the lock go before it removes anything. When a participant
+reclaims a dead port, it removes the old lock file and then creates the port again. A
+``fastdds shm clean`` that runs at that moment can remove the new port and its lock file. The
+participant then listens on a port that no sender can open. When that port belongs to its
+``ros_discovery_info`` reader, the participant never learns the name of a node that starts
+after it. ``scripts/sweep_shm.sh`` still runs ``fastdds shm clean``; it refuses while ROS
+processes run.
+
+A sweep takes a lock, an ``flock`` on ``/dev/shm/medkit_shm_sweep.lock``, when it can open
+that file. When it cannot, the wrapper prints that and sweeps without the lock. An ordinary
+wrapper takes it shared, so sweeps still run side by side. A test that kills a participant and
+checks that its own wrapper reclaimed the memory sets ``MEDKIT_TEST_SHM_EXCLUSIVE=1``: its
+wrapper takes the lock exclusively before the command starts and keeps it until its own sweep
+ends. Without that, a sweep of another test can remove the killed participant's memory first,
+and the test's own wrapper then finds nothing to report. A wrapper whose test ends in that time
+prints that its sweep waits, and sweeps as soon as the holder lets go. The holder asks for the
+lock once, so its own sweep never waits for itself. A command run under the exclusive lock must
+not start a wrapped command of its own: that wrapper's sweep would wait for the holder.
+
+The kernel drops the lock when the holder exits or dies, a ``SIGKILL`` or a CTest timeout
+included, so the file left on disk never blocks a later run. It lives in ``/dev/shm`` because
+the lock must reach exactly the processes whose segments a sweep can remove: every process that
+shares that directory, across ``ctest`` runs, packages and worktrees.
+
+A test that binds UDP 5353, the mDNS port, sets ``MEDKIT_TEST_MDNS_EXCLUSIVE=1``. Its wrapper
+takes an exclusive ``flock`` on ``/dev/shm/medkit_mdns_5353.lock`` after it holds its domains and
+before the command starts, and keeps it until the command ends. The lock serializes the tests
+of one test run, the way CI runs them (one container per job): it reaches the processes that share
+that ``/dev/shm``, so two containers with a network namespace in common but their own ``/dev/shm``
+are not serialized. A CTest ``RESOURCE_LOCK`` cannot
+do this: colcon runs one ``ctest`` per package and several packages at once, so a gateway test
+and an integration test that bind the port never share a CTest instance. A wrapper that finds the
+lock taken prints that it waits, and its CTest timeout still bounds the wait. The lock is taken
+after the domains, so a waiting test never holds a lock a holder needs; the kernel drops it when
+the holder exits or dies. The wrapper removes the variable from the environment of the command.
+Tests of one package that bind the port also share a ``RESOURCE_LOCK``: CTest starts them one at
+a time, so the flock wait of a test is only for a test of another package.
 
 The Constraint Is Checked, Not Documented
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -226,12 +273,21 @@ written by ``medkit_test_needs_no_domain()``. It also prints the ephemeral range
 fails when the band does not hold against it: the allocator refuses per test and mid-run,
 whereas the gate says it once, before the run, in the words of the sysctl that has to change.
 
-One limit is worth writing down, because it is inherited rather than chosen. The lock is a
-TCP bind, so its reach is one network namespace, not one machine. Two containers on the same
-host each have their own namespace and can both hold ``32768 + 47``, yet DDS multicast
-crosses Docker's default bridge, so nodes in those two containers do see each other. Isolating
-containers on a shared bridge is not something this scheme provides, and the same is true of
-upstream's ``ament_add_ros_isolated_gtest``, which uses the same lock.
+The lock is a TCP bind, so its reach is one network namespace, not one machine. Two
+containers on the same host each have their own namespace and can both hold ``32768 + 47``,
+yet DDS multicast crosses Docker's default bridge, so nodes in those two containers would see
+each other, and so would any ROS process on the same LAN that uses the domain. The same is
+true of upstream's ``ament_add_ros_isolated_gtest``, which uses the same lock. A held domain
+therefore keeps the tests apart from each other only, and the wrappers also keep each test's
+DDS discovery on its own host: ``apply_to_environ`` sets
+``ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST``, or ``ROS_LOCALHOST_ONLY=1`` on Humble, which
+reads only the older variable. On Humble it also appends ``MaxAutoParticipantIndex`` 120 to
+``CYCLONEDDS_URI``: ``lo`` has no multicast, so CycloneDDS gives each participant of a domain an
+index and refuses one past the default limit of 9. ``apply_to_environ`` also removes an inherited
+``ROS_STATIC_PEERS``. A remote host that lists this host in its own ``ROS_STATIC_PEERS`` can still
+reach the tests. Nothing a test starts needs discovery beyond its host. Without
+this, a demo stack in another container on the same bridge and domain answered a test's
+``/fault_manager/report_fault`` calls in place of the test's own fault manager.
 
 The wait budget is derived rather than fixed. ``ament_add_test`` defaults to ``TIMEOUT 60``,
 so an allocator waiting a fixed 180 seconds was killed by CTest mid-wait on nearly every test
