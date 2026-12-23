@@ -32,6 +32,7 @@
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/dto/contract.hpp"
 #include "ros2_medkit_gateway/dto/json_reader.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
@@ -46,6 +47,9 @@ namespace ros2_medkit_gateway {
 namespace openapi {
 
 using HandlerFn = std::function<void(const httplib::Request &, httplib::Response &)>;
+
+/// Security scheme of the `/auth/*` client credentials: HTTP Basic (RFC 6749 §2.3.1).
+inline constexpr const char * kBasicClientAuthScheme = "basic";
 
 /// Which error wire shape a route renders when its typed handler returns the
 /// error branch of `Result<T>`. Per-route knob on `RouteEntry`; default is
@@ -70,6 +74,7 @@ struct RouteGate {
   std::function<bool()> available;
   /// Returned when `available()` is false.
   ErrorInfo unavailable;
+  std::optional<unsigned int> retry_after_seconds;
 };
 
 /// Shared handle to a route's gate. An empty optional means "no gate". Held by
@@ -109,7 +114,7 @@ struct MultipartPart {
   nlohmann::json schema{};
   /// Whether the handler rejects the request when the part is absent.
   bool required{false};
-  /// Media type published in `encoding.<part>.contentType`. Empty omits the
+  /// Media type published in encoding.\<part\>.contentType. Empty omits the
   /// encoding entry entirely, which is what a plain text part wants.
   std::string content_type{};
 };
@@ -360,9 +365,9 @@ class RouteEntry {
   /// lock-less gateway still describes lock behaviour.
   ///
   /// The lock CRUD's own `X-Client-Id` is declared with plain `header_param()`
-  /// and stays: those routes are served either way and answer 501, and their
-  /// header is the lock API's own input rather than a claim about how locks
-  /// affect some other route.
+  /// and stays: with locking on those routes are served and documented, and
+  /// with it off they are not supported and out of the document altogether. Their header is the lock API's own input
+  /// rather than a claim about how locks affect some other route.
   RouteEntry & lock_client_header(const std::string & desc);
 
   /// Declare the `X-Medkit-No-Fan-Out` request header this route reads.
@@ -390,7 +395,9 @@ class RouteEntry {
   /// The status is declared via `errors()`, which means a sub-400
   /// `unavailable.http_status` is rejected and surfaced by
   /// `validate_completeness()` rather than silently published.
-  RouteEntry & gated_on(std::function<bool()> available, ErrorInfo unavailable);
+  /// Set Retry-After on the unavailable response when a retry interval is supplied.
+  RouteEntry & gated_on(std::function<bool()> available, ErrorInfo unavailable,
+                        std::optional<unsigned int> retry_after_seconds = std::nullopt);
 
   /// Hide this route from the OpenAPI spec output.
   /// The route is still registered with cpp-httplib and serves HTTP requests,
@@ -436,6 +443,10 @@ class RouteEntry {
   /// would answer 403 for every role the table does not otherwise cover.
   RouteEntry & public_route();
 
+  /// On a `public_route()`, publish `security: [{basic: []}, {}]`: HTTP Basic client
+  /// credentials, or (`{}`) the same credentials in the body.
+  RouteEntry & basic_client_authentication();
+
  private:
   friend class RouteRegistry;
   std::string method_;
@@ -447,6 +458,9 @@ class RouteEntry {
   HandlerFn handler_;
   bool deprecated_{false};
   bool hidden_{false};
+  /// Set by `RouteRegistry::turn_off_resources`: the resource is not served,
+  /// so the route is also left out of the root endpoint list.
+  bool not_supported_{false};
   /// Set by mark_alternates(); emitted as `x-medkit-alternates: true`.
   bool alternates_{false};
   /// Set by mark_partial_content(); emitted as `x-medkit-partial-content: true`.
@@ -476,6 +490,8 @@ class RouteEntry {
   /// validate_completeness() tell a deliberate exemption from an omission.
   std::optional<UserRole> required_role_;
   bool role_declared_{false};
+  /// Set by basic_client_authentication().
+  bool basic_client_authentication_{false};
 
   /// Heap-allocated so the typed wrapper closure can hold a stable handle to
   /// the renderer choice and observe later `.error_renderer(...)` updates.
@@ -789,6 +805,14 @@ class RouteRegistry {
   // Registry-level operations.
   // ---------------------------------------------------------------------------
 
+  /// Answer 404 `x-medkit-resource-not-supported` on every route of a
+  /// resource this gateway does not serve, and leave those routes out of the
+  /// root document and the root endpoint list. They stay mounted, so the
+  /// request is answered by the gateway rather than falling through to the
+  /// router's generic 404, and the RBAC table still covers them. Call before
+  /// `register_all`.
+  void turn_off_resources(const ResourceSwitches & switches);
+
   /// Register all routes with cpp-httplib server.
   void register_all(httplib::Server & server, const std::string & api_prefix) const;
 
@@ -881,6 +905,18 @@ class RouteRegistry {
     auth_api_prefix_ = std::move(api_prefix);
   }
 
+  /// A check an open stream runs before each write; the stream ends when it returns false.
+  using StreamAuthCheck = std::function<bool()>;
+
+  /// Set how a stream route builds its check from the request that opened it.
+  ///
+  /// SSE and binary download responses outlive the auth middleware's one check, so a token revoked or expired
+  /// after the stream opened would keep it open. The factory returns an empty check when the request needs none
+  /// (authentication off, or not required on the route). Must be set before `start()`; unset means no check.
+  void set_stream_auth_check(std::function<StreamAuthCheck(const httplib::Request &)> factory) {
+    *stream_auth_check_ = std::move(factory);
+  }
+
   /// Set whether rate limiting is enabled (controls 429 in OpenAPI output).
   /// The limiter runs pre-routing on every non-OPTIONS request, so when it is
   /// on, 429 is reachable on every route and the document has to say so.
@@ -921,7 +957,7 @@ class RouteRegistry {
   /// CRUD): registers a raw cpp-httplib handler under an OpenAPI-style path so
   /// the route shows up in the generated spec, Swagger UI and the endpoint
   /// list. The caller documents request/response schemas manually via the
-  /// fluent builder. Prefer the typed get<T>/post<T> API for new routes.
+  /// fluent builder. Prefer the typed get\<T\>/post\<T\> API for new routes.
   RouteEntry & raw(const std::string & method, const std::string & openapi_path, HandlerFn handler) {
     return add_route(method, openapi_path, std::move(handler));
   }
@@ -954,6 +990,18 @@ class RouteRegistry {
   bool rate_limit_enabled_{false};
   bool aggregation_enabled_{false};
   bool locking_enabled_{true};
+  // Shared with the stream handlers, like a route gate, so a factory set after registration still reaches them.
+  using StreamAuthCheckFactory = std::function<StreamAuthCheck(const httplib::Request &)>;
+  std::shared_ptr<StreamAuthCheckFactory> stream_auth_check_ = std::make_shared<StreamAuthCheckFactory>();
+
+  /// The check for the stream `req` opens; empty when no factory is set or the request needs none.
+  static StreamAuthCheck stream_auth_check_for(const StreamAuthCheckFactory & factory, const httplib::Request & req) {
+    return factory ? factory(req) : StreamAuthCheck{};
+  }
+
+  /// Runs `body` on a sink whose writes fail once `check` fails. An empty `check` runs `body` on `sink` itself.
+  static bool write_checked(httplib::DataSink & sink, const StreamAuthCheck & check,
+                            const std::function<bool(httplib::DataSink &)> & body);
 
   /// True when `openapi_path` carries one of the four entity-id path
   /// parameters, which is exactly the condition under which a handler can call

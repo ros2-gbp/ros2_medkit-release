@@ -46,13 +46,16 @@ No changes to your code.
 > [!TIP]
 > That's it. ros2_medkit is now watching your robot, and every new failure shows up as a fault.
 
+**See it in the browser.** Connect the robot to the [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit)
+to see its faults, replay the rosbag around each one and find the cause, without SSH or a VPN.
+
 **No robot at hand?** The sensor demo runs on any laptop and lets you break things on purpose
 (it needs `curl` and `jq`):
 
 ```bash
 git clone https://github.com/selfpatch/selfpatch_demos.git
 cd selfpatch_demos/demos/sensor_diagnostics
-./run-demo.sh     # web UI on http://localhost:3000
+./run-demo.sh     # start the demo robot
 ./inject-nan.sh   # break a sensor, then watch the fault appear
 ```
 
@@ -85,26 +88,13 @@ curl -O -J localhost:8080/api/v1/apps/bt_navigator/bulk-data/rosbags/ACTION_NAVI
 </details>
 
 <details>
-<summary>Watch faults live, or add the web UI</summary>
+<summary>Watch faults live</summary>
 
 <br>
 
 ```bash
-# Faults as they happen
 curl -N localhost:8080/api/v1/faults/stream
-
-# A dashboard in the browser: open http://localhost:3000, click Connect, enter http://localhost:8080
-docker run -p 3000:80 ghcr.io/selfpatch/ros2_medkit_web_ui:latest
 ```
-
-The browser calls the gateway from a different origin, so the gateway must allow that origin via
-CORS. The Docker image and `bringup.launch.py` allow `http://localhost:3000` and
-`http://localhost:5173`. The origin must match exactly: `http://127.0.0.1:3000` is not
-`http://localhost:3000`. To allow other origins, pass the full list, for example
-`cors_allowed_origins:=http://localhost:3000,http://127.0.0.1:3000` (it replaces the defaults).
-
-See the [web UI tutorial](https://selfpatch.github.io/ros2_medkit/tutorials/web-ui.html) and the
-[Postman collection](postman/).
 
 </details>
 
@@ -132,11 +122,14 @@ To build from source or use Pixi, follow the
 
 - Robot missing? Run ros2_medkit on the robot's computer, or one on the same network, from a
   terminal where your ROS 2 setup works.
-- Opening it from another computer? Add `server_host:=0.0.0.0` to the end of the command in
-  step 2, on a network you trust, and use the robot's IP address instead of `localhost`.
+- Opening it from another computer? Add `server_host:=0.0.0.0 allow_unauthenticated_remote:=true`
+  to the end of the command in step 2, on a network you trust, and use the robot's IP address
+  instead of `localhost`. Without authentication the gateway refuses to bind anything but a
+  loopback address unless you pass `allow_unauthenticated_remote:=true`; to require a login
+  instead, set `MEDKIT_JWT_SECRET` and `MEDKIT_CLIENTS`.
 - Running it in a container without `--network host`? `bringup.launch.py` binds the REST API to
   `127.0.0.1`, which is then the container's own loopback, and the published port answers with
-  `Connection reset by peer` or an empty reply. Add `server_host:=0.0.0.0` and publish the port as
+  `Connection reset by peer` or an empty reply. Add `server_host:=0.0.0.0 allow_unauthenticated_remote:=true` and publish the port as
   `-p 127.0.0.1:8080:8080`, which keeps the API, unauthenticated by default, off the LAN.
 - No faults from `/diagnostics`? Add `enable_diagnostic_bridge:=true` to the end of the command
   in step 2.
@@ -184,7 +177,7 @@ ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnosti
 
 ## Ecosystem
 
-- [ros2_medkit_web_ui](https://github.com/selfpatch/ros2_medkit_web_ui) - see your robot and its faults in the browser
+- [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit) - your robots' faults, recordings and root cause in the browser
 - [ros2_medkit_mcp](https://github.com/selfpatch/ros2_medkit_mcp) - let an AI assistant look into your robot
 - [ros2_medkit_clients](https://github.com/selfpatch/ros2_medkit_clients) - Python and TypeScript clients
 - [selfpatch_demos](https://github.com/selfpatch/selfpatch_demos) - ready-made demo robots, from a mobile robot to an arm
@@ -192,7 +185,8 @@ ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnosti
 ## Documentation
 
 - [Documentation](https://selfpatch.github.io/ros2_medkit/) and the [step-by-step tutorial](https://selfpatch.github.io/ros2_medkit/getting_started.html)
-- [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html) and the [Postman collection](postman/)
+- [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html), and the live OpenAPI docs at `localhost:8080/api/v1/docs`
+- [Examples](examples/README.md) - complete setups that run as they are: a Husarion Panther or Lynx in Gazebo, and a simulated SO-101 arm with a LeRobot policy
 
 ## Contributing
 
