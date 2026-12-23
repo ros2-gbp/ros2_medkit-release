@@ -193,6 +193,16 @@ tl::expected<OpcuaValue, std::string> parse_coerce_validate(const nlohmann::json
 }
 #endif  // MEDKIT_OPCUA_READ_ONLY
 
+#if !MEDKIT_OPCUA_READ_ONLY
+/// The session a write to ``entry`` names. For a browse_path entry it is the
+/// one its path was last resolved on, so the client refuses the write while
+/// any other session is live: during the walk after a reconnect, and after a
+/// walk that did not find the path.
+std::optional<uint64_t> write_session(const NodeMapEntry & entry) {
+  return entry.browse_path.empty() ? std::nullopt : std::optional<uint64_t>(entry.browse_session);
+}
+#endif  // !MEDKIT_OPCUA_READ_ONLY
+
 bool is_valid_path_segment(const std::string & s) {
   if (s.empty() || s.size() > 256) {
     return false;
@@ -330,6 +340,16 @@ void OpcuaPlugin::configure(const nlohmann::json & config) {
   if (config.contains("poll_interval_ms")) {
     auto ms = std::clamp(config["poll_interval_ms"].get<int>(), 100, 60000);
     poller_config_.poll_interval = std::chrono::milliseconds(ms);
+  }
+  if (config.contains("reconnect_interval_ms")) {
+    const auto & raw = config["reconnect_interval_ms"];
+    const auto ceiling = poller_config_.max_reconnect_interval.count();
+    if (raw.is_number_integer() && raw.get<int64_t>() >= 100 && raw.get<int64_t>() <= ceiling) {
+      poller_config_.reconnect_interval = std::chrono::milliseconds(raw.get<int64_t>());
+    } else {
+      log_warn("plugins.opcua.reconnect_interval_ms must be an integer in [100, " + std::to_string(ceiling) +
+               "] - keeping " + std::to_string(poller_config_.reconnect_interval.count()) + " ms");
+    }
   }
   if (config.contains("condition_replay_strategy")) {
     poller_config_.condition_replay_strategy =
@@ -568,7 +588,11 @@ void OpcuaPlugin::configure(const nlohmann::json & config) {
       throw std::runtime_error("OPC-UA node map failed to load or validate: " + node_map_path_ +
                                " (see preceding log line for the specific rejection)");
     }
-    log_info("Loaded node map with " + std::to_string(node_map_.entries().size()) + " entries from: " + node_map_path_);
+    log_info("Loaded node map with " + std::to_string(node_map_.entries().size()) + " entries from: " + node_map_path_ +
+             (node_map_.unresolved_browse_entries().empty()
+                  ? std::string{}
+                  : " (+" + std::to_string(node_map_.unresolved_browse_entries().size()) +
+                        " by browse_path, resolved once connected)"));
   }
 
   // plugins.opcua.auto_browse (ROS param / JSON config). Overlays on top of
@@ -586,7 +610,14 @@ void OpcuaPlugin::configure(const nlohmann::json & config) {
     if (ab.is_boolean()) {
       ab_cfg.enabled = ab.get<bool>();
     } else if (ab.is_object()) {
-      ab_cfg.enabled = ab.value("enabled", true);
+      // Without "enabled", only a walk knob turns the walk on. An object that
+      // carries just infer_writable / read_initial_values (a read-only guard
+      // set beside a curated node map) keeps the node map's own setting.
+      bool walk_knob = false;
+      for (const char * knob : {"root_nodes", "max_depth", "max_nodes", "namespace_allow", "namespace_deny"}) {
+        walk_knob = walk_knob || ab.contains(knob);
+      }
+      ab_cfg.enabled = ab.value("enabled", walk_knob || ab_cfg.enabled);
       if (ab.contains("root_nodes")) {
         if (ab["root_nodes"].is_array()) {
           ab_cfg.root_node_ids.clear();
@@ -806,6 +837,11 @@ void OpcuaPlugin::set_context(PluginContext & context) {
     owe_comms_lost_decision();
   }
 
+  if (connected) {
+    // Before auto_browse, so an explicit browse_path entry keeps its node.
+    resolve_browse_paths();
+  }
+
   if (connected && node_map_.auto_browse_config().enabled) {
     // auto_browse needs a live session to walk the address space, so it can
     // only run here - after connect(), before the node map is consumed to
@@ -863,6 +899,9 @@ void OpcuaPlugin::set_context(PluginContext & context) {
       return false;
     }
     maybe_rederive_component_identity(kIdentityConnectRetries);
+    // Ahead of the subscribe that follows, so a path the last session could
+    // not resolve is read from this one on.
+    resolve_browse_paths();
     return true;
   };
   // Config-less discovery with no configured endpoint: let the poller's
@@ -882,8 +921,9 @@ void OpcuaPlugin::set_context(PluginContext & context) {
         poller_config_.reconnect_interval, poller_config_.max_reconnect_interval, rescan_interval_s);
   }
   poller_->start(poller_config_);
+  // Scripts wait for "OPC-UA poller started (mode: <mode>)", so the wait follows it.
   log_info("OPC-UA poller started (mode: " + std::string(poller_->using_subscriptions() ? "subscription" : "poll") +
-           ")");
+           "), first reconnect wait " + std::to_string(poller_config_.reconnect_interval.count()) + " ms");
 }
 
 std::vector<GatewayPlugin::PluginRoute> OpcuaPlugin::get_routes() {
@@ -962,6 +1002,8 @@ void OpcuaPlugin::start_fault_executor() {
     while (!fault_executor_stop_.load() && rclcpp::ok(context_)) {
       try {
         fault_executor_->spin_once(kFaultExecutorWait);
+        // A clear queued behind a report that was never answered goes out here.
+        fault_lanes_.expire();
       } catch (const std::exception & e) {
         RCLCPP_WARN(opcua_plugin_logger(), "fault-service client executor stopped: %s", e.what());
         break;
@@ -1050,13 +1092,18 @@ IntrospectionResult OpcuaPlugin::introspect(const IntrospectionInput & /*input*/
     comp.identity = device_identity_;
   }
 
+  {
+    std::lock_guard<std::mutex> lock(exposed_components_mutex_);
+    exposed_component_ids_[1] = std::move(exposed_component_ids_[0]);
+    exposed_component_ids_[0] = comp.id;
+  }
   result.new_entities.components.push_back(std::move(comp));
 
   // Register x-plc-status on the PLC runtime component only, so non-PLC
   // components in the shared SOVD entity tree do not advertise a
   // capability they cannot serve.
   if (ctx_) {
-    ctx_->register_entity_capability(node_map_.component_id(), "x-plc-status");
+    ctx_->register_entity_capability(SovdEntityType::COMPONENT, node_map_.component_id(), "x-plc-status");
   }
 
   for (const auto & def : node_map_.entity_defs()) {
@@ -1090,11 +1137,11 @@ IntrospectionResult OpcuaPlugin::introspect(const IntrospectionInput & /*input*/
     // writable nodes also get x-plc-operations.
     if (ctx_) {
       if (!def.data_names.empty()) {
-        ctx_->register_entity_capability(def.id, "x-plc-data");
+        ctx_->register_entity_capability(SovdEntityType::APP, def.id, "x-plc-data");
       }
 #if !MEDKIT_OPCUA_READ_ONLY
       if (!def.writable_names.empty()) {
-        ctx_->register_entity_capability(def.id, "x-plc-operations");
+        ctx_->register_entity_capability(SovdEntityType::APP, def.id, "x-plc-operations");
       }
 #endif
     }
@@ -1154,7 +1201,7 @@ void OpcuaPlugin::handle_plc_data_single(const PluginRequest & req, PluginRespon
   }
 
   auto snap = poller_->snapshot();
-  auto it = snap.values.find(entry->node_id_str);
+  auto it = find_current_value(snap, *entry);
 
   nlohmann::json j;
   j["name"] = entry->data_name;
@@ -1242,12 +1289,15 @@ void OpcuaPlugin::handle_plc_operations(const PluginRequest & req, PluginRespons
     return;
   }
 
-  auto write_result = client_->write_value(entry->node_id, *parsed, entry->data_type);
+  auto write_result = client_->write_value(entry->node_id, *parsed, entry->data_type, write_session(*entry));
   if (!write_result) {
     int status = (write_result.error().code == OpcuaClient::WriteError::NotConnected ||
                   write_result.error().code == OpcuaClient::WriteError::TransportError)
                      ? 502
                      : 400;
+    if (write_result.error().code == OpcuaClient::WriteError::NodeNotResolved) {
+      status = 503;
+    }
     res.send_error(status, ERR_SERVICE_UNAVAILABLE, write_result.error().message);
     return;
   }
@@ -1278,6 +1328,22 @@ void OpcuaPlugin::handle_plc_status(const PluginRequest & req, PluginResponse & 
   }
 
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  // Everything below describes this plugin's own OPC UA session, so it is served
+  // for the components the plugin exposes: its node map's id and the ids its last
+  // two introspect() calls returned. A re-derived id keeps answering under the id
+  // /components still lists. Any other component gets the 404 the data route
+  // gives an entity with no mapped points.
+  bool own_component = component_id == node_map_.component_id();
+  if (!own_component) {
+    std::lock_guard<std::mutex> lock(exposed_components_mutex_);
+    own_component = std::find(exposed_component_ids_.begin(), exposed_component_ids_.end(), component_id) !=
+                    exposed_component_ids_.end();
+  }
+  if (!own_component) {
+    res.send_error(404, ERR_RESOURCE_NOT_FOUND, "No PLC status for component: " + component_id);
+    return;
+  }
+
   auto snap = poller_->snapshot();
 
   nlohmann::json j;
@@ -1292,7 +1358,21 @@ void OpcuaPlugin::handle_plc_status(const PluginRequest & req, PluginResponse & 
   j["write_capable"] = MEDKIT_OPCUA_READ_ONLY == 0;
   j["poll_count"] = snap.poll_count;
   j["error_count"] = snap.error_count;
+  j["last_error"] = client_->last_error();
   j["node_count"] = node_map_.entries().size();
+  // browse_path entries with no NodeId on the live session: never resolved, or
+  // kept from an earlier session. They are not read until a session has them.
+  nlohmann::json unresolved = nlohmann::json::array();
+  const uint64_t session = client_->connection_generation();
+  for (const auto & entry : node_map_.entries()) {
+    if (!entry.resolved_on(session)) {
+      unresolved.push_back(entry.browse_path_str);
+    }
+  }
+  for (const auto & entry : node_map_.unresolved_browse_entries()) {
+    unresolved.push_back(entry.browse_path_str);
+  }
+  j["unresolved_browse_paths"] = unresolved;
   j["entity_count"] = node_map_.entity_defs().size();
 
   auto ts = std::chrono::system_clock::to_time_t(snap.timestamp);
@@ -1324,6 +1404,7 @@ void OpcuaPlugin::on_alarm_change(const std::string & entity_id,
       // before it has processed this report, so the decision that follows earns
       // one more (see comms_lost_raise_since_decision_).
       comms_lost_raise_since_decision_.store(true);
+      comms_lost_raised_under_ = entity_id;
     }
     send_report_fault(entity_id, signal.fault_code, signal.severity, signal.message);
   } else {
@@ -1338,7 +1419,7 @@ void OpcuaPlugin::on_alarm_change(const std::string & entity_id,
     if (clear_origin_for_signal(signal.fault_code) == ClearOrigin::LinkState) {
       owe_comms_lost_decision();
     } else {
-      send_clear_fault(signal.fault_code, ClearOrigin::DeviceAlarm);
+      send_clear_fault(entity_id, signal.fault_code, ClearOrigin::DeviceAlarm);
     }
   }
 }
@@ -1517,12 +1598,12 @@ void OpcuaPlugin::on_event_alarm(const AlarmEventDelivery & delivery) {
       log_info("AlarmCondition HEALED (latched, awaiting ack/confirm): " + delivery.fault_code);
       break;
     case AlarmAction::ClearFault:
-      log_info("AlarmCondition CLEARED: " + delivery.fault_code);
+      log_info("AlarmCondition CLEARED: " + delivery.fault_code + " on " + delivery.entity_id);
       // The device itself reported the condition cleared (Part 9 lifecycle), so
       // this IS a resolution at the source and the correlation engine may act on
       // it. DeviceAlarm is also the default, spelled out here because this is
       // the one call site where the cascade is deliberately kept.
-      send_clear_fault(delivery.fault_code, ClearOrigin::DeviceAlarm);
+      send_clear_fault(delivery.entity_id, delivery.fault_code, ClearOrigin::DeviceAlarm);
       break;
     case AlarmAction::NoOp:
       break;
@@ -1557,30 +1638,72 @@ void OpcuaPlugin::send_report_fault(const std::string & entity_id, const std::st
     request->severity = ros2_medkit_msgs::msg::Fault::SEVERITY_INFO;
   }
 
+  // Taken by value: rclcpp picks the response-callback overload only for (SharedFuture).
+  using ReportFuture = rclcpp::Client<ros2_medkit_msgs::srv::ReportFault>::SharedFuture;
   send_or_buffer({PendingFaultDispatch::Kind::Report, fault_code, /*link_state=*/false, [this, request]() {
-                    fault_clients_->report->async_send_request(request);
+                    fault_lanes_.submit(request->fault_code, [this, request](const std::function<void()> & done) {
+                      fault_clients_->report->async_send_request(request, [done](ReportFuture) {  // NOLINT
+                        done();
+                      });
+                    });
                   }});
 }
 
 ros2_medkit_msgs::srv::ClearFault::Request OpcuaPlugin::make_clear_fault_request(const std::string & fault_code,
+                                                                                 const std::string & source_id,
                                                                                  bool skip_correlation_auto_clear) {
   ros2_medkit_msgs::srv::ClearFault::Request request;
   request.fault_code = fault_code;
+  request.source_id = source_id;
   request.skip_correlation_auto_clear = skip_correlation_auto_clear;
   return request;
 }
 
-void OpcuaPlugin::send_clear_fault(const std::string & fault_code, ClearOrigin origin) {
+void OpcuaPlugin::send_clear_fault(const std::string & source_id, const std::string & fault_code, ClearOrigin origin) {
   if (!fault_clients_->clear) {
     log_warn("ClearFault service client not available");
     return;
   }
 
   auto request = std::make_shared<ros2_medkit_msgs::srv::ClearFault::Request>(
-      make_clear_fault_request(fault_code, clear_skips_correlation(origin)));
+      make_clear_fault_request(fault_code, source_id, clear_skips_correlation(origin)));
 
-  send_or_buffer({PendingFaultDispatch::Kind::Clear, fault_code, clear_is_link_state(origin), [this, request]() {
-                    fault_clients_->clear->async_send_request(request);
+  // The dispatch stays fire-and-forget for the caller, but a refusal (no such
+  // record for that owner) reaches the log. The reply callback can run while
+  // the plugin is destroyed, so it holds nothing of the plugin: it logs through
+  // a copy of the log sink and carries the source and the code by value.
+  auto warn = [sink = log_sink()](const std::string & msg) {
+    if (sink) {
+      sink(PluginLogLevel::kWarn, msg);
+    }
+  };
+  using ClearFuture = rclcpp::Client<ros2_medkit_msgs::srv::ClearFault>::SharedFuture;
+  // async_send_request only accepts a callback whose parameter is exactly
+  // SharedFuture, by value, so the future cannot be taken by reference.
+  // NOLINTNEXTLINE(performance-unnecessary-value-param)
+  auto on_reply = [warn = std::move(warn), source_id, fault_code](ClearFuture future) {
+    try {
+      const auto & response = future.get();
+      if (!response->success) {
+        warn("ClearFault refused for '" + fault_code + "' of source '" + source_id + "': " + response->message);
+      }
+    } catch (const std::exception & e) {
+      warn("ClearFault reply for '" + fault_code + "' of source '" + source_id + "' failed: " + e.what());
+    } catch (...) {
+      warn("ClearFault reply for '" + fault_code + "' of source '" + source_id + "' failed");
+    }
+  };
+
+  send_or_buffer({PendingFaultDispatch::Kind::Clear, fault_code, clear_is_link_state(origin),
+                  [this, request, on_reply = std::move(on_reply)]() {
+                    fault_lanes_.submit(
+                        request->fault_code, [this, request, on_reply](const std::function<void()> & done) {
+                          // on_reply catches every exception, so done() always runs.
+                          fault_clients_->clear->async_send_request(request, [on_reply, done](ClearFuture future) {
+                            on_reply(std::move(future));
+                            done();
+                          });
+                        });
                   }});
 }
 
@@ -1624,7 +1747,10 @@ void OpcuaPlugin::owe_comms_lost_decision() {
 
 void OpcuaPlugin::apply_comms_lost_answer(bool found, const std::vector<std::string> & reporting_sources) {
   if (!found) {
-    // No row, so nothing to clear and nothing standing to report.
+    // No row, so nothing to clear and nothing standing to report. Logged anyway, so the
+    // decision is visible as made (an operator, or a test, can tell "decided: nothing
+    // stands" apart from "never decided").
+    log_info(std::string("No ") + kCommsLostFaultCode + " stands - nothing to clear.");
     return;
   }
   const std::unordered_set<std::string> my_ids = reporting_ids_of_this_process();
@@ -1645,7 +1771,9 @@ void OpcuaPlugin::apply_comms_lost_answer(bool found, const std::vector<std::str
   // anything, so a correlation rule naming PLC_COMMS_LOST as a root cause must
   // not cascade-clear the symptoms the outage produced.
   log_info(std::string("OPC-UA connection established, clearing this bridge's ") + kCommsLostFaultCode);
-  send_clear_fault(kCommsLostFaultCode, ClearOrigin::LinkState);
+  // The probe asked for the record this process raised (comms_lost_raised_under_), which the
+  // first connect may have renamed away from, so the clear names that record too.
+  send_clear_fault(comms_lost_probe_source_, kCommsLostFaultCode, ClearOrigin::LinkState);
 }
 
 void OpcuaPlugin::drive_comms_lost_decision() {
@@ -1737,6 +1865,12 @@ void OpcuaPlugin::drive_comms_lost_decision() {
   std::weak_ptr<CommsLostProbeState> weak_state = comms_lost_probe_state_;
   auto request = std::make_shared<ros2_medkit_msgs::srv::GetFault::Request>();
   request->fault_code = kCommsLostFaultCode;
+  // The record this process raised the fault into, so a code configured per_source on two
+  // bridges reads this bridge's record, not an ambiguity refusal. The poller raises under the
+  // component id of that moment (OpcuaPoller::emit_comms_lost); a raise under the stand-in id
+  // is renamed away from on the first connect, so the current id would miss it.
+  comms_lost_probe_source_ = comms_lost_raised_under_.empty() ? node_map_.component_id() : comms_lost_raised_under_;
+  request->source_id = comms_lost_probe_source_;
   // rclcpp selects the response-callback overload of async_send_request only for
   // a callable whose parameter list is exactly (SharedFuture); a const reference
   // parameter matches no overload. The future is therefore taken by value.
@@ -1908,6 +2042,98 @@ void OpcuaPlugin::create_value_publishers() {
     publishers_[entry.node_id_str] =
         node->create_publisher<std_msgs::msg::Float32>(entry.ros2_topic, rclcpp::SensorDataQoS());
     log_info("PLC bridge: " + entry.node_id_str + " -> " + entry.ros2_topic + " (Float32)");
+  }
+}
+
+void OpcuaPlugin::resolve_browse_paths() {
+  if (!node_map_.has_browse_entries() || !client_ || !client_->is_connected()) {
+    return;
+  }
+  // Read before the walk: an entry is stamped with the session its path was
+  // walked on, and until then a write to it is refused (see write_session).
+  const uint64_t session = client_->connection_generation();
+  OpcuaClientBrowseSource source(*client_);
+  // The walk is a series of blocking round-trips: done before taking the lock.
+  // Every path, resolved or not: a restarted server may have moved a node.
+  std::vector<std::pair<std::string, std::optional<opcua::NodeId>>> found;
+  auto walk = [&](const NodeMapEntry & entry) {
+    if (!entry.browse_path.empty()) {
+      found.emplace_back(entry.browse_path_str, resolve_browse_path(source, entry.browse_path));
+    }
+  };
+  for (const auto & entry : node_map_.entries()) {
+    walk(entry);
+  }
+  for (const auto & entry : node_map_.unresolved_browse_entries()) {
+    walk(entry);
+  }
+  NodeMap::BrowseResolution resolution;
+  {
+    std::unique_lock<std::shared_mutex> lock(node_map_mutex_);
+    resolution = node_map_.resolve_browse_entries(
+        [&found](const NodeMapEntry & entry) -> std::optional<opcua::NodeId> {
+          for (const auto & [path, node_id] : found) {
+            if (path == entry.browse_path_str) {
+              return node_id;
+            }
+          }
+          return std::nullopt;
+        },
+        session);
+  }
+  // Taken out first and put back under the new ids after: two entries can
+  // trade NodeIds, and a publisher must follow its entry.
+  std::vector<std::pair<std::string, rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr>> carried;
+  for (const auto & [old_id, new_id] : resolution.moved) {
+    std::string moved = "browse_path node moved on this session: ";
+    moved.append(old_id).append(" -> ").append(new_id);
+    log_warn(moved);
+    auto pub = publishers_.find(old_id);
+    if (pub != publishers_.end()) {
+      carried.emplace_back(new_id, std::move(pub->second));
+      publishers_.erase(pub);
+    }
+  }
+  // The publisher of a replaced auto-browsed entry is on that entry's topic.
+  // Dropped before the carried ones go back: a moved entry may now hold that id.
+  for (const auto & node_id : resolution.replaced) {
+    publishers_.erase(node_id);
+  }
+  for (auto & [new_id, pub] : carried) {
+    publishers_[new_id] = std::move(pub);
+  }
+  if (resolution.joined > 0) {
+    for (const auto & entry : node_map_.entries()) {
+      if (!entry.browse_path.empty()) {
+        log_info("browse_path " + entry.browse_path_str + " -> " + entry.node_id_str);
+      }
+    }
+  }
+  if (!node_map_.unresolved_browse_entries().empty()) {
+    std::string missing;
+    for (const auto & entry : node_map_.unresolved_browse_entries()) {
+      missing += (missing.empty() ? "" : ", ") + entry.browse_path_str;
+    }
+    log_warn("browse_path not found on this server, retried on the next session: " + missing);
+  }
+  if (resolution.joined > 0) {
+    create_value_publishers();
+  }
+  // A cached value belongs to the node its NodeId named when it was read.
+  // After a move, and for an entry this session did not resolve, that may be
+  // another node: the value goes, the state of the entry's faults stays.
+  if (poller_) {
+    std::vector<std::string> stale;
+    for (const auto & [old_id, new_id] : resolution.moved) {
+      stale.push_back(old_id);
+      stale.push_back(new_id);
+    }
+    for (const auto & entry : node_map_.entries()) {
+      if (!entry.resolved_on(session)) {
+        stale.push_back(entry.node_id_str);
+      }
+    }
+    poller_->forget_values(stale);
   }
 }
 
@@ -2761,6 +2987,16 @@ std::optional<std::string> OpcuaPlugin::rescan_endpoint_for_reconnect() {
   return chosen;
 }
 
+std::unordered_map<std::string, OpcuaValue>::const_iterator
+OpcuaPlugin::find_current_value(const PollSnapshot & snap, const NodeMapEntry & entry) const {
+  // The session is read live: while the paths are walked after a reconnect the
+  // cache still holds values read under the NodeIds of the session before.
+  if (!entry.resolved_on(client_->connection_generation())) {
+    return snap.values.end();
+  }
+  return snap.values.find(entry.node_id_str);
+}
+
 nlohmann::json OpcuaPlugin::build_data_response(const std::string & entity_id) const {
   auto entries = node_map_.entries_for_entity(entity_id);
   auto snap = poller_->snapshot();
@@ -2773,7 +3009,7 @@ nlohmann::json OpcuaPlugin::build_data_response(const std::string & entity_id) c
     item["display_name"] = entry->display_name;
     item["node_id"] = entry->node_id_str;
 
-    auto it = snap.values.find(entry->node_id_str);
+    auto it = find_current_value(snap, *entry);
     if (it != snap.values.end()) {
       std::visit(
           [&item](auto && v) {
@@ -2828,7 +3064,7 @@ tl::expected<dto::DataListResult, DataProviderErrorInfo> OpcuaPlugin::list_data(
     item["name"] = entry->display_name;
     item["category"] = "currentData";
 
-    auto it = snap.values.find(entry->node_id_str);
+    auto it = find_current_value(snap, *entry);
     if (it != snap.values.end()) {
       std::visit(
           [&item](auto && v) {
@@ -2847,7 +3083,12 @@ tl::expected<dto::DataListResult, DataProviderErrorInfo> OpcuaPlugin::list_data(
     items.push_back(std::move(item));
   }
 
-  return dto::DataListResult{nlohmann::json{{"items", std::move(items)}}};
+  // The snapshot's link state and time, as the x-plc-data route reports them.
+  nlohmann::json x_medkit;
+  x_medkit["connected"] = snap.connected;
+  x_medkit["timestamp"] = std::chrono::system_clock::to_time_t(snap.timestamp);
+
+  return dto::DataListResult{nlohmann::json{{"items", std::move(items)}, {"x-medkit", std::move(x_medkit)}}};
 }
 
 tl::expected<dto::DataValue, DataProviderErrorInfo> OpcuaPlugin::read_data(const std::string & entity_id,
@@ -2865,7 +3106,7 @@ tl::expected<dto::DataValue, DataProviderErrorInfo> OpcuaPlugin::read_data(const
   }
 
   auto snap = poller_->snapshot();
-  auto it = snap.values.find(entry->node_id_str);
+  auto it = find_current_value(snap, *entry);
 
   nlohmann::json result;
   result["id"] = entry->data_name;
@@ -2934,7 +3175,7 @@ tl::expected<dto::DataWriteResult, DataProviderErrorInfo> OpcuaPlugin::write_dat
     return tl::make_unexpected(DataProviderErrorInfo{DataProviderError::InvalidValue, parsed.error(), 400});
   }
 
-  auto write_result = client_->write_value(entry->node_id, *parsed, entry->data_type);
+  auto write_result = client_->write_value(entry->node_id, *parsed, entry->data_type, write_session(*entry));
   if (!write_result) {
     auto wcode = write_result.error().code;
     if (wcode == OpcuaClient::WriteError::TypeMismatch) {
@@ -2943,6 +3184,10 @@ tl::expected<dto::DataWriteResult, DataProviderErrorInfo> OpcuaPlugin::write_dat
     }
     if (wcode == OpcuaClient::WriteError::AccessDenied) {
       return tl::make_unexpected(DataProviderErrorInfo{DataProviderError::ReadOnly, write_result.error().message, 403});
+    }
+    if (wcode == OpcuaClient::WriteError::NodeNotResolved) {
+      return tl::make_unexpected(
+          DataProviderErrorInfo{DataProviderError::TransportError, write_result.error().message, 503});
     }
     return tl::make_unexpected(
         DataProviderErrorInfo{DataProviderError::TransportError, write_result.error().message, 502});
@@ -3178,7 +3423,7 @@ OpcuaPlugin::execute_operation(const std::string & entity_id, const std::string 
         OperationProviderErrorInfo{OperationProviderError::InvalidParameters, parsed.error(), 400});
   }
 
-  auto write_result = client_->write_value(entry->node_id, *parsed, entry->data_type);
+  auto write_result = client_->write_value(entry->node_id, *parsed, entry->data_type, write_session(*entry));
   if (!write_result) {
     auto wcode = write_result.error().code;
     if (wcode == OpcuaClient::WriteError::TypeMismatch) {
@@ -3188,6 +3433,10 @@ OpcuaPlugin::execute_operation(const std::string & entity_id, const std::string 
     if (wcode == OpcuaClient::WriteError::AccessDenied) {
       return tl::make_unexpected(
           OperationProviderErrorInfo{OperationProviderError::Rejected, write_result.error().message, 403});
+    }
+    if (wcode == OpcuaClient::WriteError::NodeNotResolved) {
+      return tl::make_unexpected(
+          OperationProviderErrorInfo{OperationProviderError::TransportError, write_result.error().message, 503});
     }
     return tl::make_unexpected(
         OperationProviderErrorInfo{OperationProviderError::TransportError, write_result.error().message, 502});
@@ -3204,6 +3453,17 @@ OpcuaPlugin::execute_operation(const std::string & entity_id, const std::string 
       *parsed);
   return dto::OperationExecutionResult{std::move(result)};
 #endif  // MEDKIT_OPCUA_READ_ONLY
+}
+
+SovdEntityType OpcuaPlugin::own_entity_type(const std::string & entity_id) const {
+  std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  if (entity_id == node_map_.area_id()) {
+    return SovdEntityType::AREA;
+  }
+  if (entity_id == node_map_.component_id()) {
+    return SovdEntityType::COMPONENT;
+  }
+  return SovdEntityType::APP;
 }
 
 bool OpcuaPlugin::has_operations(const std::string & entity_id) const {
@@ -3226,8 +3486,9 @@ tl::expected<dto::FaultListResult, FaultProviderErrorInfo> OpcuaPlugin::list_fau
 
   // PluginContext::list_entity_faults returns a bare JSON array of fault
   // objects already scoped to this entity (see its contract). Project each into
-  // the plugin fault-list item shape.
-  auto faults = ctx_->list_entity_faults(entity_id);
+  // the plugin fault-list item shape. The entity is this plugin's, named by its
+  // type: a local entity of another type may share the id.
+  auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
   nlohmann::json items = nlohmann::json::array();
   if (faults.is_array()) {
     for (const auto & f : faults) {
@@ -3236,11 +3497,10 @@ tl::expected<dto::FaultListResult, FaultProviderErrorInfo> OpcuaPlugin::list_fau
       item["severity"] = f.value("severity", 0);
       item["description"] = f.value("description", "");
       item["status"] = f.value("status", "");
-      // Fault records carry reporting_sources, not source_id. On this
-      // entity-scoped list prefer the requested entity when it is among the
-      // sources - reporting_sources[0] is ordering-dependent and can name a
-      // different co-reporting entity; fall back to the first source only
-      // when the entity itself never reported.
+      // A record carries its first reporting source as source_id, for a
+      // per_source record its owner. Only a record read without source_id falls
+      // back to reporting_sources: the requested entity when it is listed
+      // there, else the first entry.
       std::string source_id = f.value("source_id", "");
       if (source_id.empty() && f.contains("reporting_sources") && f["reporting_sources"].is_array()) {
         for (const auto & src : f["reporting_sources"]) {
@@ -3277,9 +3537,17 @@ tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fa
     return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::Internal, "plugin not initialized", 503});
   }
 
-  // list_entity_faults returns a bare JSON array of fault objects scoped to
-  // this entity (see PluginContext contract).
-  auto faults = ctx_->list_entity_faults(entity_id);
+  // The entity match is the LIST, not a comparison here. list_entity_faults
+  // returns a bare JSON array already scoped to this entity (see PluginContext
+  // contract): the fault manager's records filtered by the entity's resolved
+  // source set, plus the peers' answers for this same entity. So an item of
+  // this code in that array is a record this entity owns, and another entity's
+  // record of the same code never reaches this loop.
+  //
+  // Comparing the item's source_id to entity_id instead would be wrong, not
+  // merely redundant: a COMPONENT owns the records its hosted apps reported,
+  // whose owner is the app id, and the comparison would 404 them.
+  auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
   if (faults.is_array()) {
     for (const auto & f : faults) {
       if (f.value("fault_code", "") == fault_code) {
@@ -3288,12 +3556,20 @@ tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fa
     }
   }
 
-  return tl::make_unexpected(
-      FaultProviderErrorInfo{FaultProviderError::FaultNotFound, "Fault not found: " + fault_code, 404});
+  return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::FaultNotFound,
+                                                    "Fault not found: " + fault_code + " on entity " + entity_id, 404});
 }
 
 tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> OpcuaPlugin::clear_fault(const std::string & entity_id,
                                                                                      const std::string & fault_code) {
+  // The code-only form of the contract names no owner, so the addressed entity
+  // stands in, which is the source this plugin reports its own faults under.
+  return clear_fault_record(entity_id, fault_code, "");
+}
+
+tl::expected<dto::FaultClearResult, FaultProviderErrorInfo>
+OpcuaPlugin::clear_fault_record(const std::string & entity_id, const std::string & fault_code,
+                                const std::string & owner) {
   if (!ctx_ || !fault_clients_) {
     return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::Internal, "plugin not initialized", 503});
   }
@@ -3304,7 +3580,13 @@ tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> OpcuaPlugin::clear_f
   // apps in other entities, and a plugin-owned entity must not be the hole in
   // that rule: the request goes through this provider instead, so the same flag
   // has to be set here.
-  send_clear_fault(fault_code, ClearOrigin::ScopedOperator);
+  //
+  // The gateway resolved which record this route addresses, so its owner is
+  // what the clear names. The entity in the URL is not it: a component owns the
+  // records its hosted apps reported. Only when the gateway resolved nothing (a
+  // record it does not hold) does the addressed entity stand in, which is what
+  // this plugin's own polled clears use.
+  send_clear_fault(owner.empty() ? entity_id : owner, fault_code, ClearOrigin::ScopedOperator);
   return dto::FaultClearResult{
       nlohmann::json{{"status", "cleared"}, {"fault_code", fault_code}, {"entity_id", entity_id}}};
 }
