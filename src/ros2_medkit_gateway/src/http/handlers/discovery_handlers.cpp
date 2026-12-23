@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <set>
 #include <variant>
 
@@ -31,6 +32,7 @@
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/dto/entities.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 
 using json = nlohmann::json;
 
@@ -65,82 +67,37 @@ void set_x_medkit_available(dto::XMedkitComponent & x_medkit, bool available) {
   }
 }
 
-/// Check if a capability name is already present in the capabilities array
-bool has_capability(const std::vector<dto::EntityCapability> & capabilities, const std::string & name) {
-  return std::any_of(capabilities.begin(), capabilities.end(), [&name](const dto::EntityCapability & cap) {
-    return cap.name == name;
-  });
+/// The x-medkit an Area item carries on every route that lists one: its source,
+/// its availability (false only) and its ROS 2 namespace, each omitted when it
+/// has no value, and no object at all when none has. The source is what a gateway aggregating this one reads the Area's
+/// origin from, and so decides whether it keeps the Area while this gateway is
+/// not answering; on an aggregating gateway it is the source the merge
+/// assigned, as for every other entity type.
+std::optional<dto::XMedkitArea> area_item_x_medkit(const Area & area) {
+  dto::XMedkitArea x_medkit;
+  if (!area.source.empty()) {
+    x_medkit.source = area.source;
+  }
+  if (!area.available) {
+    x_medkit.available = false;
+  }
+  if (!area.namespace_path.empty()) {
+    dto::XMedkitRos2 ros2;
+    ros2.ns = area.namespace_path;
+    x_medkit.ros2 = ros2;
+  }
+  if (!x_medkit.source && !x_medkit.available && !x_medkit.ros2) {
+    return std::nullopt;
+  }
+  return x_medkit;
 }
 
-/// Append plugin-registered capabilities to an entity's capabilities array
-void append_plugin_capabilities(std::vector<dto::EntityCapability> & capabilities, const std::string & entity_type_path,
-                                const std::string & entity_id, SovdEntityType entity_type, GatewayServices & services) {
-  auto * pmgr = services.plugin_manager();
-  if (!pmgr) {
-    return;
-  }
-
-  std::string href_prefix;
-  href_prefix.reserve(64);
-  href_prefix.append("/api/v1/").append(entity_type_path).append("/").append(entity_id).append("/");
-
-  auto add = [&capabilities, &href_prefix](const std::string & name) {
-    if (has_capability(capabilities, name)) {
-      return;
-    }
-    capabilities.push_back(dto::EntityCapability{name, href_prefix + name});
-  };
-
-  // Auto-add standard capabilities based on registered providers
-  if (pmgr->get_data_provider_for_entity(entity_id)) {
-    add("data");
-  }
-  if (pmgr->get_operation_provider_for_entity(entity_id)) {
-    add("operations");
-  }
-  if (pmgr->get_fault_provider_for_entity(entity_id)) {
-    add("faults");
-  }
-
-  // Plugin-registered custom capabilities (via PluginContext)
-  auto * ctx = pmgr->get_context();
-  if (!ctx) {
-    return;
-  }
-
-  // Type-level capabilities (registered for all entities of this type)
-  for (const auto & cap_name : ctx->get_type_capabilities(entity_type)) {
-    add(cap_name);
-  }
-
-  // Entity-specific capabilities
-  for (const auto & cap_name : ctx->get_entity_capabilities(entity_id)) {
-    add(cap_name);
-  }
-}
-
-/// Drop base capabilities whose routes cannot serve a plugin-owned entity.
-/// The /data and /operations handlers dispatch plugin entities to their
-/// plugin's Data/OperationProvider and 404 by contract when none is
-/// registered, so advertising those capabilities is a dead link every SOVD
-/// client (and the UI) follows into a guaranteed 404.
-void prune_plugin_unserved_capabilities(std::vector<CapabilityBuilder::Capability> & caps,
-                                        const std::string & entity_id, GatewayServices & services) {
-  auto * pmgr = services.plugin_manager();
-  if (!pmgr || !pmgr->get_entity_owner(entity_id)) {
-    return;  // native entity: the core managers serve these collections
-  }
-  auto drop = [&caps](CapabilityBuilder::Capability cap) {
-    caps.erase(std::remove(caps.begin(), caps.end(), cap), caps.end());
-  };
-  if (!pmgr->get_data_provider_for_entity(entity_id) && !pmgr->has_entity_data_route(entity_id)) {
-    // Only prune when NEITHER serving path exists: data_handlers now falls
-    // back to the plugin's own x-plc-data route, so an entity with that route
-    // serves /data even without a DataProvider.
-    drop(CapabilityBuilder::Capability::DATA);
-  }
-  if (!pmgr->get_operation_provider_for_entity(entity_id)) {
-    drop(CapabilityBuilder::Capability::OPERATIONS);
+/// Drop a detail URI whose capability the entity does not list, so a link
+/// exists exactly when the entity serves the collection.
+void keep_if_served(const std::vector<dto::EntityCapability> & capabilities, std::optional<std::string> & uri,
+                    const char * name) {
+  if (!has_capability(capabilities, name)) {
+    uri.reset();
   }
 }
 
@@ -242,13 +199,7 @@ http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_areas(co
         item.tags = area.tags;
       }
 
-      if (!area.namespace_path.empty()) {
-        dto::XMedkitRos2 ros2;
-        ros2.ns = area.namespace_path;
-        dto::XMedkitArea ext;
-        ext.ros2 = ros2;
-        item.x_medkit = ext;
-      }
+      item.x_medkit = area_item_x_medkit(area);
 
       response.items.push_back(std::move(item));
     }
@@ -317,16 +268,17 @@ http::Result<dto::AreaDetail> DiscoveryHandlers::get_area(const http::TypedReque
     detail.bulk_data = base_uri + "/bulk-data";
     detail.triggers = base_uri + "/triggers";
 
-    using Cap = CapabilityBuilder::Capability;
-    // Cap::COMPONENTS matches `detail.components` above: `/areas/{area_id}/components`
-    // is registered for areas, so the capability array advertises it like the
-    // other three types advertise their relationship endpoints.
-    std::vector<Cap> caps = {Cap::SUBAREAS,        Cap::CONTAINS,    Cap::COMPONENTS, Cap::DATA,
-                             Cap::DATA_CATEGORIES, Cap::DATA_GROUPS, Cap::OPERATIONS, Cap::CONFIGURATIONS,
-                             Cap::FAULTS,          Cap::LOGS,        Cap::BULK_DATA,  Cap::TRIGGERS};
-    prune_plugin_unserved_capabilities(caps, area.id, ctx_.services());
-    auto area_caps = CapabilityBuilder::build_capabilities("areas", area.id, caps);
-    append_plugin_capabilities(area_caps, "areas", area.id, SovdEntityType::AREA, ctx_.services());
+    auto area_caps = served_capabilities(SovdEntityType::AREA, area.id, ctx_);
+    // Each URI only while its capability is listed: the list the entity's /docs is built from.
+    keep_if_served(area_caps, detail.data, "data");
+    keep_if_served(area_caps, detail.data_categories, "data-categories");
+    keep_if_served(area_caps, detail.data_groups, "data-groups");
+    keep_if_served(area_caps, detail.operations, "operations");
+    keep_if_served(area_caps, detail.configurations, "configurations");
+    keep_if_served(area_caps, detail.faults, "faults");
+    keep_if_served(area_caps, detail.logs, "logs");
+    keep_if_served(area_caps, detail.bulk_data, "bulk-data");
+    keep_if_served(area_caps, detail.triggers, "triggers");
     detail.capabilities = area_caps;
 
     LinksBuilder links;
@@ -336,12 +288,7 @@ http::Result<dto::AreaDetail> DiscoveryHandlers::get_area(const http::TypedReque
     }
     detail.links = links.build();
 
-    dto::XMedkitArea x_medkit_area;
-    if (!area.namespace_path.empty()) {
-      dto::XMedkitRos2 ros2;
-      ros2.ns = area.namespace_path;
-      x_medkit_area.ros2 = ros2;
-    }
+    dto::XMedkitArea x_medkit_area = area_item_x_medkit(area).value_or(dto::XMedkitArea{});
     if (!area.parent_area_id.empty()) {
       x_medkit_area.parent_area_id = area.parent_area_id;
     }
@@ -459,13 +406,17 @@ http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_subareas
       item.href = "/api/v1/areas/" + subarea.id;
       item.type = "area";
 
-      if (!subarea.namespace_path.empty()) {
-        dto::XMedkitRos2 ros2;
-        ros2.ns = subarea.namespace_path;
-        dto::XMedkitArea x_medkit_area;
-        x_medkit_area.ros2 = ros2;
-        item.x_medkit = x_medkit_area;
+      // The same fields the top-level /areas list carries, so a subarea is
+      // described as fully here, and a gateway aggregating this one can read
+      // its description off this route as it does for a top-level Area.
+      if (!subarea.description.empty()) {
+        item.description = subarea.description;
       }
+      if (!subarea.tags.empty()) {
+        item.tags = subarea.tags;
+      }
+
+      item.x_medkit = area_item_x_medkit(subarea);
 
       response.items.push_back(std::move(item));
     }
@@ -653,15 +604,25 @@ http::Result<dto::ComponentDetail> DiscoveryHandlers::get_component(const http::
     }
     const std::string component_id = *id_result;
 
-    // Validate entity and forward to peer if remote (aggregation support).
-    auto entity_result = ctx_.validate_entity_for_route(req, component_id);
-    if (!entity_result) {
-      return tl::unexpected(flatten_validator_error(entity_result.error()));
+    // A Component this gateway declares itself is described here from the
+    // merged view, even while a peer that declares it too owns its runtime
+    // state and answers its resource collections. Its Area, subcomponents,
+    // hosts and dependencies are all served from that view, so the detail has
+    // to be as well, or it names an Area the Area listings do not.
+    const auto & cache = ctx_.services().entity_cache();
+    auto comp_opt = cache.get_component(component_id);
+    const bool declared_here = comp_opt && std::find(comp_opt->contributors.begin(), comp_opt->contributors.end(),
+                                                     "local") != comp_opt->contributors.end();
+
+    if (!declared_here) {
+      // Validate entity and forward to peer if remote (aggregation support).
+      auto entity_result = ctx_.validate_entity_for_route(req, component_id);
+      if (!entity_result) {
+        return tl::unexpected(flatten_validator_error(entity_result.error()));
+      }
     }
 
     // Local entity - look up full object from cache for detail response.
-    const auto & cache = ctx_.services().entity_cache();
-    auto comp_opt = cache.get_component(component_id);
     if (!comp_opt) {
       auto discovery = ctx_.services().discovery();
       comp_opt = discovery->get_component(component_id);
@@ -699,17 +660,8 @@ http::Result<dto::ComponentDetail> DiscoveryHandlers::get_component(const http::
     detail.bulk_data = base + "/bulk-data";
     detail.cyclic_subscriptions = base + "/cyclic-subscriptions";
     detail.triggers = base + "/triggers";
-
-    if (ctx_.services().script_manager() && ctx_.services().script_manager()->has_backend()) {
-      detail.scripts = base + "/scripts";
-    }
-
-    // Same gate as Cap::LOCKS below. The routes are registered either way; with
-    // `locking.enabled` off there is no LockManager and they answer 501, so the
-    // URI is emitted only when it leads to a collection that exists.
-    if (ctx_.services().lock_manager()) {
-      detail.locks = base + "/locks";
-    }
+    detail.scripts = base + "/scripts";
+    detail.locks = base + "/locks";
 
     if (!comp.depends_on.empty()) {
       detail.depends_on = base + "/depends-on";
@@ -772,23 +724,21 @@ http::Result<dto::ComponentDetail> DiscoveryHandlers::get_component(const http::
     }
     set_x_medkit_external(x_medkit_comp, comp.external);
 
-    using Cap = CapabilityBuilder::Capability;
-    std::vector<Cap> caps = {Cap::STATUS,        Cap::DATA,           Cap::DATA_CATEGORIES, Cap::DATA_GROUPS,
-                             Cap::OPERATIONS,    Cap::CONFIGURATIONS, Cap::FAULTS,          Cap::LOGS,
-                             Cap::SUBCOMPONENTS, Cap::HOSTS,          Cap::BULK_DATA,       Cap::CYCLIC_SUBSCRIPTIONS,
-                             Cap::TRIGGERS};
-    if (ctx_.services().script_manager() && ctx_.services().script_manager()->has_backend()) {
-      caps.push_back(Cap::SCRIPTS);
-    }
-    if (ctx_.services().lock_manager()) {
-      caps.push_back(Cap::LOCKS);
-    }
-    if (!comp.depends_on.empty()) {
-      caps.push_back(Cap::DEPENDS_ON);
-    }
-    prune_plugin_unserved_capabilities(caps, comp.id, ctx_.services());
-    auto comp_caps = CapabilityBuilder::build_capabilities("components", comp.id, caps);
-    append_plugin_capabilities(comp_caps, "components", comp.id, SovdEntityType::COMPONENT, ctx_.services());
+    auto comp_caps = served_capabilities(SovdEntityType::COMPONENT, comp.id, ctx_);
+    // Each URI only while its capability is listed: the list the entity's /docs is built from.
+    keep_if_served(comp_caps, detail.status, "status");
+    keep_if_served(comp_caps, detail.data, "data");
+    keep_if_served(comp_caps, detail.data_categories, "data-categories");
+    keep_if_served(comp_caps, detail.data_groups, "data-groups");
+    keep_if_served(comp_caps, detail.operations, "operations");
+    keep_if_served(comp_caps, detail.configurations, "configurations");
+    keep_if_served(comp_caps, detail.faults, "faults");
+    keep_if_served(comp_caps, detail.logs, "logs");
+    keep_if_served(comp_caps, detail.bulk_data, "bulk-data");
+    keep_if_served(comp_caps, detail.triggers, "triggers");
+    keep_if_served(comp_caps, detail.cyclic_subscriptions, "cyclic-subscriptions");
+    keep_if_served(comp_caps, detail.scripts, "scripts");
+    keep_if_served(comp_caps, detail.locks, "locks");
     // Capabilities at root level (SOVD standard) and in x-medkit (vendor extension for tools
     // that only read x-medkit). Apps don't duplicate because they have no vendor extensions block.
     detail.capabilities = comp_caps;
@@ -1136,25 +1086,14 @@ http::Result<dto::AppDetail> DiscoveryHandlers::get_app(const http::TypedRequest
     detail.data_groups = base_uri + "/data-groups";
     detail.operations = base_uri + "/operations";
     detail.configurations = base_uri + "/configurations";
-    // Registered for `/apps` alone, and unconditionally: with no engine running
-    // the route answers 501, which is why it is advertised whether or not the
-    // feature is on.
     detail.fault_triggers = base_uri + "/fault-triggers";
     detail.faults = base_uri + "/faults";
     detail.logs = base_uri + "/logs";
     detail.bulk_data = base_uri + "/bulk-data";
     detail.cyclic_subscriptions = base_uri + "/cyclic-subscriptions";
     detail.triggers = base_uri + "/triggers";
-
-    if (ctx_.services().script_manager() && ctx_.services().script_manager()->has_backend()) {
-      detail.scripts = base_uri + "/scripts";
-    }
-
-    // Same gate as Cap::LOCKS below, and the same reasoning as the component
-    // handler: registered either way, 501 without a LockManager.
-    if (ctx_.services().lock_manager()) {
-      detail.locks = base_uri + "/locks";
-    }
+    detail.scripts = base_uri + "/scripts";
+    detail.locks = base_uri + "/locks";
 
     if (!app.component_id.empty()) {
       detail.is_located_on = "/api/v1/components/" + app.component_id;
@@ -1165,38 +1104,22 @@ http::Result<dto::AppDetail> DiscoveryHandlers::get_app(const http::TypedRequest
       detail.depends_on = base_uri + "/depends-on";
     }
 
-    using Cap = CapabilityBuilder::Capability;
-    std::vector<Cap> caps = {Cap::STATUS,
-                             Cap::DATA,
-                             Cap::DATA_CATEGORIES,
-                             Cap::DATA_GROUPS,
-                             Cap::OPERATIONS,
-                             Cap::CONFIGURATIONS,
-                             Cap::FAULTS,
-                             Cap::FAULT_TRIGGERS,
-                             Cap::LOGS,
-                             Cap::BULK_DATA,
-                             Cap::CYCLIC_SUBSCRIPTIONS,
-                             Cap::TRIGGERS};
-    // Relationship endpoints are gated the same way as the top-level URI keys
-    // above so the three advertising surfaces (top-level URIs, `_links`,
-    // `capabilities` array) describe the same set of available collections.
-    if (!app.component_id.empty()) {
-      caps.push_back(Cap::IS_LOCATED_ON);
-      caps.push_back(Cap::BELONGS_TO);
-    }
-    if (!app.depends_on.empty()) {
-      caps.push_back(Cap::DEPENDS_ON);
-    }
-    if (ctx_.services().script_manager() && ctx_.services().script_manager()->has_backend()) {
-      caps.push_back(Cap::SCRIPTS);
-    }
-    if (ctx_.services().lock_manager()) {
-      caps.push_back(Cap::LOCKS);
-    }
-    prune_plugin_unserved_capabilities(caps, app.id, ctx_.services());
-    auto app_caps = CapabilityBuilder::build_capabilities("apps", app.id, caps);
-    append_plugin_capabilities(app_caps, "apps", app.id, SovdEntityType::APP, ctx_.services());
+    auto app_caps = served_capabilities(SovdEntityType::APP, app.id, ctx_);
+    // Each URI only while its capability is listed: the list the entity's /docs is built from.
+    keep_if_served(app_caps, detail.status, "status");
+    keep_if_served(app_caps, detail.data, "data");
+    keep_if_served(app_caps, detail.data_categories, "data-categories");
+    keep_if_served(app_caps, detail.data_groups, "data-groups");
+    keep_if_served(app_caps, detail.operations, "operations");
+    keep_if_served(app_caps, detail.configurations, "configurations");
+    keep_if_served(app_caps, detail.faults, "faults");
+    keep_if_served(app_caps, detail.logs, "logs");
+    keep_if_served(app_caps, detail.bulk_data, "bulk-data");
+    keep_if_served(app_caps, detail.triggers, "triggers");
+    keep_if_served(app_caps, detail.cyclic_subscriptions, "cyclic-subscriptions");
+    keep_if_served(app_caps, detail.fault_triggers, "fault-triggers");
+    keep_if_served(app_caps, detail.scripts, "scripts");
+    keep_if_served(app_caps, detail.locks, "locks");
     detail.capabilities = app_caps;
 
     LinksBuilder links;
@@ -1394,6 +1317,7 @@ http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_app_belo
 
         if (snapshot.area) {
           item.name = snapshot.area->name.empty() ? area_id_ref : snapshot.area->name;
+          item.x_medkit = area_item_x_medkit(*snapshot.area);
         } else {
           item.name = area_id_ref;
           dto::XMedkitArea x_medkit_area;
@@ -1529,6 +1453,9 @@ http::Result<dto::Collection<dto::FunctionListItem>> DiscoveryHandlers::get_func
       if (!func.source.empty()) {
         x_medkit_func.source = func.source;
       }
+      if (!func.available) {
+        x_medkit_func.available = false;
+      }
       item.x_medkit = x_medkit_func;
 
       response.items.push_back(std::move(item));
@@ -1596,13 +1523,18 @@ http::Result<dto::FunctionDetail> DiscoveryHandlers::get_function(const http::Ty
     detail.cyclic_subscriptions = base_uri + "/cyclic-subscriptions";
     detail.triggers = base_uri + "/triggers";
 
-    using Cap = CapabilityBuilder::Capability;
-    std::vector<Cap> caps = {
-        Cap::HOSTS,  Cap::DATA, Cap::DATA_CATEGORIES, Cap::DATA_GROUPS,          Cap::OPERATIONS, Cap::CONFIGURATIONS,
-        Cap::FAULTS, Cap::LOGS, Cap::BULK_DATA,       Cap::CYCLIC_SUBSCRIPTIONS, Cap::TRIGGERS};
-    prune_plugin_unserved_capabilities(caps, func.id, ctx_.services());
-    auto func_caps = CapabilityBuilder::build_capabilities("functions", func.id, caps);
-    append_plugin_capabilities(func_caps, "functions", func.id, SovdEntityType::FUNCTION, ctx_.services());
+    auto func_caps = served_capabilities(SovdEntityType::FUNCTION, func.id, ctx_);
+    // Each URI only while its capability is listed: the list the entity's /docs is built from.
+    keep_if_served(func_caps, detail.data, "data");
+    keep_if_served(func_caps, detail.data_categories, "data-categories");
+    keep_if_served(func_caps, detail.data_groups, "data-groups");
+    keep_if_served(func_caps, detail.operations, "operations");
+    keep_if_served(func_caps, detail.configurations, "configurations");
+    keep_if_served(func_caps, detail.faults, "faults");
+    keep_if_served(func_caps, detail.logs, "logs");
+    keep_if_served(func_caps, detail.bulk_data, "bulk-data");
+    keep_if_served(func_caps, detail.triggers, "triggers");
+    keep_if_served(func_caps, detail.cyclic_subscriptions, "cyclic-subscriptions");
     detail.capabilities = func_caps;
 
     // Read off the capability list rather than set unconditionally: nothing in
@@ -1640,6 +1572,9 @@ http::Result<dto::FunctionDetail> DiscoveryHandlers::get_function(const http::Ty
     }
     if (!func.contributors.empty()) {
       x_medkit_func.contributors = sorted_contributors(func.contributors);
+    }
+    if (!func.available) {
+      x_medkit_func.available = false;
     }
     detail.x_medkit = x_medkit_func;
 

@@ -1,0 +1,20 @@
+# lerobot-medkit for this example (`lerobot-medkit-config` prints every key, with its default).
+# The component is named from the robot: --robot.id=so101 gives so101-lerobot.
+lerobot_medkit:
+  transport: rclpy
+  slow_inference:
+    # One ACT inference takes 79-90 ms on a laptop CPU: a mean of two inferences above 300 ms
+    # is a slow model. The policy re-plans every 50 steps, so each inference is
+    # timed, not each step.
+    max_ms: 300.0
+    measure: chunk
+    window: 2
+  frozen_camera:
+    # Next to camera_monitor's view of the same topics. The robot plugin names the
+    # node that publishes each camera (robot.camera_sources): the fault goes there.
+    identical_frames: 10
+  topics:
+    # Fixed, not from the robot id: config/medkit_params.yaml lists the image
+    # topics under it for the recordings. Each camera sends one image a second,
+    # its 320x240 taken down to 80x60 so both stay under the 128 KiB/s budget.
+    namespace: /lerobot/example

@@ -17,16 +17,21 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ros2_medkit_gateway/core/aggregation/classification.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_client.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_id_index.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
 #include "ros2_medkit_gateway/dto/aggregation.hpp"
 
@@ -81,7 +86,19 @@ struct AggregationConfig {
   /// Write budget for every peer call.
   int write_timeout_ms{5000};
 
-  /// The three budgets above in the shape PeerClient takes them.
+  /// The longest one request to a peer may run, however steadily the peer
+  /// keeps sending (PeerTimeouts::request_deadline_ms).
+  int request_deadline_ms{30000};
+
+  /// The fixed part of the longest one entity fetch from a peer may run, all
+  /// its requests together (PeerTimeouts::fetch_deadline_ms).
+  int fetch_deadline_ms{10000};
+
+  /// The part of the fetch deadline per entity the peer's lists name
+  /// (PeerTimeouts::fetch_deadline_per_entity_ms).
+  int fetch_deadline_per_entity_ms{5};
+
+  /// The budgets above in the shape PeerClient takes them.
   ///
   /// The connect budget is capped at kConnectCapMs rather than following
   /// `timeout_ms`. A peer that cannot complete a TCP handshake in a second is
@@ -93,7 +110,13 @@ struct AggregationConfig {
   /// slower than the cap fails as a connect timeout, which is named correctly.
   PeerTimeouts peer_timeouts() const {
     constexpr int kConnectCapMs = 1000;
-    return PeerTimeouts{std::min(timeout_ms, kConnectCapMs), timeout_ms, forward_timeout_ms, write_timeout_ms};
+    return PeerTimeouts{std::min(timeout_ms, kConnectCapMs),
+                        timeout_ms,
+                        forward_timeout_ms,
+                        write_timeout_ms,
+                        request_deadline_ms,
+                        fetch_deadline_ms,
+                        fetch_deadline_per_entity_ms};
   }
 
   bool announce{false};
@@ -131,6 +154,20 @@ struct AggregationConfig {
   /// Default: 50.
   size_t max_discovered_peers{50};
 
+  /// How many names of peers found over mDNS are remembered, so that a peer
+  /// that announces itself again gets its slot in the peer order back, and
+  /// with it the IDs it held. Must be at least max_discovered_peers; the
+  /// gateway node clamps it to max_discovered_peers-100000.
+  /// Default: 1000.
+  size_t max_discovered_peer_slots{1000};
+
+  /// How long a peer added via mDNS discovery may stay unhealthy before it is
+  /// removed; the declaration retained for it is removed with it. Static peers
+  /// are never removed. A removed peer that announces itself again is added
+  /// again, in the place it had before.
+  /// Default: twice the 120 s TTL of the mDNS records a peer announces.
+  int discovered_peer_expiry_ms{240000};
+
   struct PeerConfig {
     std::string url;
     std::string name;
@@ -141,9 +178,9 @@ struct AggregationConfig {
 /**
  * @brief Coordinator for peer aggregation
  *
- * Manages PeerClients, health monitoring, routing table, entity merging,
- * and fan-out logic. Thread-safe: shared_mutex protects peers_ and
- * routing_table_. Readers use shared lock, writers use exclusive lock.
+ * Manages PeerClients, health monitoring, entity merging and fan-out
+ * logic. Thread-safe: shared_mutex protects peers_ and the retained
+ * declarations. Readers use shared lock, writers use exclusive lock.
  */
 class AggregationManager {
  public:
@@ -163,6 +200,9 @@ class AggregationManager {
     /// to operators via /health.warnings; runtime falls back to last-writer
     /// for routing.
     std::vector<LeafCollisionWarning> leaf_warnings;
+    /// Peer name -> the entities of that peer left out because their prefixed
+    /// ID was taken. The peer keeps naming them; see PeerIdIndex.
+    std::unordered_map<std::string, PeerDrops> drops;
   };
 
   /**
@@ -178,6 +218,11 @@ class AggregationManager {
     /// into one array without this loses that, and the attribution cannot be
     /// recovered afterwards from the item alone.
     std::vector<std::string> item_peers;
+    /// The `x-medkit` object of the answer `merged_items[i]` came in, same
+    /// order and length; null when that answer had none. It says what an item
+    /// alone does not: which member a peer names as the owner of a parameter
+    /// it lists bare (`x-medkit.parameters` of a configuration list).
+    std::vector<std::shared_ptr<const nlohmann::json>> item_x_medkit;
     bool is_partial{false};                 ///< True if some peers failed
     std::vector<std::string> failed_peers;  ///< Names of peers that failed
     /// Why each peer in `failed_peers` failed, same peers, one entry each.
@@ -230,6 +275,8 @@ class AggregationManager {
    * @brief Add a dynamically discovered peer
    *
    * Thread-safe. If a peer with the given name already exists, this is a no-op.
+   * When no thread can start for the peer's client (the thread limit), the
+   * peer is not added and a warning is logged; its next announcement retries.
    *
    * @param url Base URL of the peer
    * @param name Human-readable peer name
@@ -237,13 +284,24 @@ class AggregationManager {
   void add_discovered_peer(const std::string & url, const std::string & name);
 
   /**
-   * @brief Remove a dynamically discovered peer by name
+   * @brief Remove a dynamically discovered peer by name, with its retained declaration
    *
-   * Thread-safe. If the peer is not found, this is a no-op.
+   * Thread-safe. If no discovered peer has that name, this is a no-op.
    *
    * @param name Peer name to remove
    */
   void remove_discovered_peer(const std::string & name);
+
+  /**
+   * @brief Remove every discovered peer unhealthy for `discovered_peer_expiry_ms` or longer
+   *
+   * Thread-safe. Reads the health of the last check_all_health(): a peer is
+   * counted unhealthy from the first call that finds it so, or from an earlier
+   * failed read in fetch_and_merge_peer_entities() whose second health check
+   * failed too. A call that finds it healthy resets the count. Static peers
+   * are never removed.
+   */
+  void expire_discovered_peers();
 
   /**
    * @brief Check health of all peers
@@ -294,12 +352,6 @@ class AggregationManager {
                                 size_t max_entities_per_peer = 10000, const log::Logger * logger = nullptr);
 
   /**
-   * @brief Update the routing table (entity_id -> peer_name)
-   * @param table New routing table to replace the current one
-   */
-  void update_routing_table(const std::unordered_map<std::string, std::string> & table);
-
-  /**
    * @brief Publish the latest leaf-collision warnings (replaces previous list).
    *
    * Warnings describe deployment-level anomalies where more than one peer
@@ -315,62 +367,25 @@ class AggregationManager {
   std::vector<LeafCollisionWarning> get_leaf_warnings() const;
 
   /**
-   * @brief Look up which peer owns a given entity
-   * @param entity_id Entity ID to look up
-   * @return Peer name if entity is remote, std::nullopt if local or unknown
+   * @brief The peer a request for an entity this gateway holds is forwarded to.
+   *
+   * Read off the entity (`routed_to`, which the merge sets from the routing
+   * table it builds), not off the routing table: a request decides from the
+   * entity it looked up, so the decision comes from the same cache generation
+   * as that entity, and an entity of another type, or a local one, that shares
+   * a routed id is served here. Every caller that is about to forward a
+   * request for an entity it looked up goes through this; the routing table
+   * itself is keyed by id alone and is not published for lookups.
+   *
+   * @return Peer name, or std::nullopt when the entity is served locally
    */
-  std::optional<std::string> find_peer_for_entity(const std::string & entity_id) const;
-
-  /**
-   * @brief The id this gateway uses for a member `peer_name` calls `member_id`.
-   *
-   * An App whose id collides with a local one is merged under `<peer>__<id>`,
-   * and the routing table is where that renaming is recorded. A peer knows
-   * nothing of it and keeps naming the member as it always did, so anything a
-   * peer says about its own members has to be read through this before it can
-   * be used to address something here - the unprefixed id names the LOCAL leaf.
-   *
-   * Returns `member_id` unchanged when nothing was renamed, which is the
-   * ordinary case. Thread-safe.
-   */
-  std::string local_member_id(const std::string & peer_name, const std::string & member_id) const;
-
-  /**
-   * @brief Replace the map of per-entity peer contributors.
-   *
-   * Covers both routed leaf entities (entity fully hosted by a peer - also
-   * tracked via the routing table) and merged/hierarchical entities (served
-   * locally with contributions from one or more peers - e.g. a Component
-   * aggregating subcomponents from multiple gateways, or an Area/Function
-   * with an ID shared across peers).
-   *
-   * Fan-out helpers consult this map to target per-entity collection
-   * requests only at the peers that actually host / contribute to a given
-   * entity, avoiding spurious 404s from non-contributing peers.
-   *
-   * @param contributors New map: entity id -> list of peer names that
-   *        contribute to it. Entries with empty lists are discarded.
-   */
-  void update_peer_contributors(std::unordered_map<std::string, std::vector<std::string>> contributors);
-
-  /**
-   * @brief Check whether an entity id has at least one peer contributor.
-   *
-   * Returns true when the entity is either routed to a peer (remote leaf) or
-   * served locally but aggregated from peers (hierarchical / merged). Returns
-   * false for local-only entities and for unknown IDs. Thread-safe.
-   */
-  bool has_peer_contributors(const std::string & entity_id) const;
-
-  /**
-   * @brief List the peers that host / contribute to a given entity.
-   *
-   * Combines information from the routing table (routed leaves) and the
-   * per-entity contributors map (merged / hierarchical entities). Duplicates
-   * are removed while preserving first-seen order. Returns an empty vector
-   * for local-only entities and unknown IDs. Thread-safe.
-   */
-  std::vector<std::string> get_peer_contributors(const std::string & entity_id) const;
+  template <class Entity>
+  std::optional<std::string> find_owning_peer(const Entity & entity) const {
+    if (entity.routed_to.empty()) {
+      return std::nullopt;
+    }
+    return entity.routed_to;
+  }
 
   /**
    * @brief Get the URL for a known peer by name
@@ -382,8 +397,9 @@ class AggregationManager {
   /**
    * @brief Forward an HTTP request to a specific peer
    *
-   * Finds the PeerClient by name and calls forward_request().
-   * If the peer is not found, sends a 502 error response.
+   * Finds the PeerClient by name and calls forward_request() with the
+   * incoming path as given. If the peer is not found, sends a 502 error
+   * response.
    *
    * @param peer_name Name of the target peer
    * @param req Incoming HTTP request to forward
@@ -400,9 +416,11 @@ class AggregationManager {
    * entity, only the member. The target path names the member's own route
    * there, so the peer answers a request about something it actually holds.
    *
-   * `target_path` goes through the same SSRF guard and peer-prefix rewrite as
-   * the incoming path, because it is built from client-supplied ids. Query
-   * parameters and body come from `req` unchanged.
+   * `target_path` goes through the same SSRF guard as the incoming path,
+   * because it is built from client-supplied ids, and is sent as given: it has
+   * to name an entity this gateway renamed on collision by the id the peer
+   * knows it by (see peer_entity_id). Query parameters and body come from
+   * `req` unchanged.
    *
    * @param peer_name Name of the target peer
    * @param req Incoming HTTP request supplying method, headers, body and query
@@ -432,11 +450,28 @@ class AggregationManager {
    *        both sides until it answered empty. A peer that reports itself
    *        partial makes this result partial too, with its failed peers named
    *        `<peer>/<its peer>`.
+   * A peer answering `404 entity-not-found` holds nothing by the id in
+   * `path`: it contributes no items and is not a failed peer.
+   * A peer this request targets that is marked unhealthy is not asked: it is
+   * a failed peer, reason `unreachable`.
    * @return FanOutResult with merged items and failure info.
    */
   FanOutResult fan_out_get(const std::string & path, const std::string & auth_header,
                            const std::vector<std::string> * target_peers = nullptr,
                            const httplib::Headers & extra_headers = {});
+
+  /**
+   * @brief GET `path` from one peer and parse its JSON answer.
+   *
+   * Sent with `X-Medkit-No-Fan-Out`, so the peer answers from itself. For a
+   * question this gateway asks a peer about one of its entities (what its
+   * detail lists), not for relaying a client's request.
+   * @param peer_name The peer to ask.
+   * @param path The path on the peer, with the ids it knows the entities by.
+   * @param auth_header Authorization value to present (empty to omit).
+   */
+  tl::expected<nlohmann::json, PeerError> get_json_from_peer(const std::string & peer_name, const std::string & path,
+                                                             const std::string & auth_header) const;
 
   /**
    * @brief Get peer status for /health endpoint
@@ -448,6 +483,8 @@ class AggregationManager {
   AggregationConfig config_;
   log::Logger logger_;
   std::string instance_id_;
+  /// Set by the first forward refused as a loop: that one is a warning, later ones are debug.
+  std::atomic<bool> loop_warned_{false};
   size_t static_peer_count_{0};  ///< Number of statically configured peers (not subject to max_discovered_peers)
   /// Whether a peer whose picture could not be refreshed can still be reached.
   ///
@@ -460,14 +497,19 @@ class AggregationManager {
     kUnreachable,
   };
 
-  /// Record what `peer_name` declared, so it can be replayed while that peer
+  /// Record what `peer` declared, so it can be replayed while that peer
   /// cannot be described. Stored as the peer reported it; the unavailable
   /// marking belongs to the replay, which is where reachability is known.
+  /// Nothing is stored once `peer` is no longer listed.
   ///
   /// Only ever called for a fetch that described the whole peer: a partial
   /// picture recorded here would overwrite the last complete one and outlive
   /// the cycle that failed to read it.
-  void remember_declaration(const std::string & peer_name, const PeerEntities & entities);
+  void remember_declaration(const PeerClient & peer, const PeerEntities & entities);
+
+  /// Start the expiry bound of `peer` at `since` if it is a discovered peer
+  /// still listed and its bound has not started yet.
+  void start_expiry_clock(const PeerClient & peer, std::chrono::steady_clock::time_point since);
 
   /// The retained declaration for `peer_name`, empty if none was ever recorded.
   /// Marked unavailable when `reachability` says the peer cannot be reached.
@@ -475,7 +517,6 @@ class AggregationManager {
 
   mutable std::shared_mutex mutex_;  // Declared before data it protects (destruction order)
   std::vector<std::shared_ptr<PeerClient>> peers_;
-  std::unordered_map<std::string, std::string> routing_table_;
   /// Last known manifest-declared entities per peer name, replayed while that
   /// peer is not answering.
   ///
@@ -488,7 +529,23 @@ class AggregationManager {
   /// of a live graph this gateway can no longer observe, so it is allowed to
   /// disappear.
   std::unordered_map<std::string, PeerEntities> retained_peer_entities_;
-  std::unordered_map<std::string, std::vector<std::string>> peer_contributors_by_entity_;
+  /// Discovered peer name -> when a refresh first found it unhealthy, at the
+  /// expiry pass or at the health check after a failed read. Erased once it is
+  /// healthy again or removed.
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point> discovered_unhealthy_since_;
+  /// Discovered peer name -> its slot: the place it was first added in, which
+  /// add_discovered_peer orders the discovered peers by. Holds at most
+  /// max_discovered_peer_slots names, a listed peer's name always.
+  std::unordered_map<std::string, size_t> discovered_place_;
+  /// The same slots by place, each naming its key in discovered_place_.
+  std::map<size_t, const std::string *> discovered_place_order_;
+  /// The place the next new name takes. It only grows, so a new name is never
+  /// placed ahead of a listed peer.
+  size_t next_discovered_place_{0};
+  /// Keys of the entity-id and leaf collisions the last merge pass met, so each
+  /// is logged once until it goes away. Own lock: written only by the merge pass.
+  std::mutex logged_collisions_mutex_;
+  std::unordered_set<std::string> logged_collisions_;
   std::vector<LeafCollisionWarning> leaf_warnings_;
 
   /**
@@ -508,6 +565,14 @@ class AggregationManager {
    * @return shared_ptr to PeerClient, or nullptr if not found
    */
   std::shared_ptr<PeerClient> find_peer_shared(const std::string & name) const;
+
+  /// Remove the discovered peer `name` with its retained declaration (caller
+  /// must hold the lock exclusively). True if one was removed.
+  bool erase_discovered_peer(const std::string & name);
+
+  /// Free the newest slot no listed peer holds, if there is one (caller must
+  /// hold the lock exclusively).
+  void forget_newest_unlisted_place();
 };
 
 }  // namespace ros2_medkit_gateway

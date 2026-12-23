@@ -26,7 +26,15 @@ Plugins implement the ``GatewayPlugin`` C++ base class plus one or more typed pr
 - **OperationProvider** - per-entity operation backend (list operations, execute). Uses
   the same per-entity routing model as DataProvider.
 - **FaultProvider** - per-entity fault backend (list faults, get fault details, clear
-  faults). Uses the same per-entity routing model as DataProvider.
+  faults). Uses the same per-entity routing model as DataProvider. A fault record is
+  the pair (``fault_code``, owner). The gateway clears a code by calling
+  ``clear_fault_record(entity_id, fault_code, owner)`` once for each record of the
+  code in the entity's fault scope, with that record's owner: the reporting source
+  of a ``per_source`` record (for a component, often one of its hosted apps), ``*``
+  for a shared one. Its default implementation calls
+  ``clear_fault(entity_id, fault_code)``, so a provider that overrides only the
+  two-argument clear keeps compiling and keeps receiving clears by code. Override
+  ``clear_fault_record`` to clear exactly the record the owner names.
 
 A single plugin can implement multiple provider interfaces. For example, a "systemd" plugin
 could provide both introspection (discover systemd units) and updates (manage service restarts).
@@ -53,6 +61,13 @@ Add plugins to ``gateway_params.yaml``:
 Each plugin name in the ``plugins`` array requires a corresponding ``plugins.<name>.path``
 parameter with the absolute path to the ``.so`` file. Any additional ``plugins.<name>.<key>``
 parameters are collected into a JSON object and passed to the plugin's ``configure()`` method.
+The gateway reads this config once at start, from a params file, ``-p`` arguments or node
+options (which must leave ``automatically_declare_parameters_from_overrides`` and
+``allow_undeclared_parameters`` off). It does not declare the keys as ROS parameters, so
+``ros2 param list`` and ``ros2 param get`` do not show them (only ``plugins.<name>.path``
+is a parameter) and ``/parameter_events`` does not carry them. A plugin must not declare
+its own config keys as node parameters: a declared key is served and published like any
+parameter.
 
 For the example above, ``configure()`` receives:
 
@@ -280,10 +295,39 @@ providing access to gateway data and utilities:
      :doc:`/design/ros2_medkit_gateway/ros2_subscription_architecture`
      for the allowed pattern and the rationale.
 
-- ``get_entity(id)`` - look up any entity (area, component, app, function) from the discovery cache
-- ``list_entity_faults(entity_id)`` - query faults for an entity
-- ``validate_entity_for_route(req, res, entity_id)`` - validate entity exists and matches the route type, auto-sending SOVD errors on failure
-- ``register_capability()`` / ``register_entity_capability()`` - register custom capabilities on entities
+- ``get_entity(type, id)`` - look up the entity of a type (area, component, app, function) from the discovery cache
+- ``entity_types_of(id)`` - the types of the entities that hold an id, in the order component, app, area,
+  function, read from one cache generation: the way to find which typed call a bare id needs
+- ``list_entity_faults(type, entity_id)`` - query faults for an entity: the local ones, plus those of the peers the
+  entity names among its ``contributors`` (none for an entity only this gateway holds)
+- ``validate_entity_for_route(req, res, entity_id)`` - validate that the entity of the route's type exists, auto-sending SOVD errors on failure
+- ``register_capability()`` / ``register_entity_capability(type, id, name)`` - register custom capabilities on entities
+
+An entity is named by its type and its id: an id is unique within its type only, so an App and
+a Component, or an Area and a Function, may share one. Every call that names an entity takes
+the type; use those. Each call also has an id-only form (``get_entity(id)``,
+``list_entity_faults(id)``, ``register_entity_capability(id, name)``,
+``get_entity_capabilities(id)``, ``check_lock(id, ...)``, ``acquire_lock(id, ...)``,
+``release_lock(id, ...)``), kept so that plugins written against it still build. The id-only
+forms are marked ``[[deprecated]]``, so a rebuild warns at each call site
+(``-Wdeprecated-declarations``); a plugin built with ``-Werror`` and that warning on must move
+to the typed forms. Overriding an id-only form, as a test mock does, does not warn. The id-only
+form resolves a bare id only while exactly one entity holds it. An id more than one entity holds
+is refused, and the gateway logs one WARN naming the id and the types, again only after the
+ambiguity has gone away and come back: ``get_entity`` returns ``std::nullopt``,
+``list_entity_faults`` returns an error object
+(``{"error_code": "invalid-parameter", "message": ..., "entity_types": [...]}``) instead of the
+array, the lock calls answer ``invalid-parameter``, and a capability registered by id is shown
+on no entity. A capability registered by id is resolved when it is looked up, so it may be
+registered from ``introspect()``, before the entity is in the cache.
+
+A lock is kept by the entity's type and id. For an id no entity holds, the id-only
+``acquire_lock`` and ``release_lock`` answer what the lock routes answer for an unknown entity,
+``entity-not-found`` with status 404, and take or release no lock; ``check_lock`` answers
+allowed, since nobody can have locked it. The typed calls answer the same when the type is
+``SovdEntityType::UNKNOWN`` or ``SERVER``. A typed call on an entity of a lockable type that is
+not in the cache yet takes the lock under that type and id, so it protects the entity once it
+appears.
 
 .. note::
 
@@ -291,8 +335,8 @@ providing access to gateway data and utilities:
    methods on ``PluginResponse``, not static methods on ``PluginContext``. Use
    ``res.send_json(data)`` and ``res.send_error(status, code, msg)`` inside route handlers.
 
-- ``check_lock(entity_id, client_id, collection)`` - verify lock access before mutating operations; returns ``LockAccessResult`` with ``allowed`` flag and denial details
-- ``acquire_lock()`` / ``release_lock()`` - acquire and release entity locks with optional scope and TTL
+- ``check_lock(type, entity_id, client_id, collection)`` - verify lock access before mutating operations; returns ``LockAccessResult`` with ``allowed`` flag and denial details
+- ``acquire_lock(type, ...)`` / ``release_lock(type, ...)`` - acquire and release entity locks with optional scope and TTL
 - ``get_entity_snapshot()`` - returns an ``IntrospectionInput`` populated from the current entity cache
 - ``list_all_faults()`` - returns JSON object with a ``"faults"`` array containing all active faults across all entities
 - ``register_sampler(collection, fn)`` - registers a cyclic subscription sampler for a custom collection name
@@ -305,8 +349,8 @@ providing access to gateway data and utilities:
      // Register a custom capability for all apps
      ctx.register_capability(SovdEntityType::APP, "x-medkit-traces");
 
-     // Register a capability for a specific entity
-     ctx.register_entity_capability("sensor1", "x-medkit-calibration");
+     // Register a capability for a specific entity, named by its type and id
+     ctx.register_entity_capability(SovdEntityType::APP, "sensor1", "x-medkit-calibration");
 
      // Get a snapshot of all currently discovered entities
      IntrospectionInput snapshot = ctx.get_entity_snapshot();
@@ -316,9 +360,9 @@ providing access to gateway data and utilities:
 
      // Register a sampler so clients can subscribe to "x-medkit-metrics" cyclically
      ctx.register_sampler("x-medkit-metrics",
-       [this](const std::string& entity_id, const std::string& /*resource_path*/)
-           -> tl::expected<nlohmann::json, std::string> {
-         auto data = collect_metrics(entity_id);
+       [this](SovdEntityType entity_type, const std::string& entity_id,
+              const std::string& /*resource_path*/) -> tl::expected<nlohmann::json, std::string> {
+         auto data = collect_metrics(entity_type, entity_id);
          if (!data) return tl::make_unexpected("no data for: " + entity_id);
          return *data;
        });
@@ -335,7 +379,8 @@ mapping fault codes to topics). Returns ``{}`` if the fault manager is unavailab
 
 ``register_sampler(collection, fn)`` wires a sampler into the ``ResourceSamplerRegistry``
 so that cyclic subscriptions created for ``collection`` (e.g. ``"x-medkit-metrics"``)
-call ``fn(entity_id, resource_path)`` on each tick. The function must return
+call ``fn(entity_type, entity_id, resource_path)`` on each tick, with the type and id of the
+entity the subscription was created on: read the entity of that type. The function must return
 ``tl::expected<nlohmann::json, std::string>``. See `Cyclic Subscription Extensions`_
 for the lower-level registry API.
 
@@ -364,15 +409,15 @@ and moved ``send_json``/``send_error`` from ``PluginContext`` static methods to
 require source changes to adapt to the new API. Plugins that do not implement
 routes only need a rebuild to match the new ``PLUGIN_API_VERSION``.
 
-**check_lock(entity_id, client_id, collection)**
+**check_lock(entity_type, entity_id, client_id, collection)**
 
 Verify whether a lock blocks access to a resource collection on an entity. Plugins
 that perform mutating operations (writing configurations, executing scripts, etc.)
-should call this before proceeding:
+should call this before proceeding, naming the entity by the route's type:
 
 .. code-block:: cpp
 
-   auto result = ctx_->check_lock(entity_id, client_id, "configurations");
+   auto result = ctx_->check_lock(SovdEntityType::APP, entity_id, client_id, "configurations");
    if (!result.allowed) {
      res.send_error(409, result.denied_code, result.denied_reason);
      return;
@@ -419,9 +464,9 @@ entity:
 .. code-block:: cpp
 
    ctx_->register_sampler("x-medkit-metrics",
-     [this](const std::string& entity_id, const std::string& /*resource_path*/)
-         -> tl::expected<nlohmann::json, std::string> {
-       auto data = collect_metrics(entity_id);
+     [this](SovdEntityType entity_type, const std::string& entity_id,
+            const std::string& /*resource_path*/) -> tl::expected<nlohmann::json, std::string> {
+       auto data = collect_metrics(entity_type, entity_id);
        if (!data) return tl::make_unexpected("no data for: " + entity_id);
        return *data;
      });
@@ -454,7 +499,7 @@ relative to the API prefix (no leading slash), and a handler. Use ``PluginReques
             auto entity = ctx_->validate_entity_for_route(req, res, entity_id);
             if (!entity) return;  // Error already sent
 
-            auto faults = ctx_->list_entity_faults(entity->id);
+            auto faults = ctx_->list_entity_faults(entity->type, entity->id);
             res.send_json({{"entity", entity->id}, {"faults", faults}});
           }},
      };
@@ -464,8 +509,8 @@ Use the ``x-`` prefix for vendor-specific endpoints per SOVD convention. Pattern
 relative to the API prefix and must not include a leading slash.
 
 For entity-scoped endpoints, register a matching capability via ``register_capability()``
-or ``register_entity_capability()`` in ``set_context()`` so the endpoint appears in the
-entity's capabilities array in discovery responses.
+or ``register_entity_capability(type, id, name)`` in ``set_context()`` so the endpoint appears
+in the entity's capabilities array in discovery responses.
 
 Documenting a Plugin Route
 --------------------------
@@ -474,6 +519,9 @@ Documenting a Plugin Route
 mounted straight onto the HTTP server by ``PluginManager``, so the gateway's
 ``RouteRegistry`` - the source of the OpenAPI document - knows nothing about it,
 and a client reading ``GET /api/v1/docs`` sees no trace of it.
+At startup, the gateway warns if a plugin mounts routes but has no description
+export, naming the plugin and the number of undocumented routes. The routes
+remain callable; plugins that mount no routes need no export.
 
 Export the optional C symbol ``describe_plugin_routes`` to fix that. The gateway
 resolves it with ``dlsym`` for each loaded plugin, skipping any that does not
@@ -549,9 +597,9 @@ on the ``GatewayNode``:
 
    auto* sampler_registry = node->get_sampler_registry();
    sampler_registry->register_sampler("x-medkit-metrics",
-     [this](const std::string& entity_id, const std::string& resource_path)
+     [this](SovdEntityType entity_type, const std::string& entity_id, const std::string& resource_path)
        -> tl::expected<nlohmann::json, std::string> {
-       return get_metrics(entity_id, resource_path);
+       return get_metrics(entity_type, entity_id, resource_path);
      });
 
 Once registered, clients can create cyclic subscriptions on the ``x-medkit-metrics``
@@ -949,7 +997,22 @@ package is not installed the gateway starts normally without graph functionality
    except PackageNotFoundError:
        pass  # Plugin not installed - gateway runs without graph provider
 
-The path is then injected into the node parameters as ``plugins.graph_provider.path``.
+``gateway.launch.py`` then adds ``graph_provider`` to the plugins its params files give
+the gateway (the shipped ``gateway_params.yaml``, then ``config_file``), once, and sets
+``plugins.graph_provider.path`` unless a file sets it. A ``config_file`` that lists
+``plugins: ["my_plugin"]`` gets both plugins. The files are read as ROS 2 reads them: a
+section applies when it matches the gateway's full node name (``ros2_medkit_gateway``,
+``/ros2_medkit_gateway``, ``/*`` or ``/**``; under a launch namespace,
+``/<namespace>/ros2_medkit_gateway``), and of the sections that match, the later one wins.
+
+The launch file's own values (``plugins``, ``plugins.graph_provider.path``, the server
+host and port, ...) are written by ``launch_ros`` as a ``/**`` section after the files,
+and win over them as a rule. ROS 2 merges a section name seen again into the place it was
+first seen, though: when a ``config_file`` has a ``/**`` section, the launch values take
+its place, and a section of the file that matches the gateway and comes after it wins
+over them. Its ``plugins`` list then stands as written, and the graph provider is loaded
+only if it lists ``graph_provider``. A ``plugins.graph_provider.path`` set in a file
+wins over the path the launch file finds.
 
 **YAML configuration**
 
@@ -959,8 +1022,8 @@ The path is then injected into the node parameters as ``plugins.graph_provider.p
      ros__parameters:
        plugins: ["graph_provider"]
 
-       # Absolute path to the .so - set automatically by gateway.launch.py
-       plugins.graph_provider.path: "/opt/ros/jazzy/lib/ros2_medkit_graph_provider/libros2_medkit_graph_provider_plugin.so"
+       # plugins.graph_provider.path is set by gateway.launch.py. Set it here
+       # only to load another build of the plugin: a path in a file wins.
 
        # Default expected publish frequency for topics without per-topic overrides.
        # An edge whose measured frequency is below
@@ -996,15 +1059,10 @@ Per-function overrides are also supported:
 
 **Disabling the plugin**
 
-To disable graph functionality without uninstalling the package, remove ``"graph_provider"``
-from the ``plugins`` list in your params file:
-
-.. code-block:: yaml
-
-   plugins: []
-
-Alternatively, simply do not install the ``ros2_medkit_graph_provider`` package -
-``gateway.launch.py`` will skip the plugin automatically.
+``gateway.launch.py`` adds the graph provider whenever the
+``ros2_medkit_graph_provider`` package is installed, whatever the ``plugins`` list
+says. To run without it, do not install the package, or start ``gateway_node``
+without the launch file, with a params file that does not list it.
 
 Error Handling
 --------------
@@ -1020,11 +1078,78 @@ Plugins export ``plugin_api_version()`` which must return the gateway's ``PLUGIN
 If the version does not match, the plugin is rejected with a clear error message suggesting
 a rebuild against matching gateway headers.
 
-The current API version is **7**. It is incremented when the ``PluginContext`` vtable changes
-or breaking changes are made to ``GatewayPlugin`` or provider interfaces. A change to the layout
-of a type that crosses the plugin boundary, such as the entity models in ``IntrospectionInput`` /
-``NewEntities``, bumps the version too. A plugin built against the old layout would read those
-types wrongly, so it must be rebuilt even when its source compiles unchanged.
+The current API version is **9**. It is incremented when the ``PluginContext`` vtable changes
+or breaking changes are made to ``GatewayPlugin`` or provider interfaces. A new virtual method
+counts even when it keeps plugin source compiling, because it changes the vtable a pre-built
+plugin was compiled against. A change to the layout of a type that crosses the plugin boundary,
+such as the entity models in ``IntrospectionInput`` / ``NewEntities``, bumps the version too. A
+plugin built against the old layout would read those types wrongly, so it must be rebuilt even
+when its source compiles unchanged. Version 8 made
+entity notifications typed (see ``plugin_types.hpp``). Version 9 added ``FaultProvider::clear_fault_record``: its
+default implementation calls the unchanged ``clear_fault``, so v8 plugin source compiles
+against v9 headers as it is, but a plugin binary built for v8 is rejected and has to be
+rebuilt. Version 9 also gives ``GatewayPlugin`` a protected ``log_sink()``, a copy of the
+plugin's log sink for work that can outlive the plugin (an asynchronous service reply, for
+example, should log through that copy rather than capture ``this``), and makes
+``set_logger()`` protected so a plugin hosted without the gateway, in a unit test for
+example, can wire a sink of its own.
+
+What version 8 changes for a plugin author:
+
+- ``ResourceChange`` and ``NotifierFilter`` carry the entity type of a change
+  (``SovdEntityType entity_type``), next to its ``entity_id``. An entity id is unique within its
+  type only - an area and a function may share one - so a change names its entity by both, and
+  triggers match a change by both.
+- ``ResourceChangeNotifier::notify()`` takes the entity type as its second argument:
+  ``notify(collection, entity_type, entity_id, resource_path, value, change_type)``. A plugin
+  that publishes changes passes the type of the entity the change is of, or
+  ``SovdEntityType::UNKNOWN`` for a change that names no entity type, which triggers match by id
+  alone. A call written for version 7 does not compile against version 8 headers.
+- A ``NotifierFilter`` left at ``SovdEntityType::UNKNOWN`` matches every type, as a filter
+  written for version 7 did; set it to receive the changes of one type only.
+- A fault reported under a bare id that entities of several types hold, a component and an app
+  both named ``x`` say, is one change of those entities. A filter left at
+  ``SovdEntityType::UNKNOWN`` gets it once, as on version 7: a change of ``SovdEntityType::UNKNOWN``
+  whose new ``ResourceChange::entity_types`` lists the types (``Component``, ``App``). A filter of
+  one of those types gets it once, as a change of its type, and a filter of another type does not
+  get it. A fault under an id one entity holds is a change of that entity's type, and one under an
+  id no entity holds a change of ``SovdEntityType::UNKNOWN`` with no types, which only a filter
+  without a type gets. ``ResourceChangeNotifier::notify_shared_id(collection, entity_types,
+  entity_id, resource_path, value, change_type)`` publishes such a change.
+- The ``Area`` and ``Function`` models gain ``bool available`` (default ``true``), as ``App`` and
+  ``Component`` carry it: ``false`` while every gateway contributing the entity is silent. It
+  changes their layout in ``IntrospectionInput`` / ``NewEntities``; a plugin that creates them
+  needs no source change.
+- ``register_sampler()`` takes a sampler of ``(SovdEntityType entity_type, entity_id,
+  resource_path)``: the type and id of the entity the subscription was created on. A sampler
+  written for version 7 does not compile against version 8 headers.
+- ``PluginContext`` gains typed entity calls: ``get_entity(type, id)``,
+  ``list_entity_faults(type, id)``, ``register_entity_capability(type, id, name)``,
+  ``get_entity_capabilities(type, id)``, ``check_lock(type, ...)``, ``acquire_lock(type, ...)``
+  and ``release_lock(type, ...)``. Use them. The id-only forms stay, are ``[[deprecated]]``, and
+  resolve a bare id only while exactly one entity holds it (see `PluginContext`_ above for what a refused id
+  answers). The typed calls have defaults that answer through the id-only ones, so a test mock
+  that overrides only the id-only forms keeps building.
+- ``PluginContext`` gains ``entity_types_of(id)``, the types of the entities that hold an id. The
+  gateway reads them from one cache generation, so a discovery refresh cannot show one holder of
+  an id that two entities hold. The default asks ``get_entity(type, id)`` once per type.
+- The gateway owns, locks and routes a plugin's entity by its type and id: a plugin entity that
+  shares an id with a manifest or runtime entity of another type is a different entity, and the
+  plugin's providers are asked only for its own. One plugin may not introspect two entities of
+  different types under one id, because its providers are called with the id alone: the first in
+  the order Areas, Components, Apps, Functions keeps the id, the later one is not served, and the
+  gateway logs one WARN naming the plugin, both types and the id. The plugin itself still loads.
+- ``LockInfo``, which ``acquire_lock`` returns, gains ``SovdEntityType entity_type`` (the type of
+  the locked entity) between ``entity_id`` and ``client_id``. A ``LockInfo`` initialised by
+  position past ``entity_id`` no longer compiles.
+- The entity models of ``IntrospectionInput`` and ``NewEntities`` change layout. ``Area``,
+  ``Component`` and ``Function`` gain ``original_id`` (the id an entity had before the
+  aggregation merge renamed it on a collision; ``App`` already had it), and all four gain
+  ``routed_to`` (the peer the gateway forwards the entity's requests to, empty when it answers
+  them itself).
+- Every plugin has to be rebuilt against the version 8 headers: the loader refuses a ``.so`` that
+  reports version 7. A plugin that does not use the notifier or register a sampler needs no
+  source change.
 
 Build Requirements
 ------------------

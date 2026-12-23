@@ -116,21 +116,26 @@ def generate_test_description():
         extra_env=c_env,
     )
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=(
-            create_demo_nodes(['lidar_sensor'], lidar_faulty=True)
-            + create_demo_nodes(['lidar_sensor'], lidar_faulty=True, extra_env=b_env,
-                                namespace=B_LIDAR_NAMESPACE)
-            + create_demo_nodes(['lidar_sensor'], lidar_faulty=True, extra_env=c_env,
-                                namespace=C_LIDAR_NAMESPACE)
-            + [
-                create_fault_manager_node(rosbag_enabled=False),
-                create_fault_manager_node(rosbag_enabled=False, extra_env=b_env),
-                create_fault_manager_node(rosbag_enabled=False, extra_env=c_env),
-            ]
-        ),
-    )
+    # The faults are told apart by when each fault manager first saw its own,
+    # so the three lidars start half a second apart. Started together they
+    # report within microseconds of each other, and two first_occurred stamps
+    # can come out equal. The first starts at once: nothing waits for a head
+    # start before it.
+    delayed = [
+        TimerAction(
+            period=0.5 * index,
+            actions=(
+                create_demo_nodes(['lidar_sensor'], lidar_faulty=True, extra_env=env,
+                                  namespace=namespace)
+                + [create_fault_manager_node(rosbag_enabled=False, extra_env=env)]
+            ),
+        )
+        for index, (env, namespace) in enumerate((
+            (None, None),
+            (b_env, B_LIDAR_NAMESPACE),
+            (c_env, C_LIDAR_NAMESPACE),
+        ))
+    ]
 
     return (
         LaunchDescription([
@@ -138,7 +143,7 @@ def generate_test_description():
             gateway_a,
             gateway_b,
             gateway_c,
-            delayed,
+            *delayed,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateway_a, 'gateway_b': gateway_b, 'gateway_c': gateway_c},
@@ -148,6 +153,17 @@ def generate_test_description():
 def _sources(response):
     return [tuple(f.get('reporting_sources', [])) for f in response.json().get('items', [])
             if f.get('fault_code') == FAULT_CODE]
+
+
+def _failure_reasons(response):
+    """Return the reason of every peer a partial answer names; none when it is complete."""
+    if response.status_code != 200:
+        return []
+    x_medkit = response.json().get('x-medkit', {})
+    if not x_medkit.get('partial'):
+        return []
+    # Partial with no reasons is no health mark: it is not retried.
+    return [f.get('reason') for f in x_medkit.get('peer_failures') or [{}]]
 
 
 class TestMutualPeerFaults(GatewayTestCase):
@@ -183,9 +199,9 @@ class TestMutualPeerFaults(GatewayTestCase):
 
     @staticmethod
     def _wait_for_peers_online(url, names):
-        # A skips a peer it holds as unhealthy without marking the answer
-        # partial, so a test that runs before its health check lands would
-        # fail on correct code.
+        # A does not ask a peer it holds as unhealthy and answers partial, so
+        # a test that runs before its health check lands would fail on
+        # correct code.
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
         last = None
         while time.monotonic() < deadline:
@@ -216,6 +232,29 @@ class TestMutualPeerFaults(GatewayTestCase):
             time.sleep(1.0)
         raise AssertionError(f'{FAULT_CODE} never reached the fault manager behind {url}')
 
+    @staticmethod
+    def _send_until_no_health_mark(send):
+        """Return send()'s answers once none is partial only through unreachable peers.
+
+        Under load a gateway can mark a live peer unhealthy for a refresh cycle.
+        It does not ask that peer and names it unreachable. Any other reason,
+        timeout included, ends the wait.
+        """
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        while True:
+            responses = send()
+            reasons = {reason for r in responses for reason in _failure_reasons(r)}
+            if reasons != {'unreachable'} or time.monotonic() >= deadline:
+                return responses
+            time.sleep(DISCOVERY_INTERVAL)
+
+    def _assert_no_peer_timeout(self, response):
+        # A request sent back round the loop holds a worker on each side until
+        # a peer call runs to aggregation.timeout_ms and fails as timeout.
+        if 'timeout' in _failure_reasons(response):
+            self.fail(f'a peer call ran to its {PEER_TIMEOUT_MS} ms deadline: '
+                      f'{response.json().get("x-medkit")}')
+
     def _assert_complete(self, response, gateways):
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
@@ -235,23 +274,25 @@ class TestMutualPeerFaults(GatewayTestCase):
 
     def test_head_of_chain_lists_every_gateway_once(self):
         """A lists A, B and C, without bouncing between A and B."""
-        start = time.monotonic()
-        r = requests.get(f'{A_URL}/faults', timeout=30)
-        elapsed = time.monotonic() - start
+        (r,) = self._send_until_no_health_mark(
+            lambda: [requests.get(f'{A_URL}/faults', timeout=30)])
+        self._assert_no_peer_timeout(r)
         self._assert_complete(r, [A_URL, B_URL, C_URL])
-        self.assertLess(elapsed, PEER_TIMEOUT_MS / 1000.0)
 
     def test_middle_of_chain_lists_every_gateway_once(self):
         """B asks A and C, and A does not ask B back."""
-        r = requests.get(f'{B_URL}/faults', timeout=30)
+        (r,) = self._send_until_no_health_mark(
+            lambda: [requests.get(f'{B_URL}/faults', timeout=30)])
+        self._assert_no_peer_timeout(r)
         self._assert_complete(r, [A_URL, B_URL, C_URL])
 
     def test_status_filter_reaches_every_peer(self):
         """The query string goes to the peers, so they filter too."""
-        r = requests.get(f'{A_URL}/faults', params={'status': 'cleared'}, timeout=30)
-        self._assert_complete(r, [])
-        r = requests.get(f'{A_URL}/faults', params={'status': 'all'}, timeout=30)
-        self._assert_complete(r, [A_URL, B_URL, C_URL])
+        for status, gateways in (('cleared', []), ('all', [A_URL, B_URL, C_URL])):
+            (r,) = self._send_until_no_health_mark(
+                lambda: [requests.get(f'{A_URL}/faults', params={'status': status}, timeout=30)])
+            self._assert_no_peer_timeout(r)
+            self._assert_complete(r, gateways)
 
     def test_concurrent_requests_do_not_exhaust_workers(self):
         """As many concurrent requests as A has workers all answer complete.
@@ -259,12 +300,32 @@ class TestMutualPeerFaults(GatewayTestCase):
         A request sent back to A would wait for a free worker on A while every
         worker waits on B, so each would end at the peer timeout.
         """
-        with ThreadPoolExecutor(max_workers=CONCURRENT_REQUESTS) as pool:
-            responses = list(pool.map(
-                lambda _: requests.get(f'{A_URL}/faults', timeout=30),
-                range(CONCURRENT_REQUESTS)))
-        for r in responses:
+        def send():
+            with ThreadPoolExecutor(max_workers=CONCURRENT_REQUESTS) as pool:
+                return list(pool.map(
+                    lambda _: requests.get(f'{A_URL}/faults', timeout=30),
+                    range(CONCURRENT_REQUESTS)))
+
+        for r in self._send_until_no_health_mark(send):
+            self._assert_no_peer_timeout(r)
             self._assert_complete(r, [A_URL, B_URL, C_URL])
+
+    def test_a_forward_that_comes_back_is_refused(self):
+        """A forward that already passed through A is refused by A, not sent round again.
+
+        This is how a request arrives that went round the cycle once: A and B
+        each route an entity to the other.
+        """
+        instance_id = requests.get(f'{A_URL}/health', timeout=5).json()['x-medkit-instance-id']
+        deadline = time.monotonic() + 30.0
+        while requests.get(f'{A_URL}/apps/gateway_b_node', timeout=5).status_code != 200:
+            self.assertLess(time.monotonic(), deadline, "A never listed B's gateway_b_node")
+            time.sleep(0.2)
+        r = requests.get(
+            f'{A_URL}/apps/gateway_b_node/data',
+            headers={'X-Medkit-Fan-Out-Visited': instance_id}, timeout=30)
+        self.assertEqual(r.status_code, 508, r.text)
+        self.assertEqual(r.json().get('vendor_code'), 'x-medkit-peer-loop', r.text)
 
 
 @launch_testing.post_shutdown_test()
