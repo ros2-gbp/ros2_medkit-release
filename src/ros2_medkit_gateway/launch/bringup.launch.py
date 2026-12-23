@@ -47,6 +47,11 @@ def generate_launch_description():
         'config',
         'bringup_params.yaml',
     )
+    default_gateway_config = os.path.join(
+        get_package_share_directory('ros2_medkit_gateway'),
+        'config',
+        'gateway_params.yaml',
+    )
 
     params_file = LaunchConfiguration('params_file')
     server_host = LaunchConfiguration('server_host')
@@ -57,11 +62,25 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'params_file', default_value=default_params,
             description='Parameter file applied to the fault_manager (turns on healing + '
-                        'black-box rosbag). The gateway and bridges run with their own configs; '
-                        'tune those via their launch args.'),
+                        'black-box rosbag). The bridges run with their own configs; tune '
+                        'those via their launch args. The gateway reads gateway_config_file.'),
+        # config_file:= on the command line reaches an included launch file as is, so
+        # it was the way to give the gateway a file: it stays the default here.
+        DeclareLaunchArgument(
+            'gateway_config_file',
+            default_value=LaunchConfiguration('config_file', default=default_gateway_config),
+            description='Parameter file for the gateway (its config_file in gateway.launch.py), '
+                        'applied over the gateway defaults: plugins and their settings, for '
+                        'example. Defaults to config_file when that is given. One file can '
+                        'hold both the fault_manager and the ros2_medkit_gateway sections and '
+                        'be passed as both arguments.'),
         DeclareLaunchArgument(
             'server_host', default_value='127.0.0.1',
             description='Host to bind the gateway REST server (127.0.0.1 or 0.0.0.0).'),
+        DeclareLaunchArgument(
+            'allow_unauthenticated_remote', default_value='false',
+            description='Let the gateway bind a non-loopback server_host with authentication off. '
+                        'Without it, or MEDKIT_JWT_SECRET, such a gateway refuses to start.'),
         DeclareLaunchArgument(
             'server_port', default_value='8080',
             description='Gateway REST API port.'),
@@ -87,9 +106,12 @@ def generate_launch_description():
                         'diagnostic_updater publishers; new code should report faults natively.'),
     ]
 
+    allow_unauthenticated_remote = LaunchConfiguration('allow_unauthenticated_remote')
     gateway = _include(
         'ros2_medkit_gateway', 'gateway.launch.py',
-        launch_arguments={'server_host': server_host, 'server_port': server_port,
+        launch_arguments={'config_file': LaunchConfiguration('gateway_config_file'),
+                          'server_host': server_host, 'server_port': server_port,
+                          'allow_unauthenticated_remote': allow_unauthenticated_remote,
                           'cors_allowed_origins': cors_allowed_origins})
     fault_manager = _include(
         'ros2_medkit_fault_manager', 'fault_manager.launch.py',

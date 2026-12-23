@@ -24,6 +24,7 @@
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -31,6 +32,13 @@ namespace {
 const log::Logger & logger() {
   static const log::Logger instance("plugin_manager");
   return instance;
+}
+
+using DescribeRoutesFn = openapi::RouteDescriptions (*)();
+
+DescribeRoutesFn find_route_describer(void * handle) {
+  // In-process plugins have no dlopen handle. Do not search global symbols.
+  return handle ? reinterpret_cast<DescribeRoutesFn>(dlsym(handle, "describe_plugin_routes")) : nullptr;
 }
 }  // namespace
 
@@ -364,6 +372,7 @@ void PluginManager::register_routes(httplib::Server & server, const std::string 
     if (!lp.load_result.plugin || !cache_routes_locked(lp)) {
       continue;
     }
+    size_t mounted_routes = 0;
     for (auto & route : lp.routes) {
       std::string full_pattern = api_prefix + "/" + route.pattern;
       auto handler_fn = route.handler;  // capture by value for lambda
@@ -398,15 +407,29 @@ void PluginManager::register_routes(httplib::Server & server, const std::string 
       } else {
         MEDKIT_LOG_WARN(logger(), "Plugin '%s' registered route with unknown method '%s' - skipping",
                         lp.load_result.plugin->name().c_str(), route.method.c_str());
+        continue;
       }
+      ++mounted_routes;
+    }
+    // Check the cached routes at startup, not on every /docs or root request.
+    // Only warn; older plugins without descriptions remain callable.
+    if (mounted_routes > 0 && !find_route_describer(lp.load_result.dl_handle())) {
+      MEDKIT_LOG_WARN(
+          logger(),
+          "Plugin '%s' registers %zu route(s) without OpenAPI documentation (missing describe_plugin_routes "
+          "export)",
+          lp.load_result.plugin->name().c_str(), mounted_routes);
     }
   }
 }
 
-bool PluginManager::has_entity_data_route(const std::string & entity_id) {
+bool PluginManager::has_entity_data_route(SovdEntityType entity_type, const std::string & entity_id) {
+  if (entity_type != SovdEntityType::APP) {
+    return false;  // the route is an App's
+  }
   const std::string full_path = std::string(API_BASE_PATH) + "/apps/" + entity_id + "/x-plc-data";
   std::unique_lock<std::shared_mutex> lock(plugins_mutex_);
-  auto own_it = entity_ownership_.find(entity_id);
+  auto own_it = entity_ownership_.find(MemberRef{entity_type, entity_id});
   if (own_it == entity_ownership_.end()) {
     return false;
   }
@@ -434,8 +457,32 @@ bool PluginManager::has_entity_data_route(const std::string & entity_id) {
   return false;
 }
 
-std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(const std::string & entity_id,
-                                                                         const std::string & item) {
+std::optional<nlohmann::json> PluginManager::fetch_entity_data_content(SovdEntityType entity_type,
+                                                                       const std::string & entity_id) {
+  // Rationale is on the declaration: provider first, vendor route only when the
+  // owner exposes no provider for this entity.
+  if (auto * data_prov = get_data_provider_for_entity(entity_type, entity_id)) {
+    try {
+      if (auto result = data_prov->list_data(entity_id)) {
+        return std::optional<nlohmann::json>{result->content};
+      }
+    } catch (const std::exception & e) {
+      MEDKIT_LOG_WARN(logger(), "DataProvider threw for entity '%s': %s. Trying its route.", entity_id.c_str(),
+                      e.what());
+    } catch (...) {
+      MEDKIT_LOG_WARN(logger(), "DataProvider threw for entity '%s'. Trying its route.", entity_id.c_str());
+    }
+  }
+  return fetch_entity_data_via_route(entity_type, entity_id);
+}
+
+std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(SovdEntityType entity_type,
+                                                                         const std::string & entity_id,
+                                                                         const std::string & item,
+                                                                         const CallerIdentity * caller) {
+  if (entity_type != SovdEntityType::APP) {
+    return std::nullopt;  // the route is an App's
+  }
   const std::string full_path =
       std::string(API_BASE_PATH) + "/apps/" + entity_id + "/x-plc-data" + (item.empty() ? "" : "/" + item);
 
@@ -447,7 +494,7 @@ std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(const s
   {
     // Unique lock: first call may populate the route cache.
     std::unique_lock<std::shared_mutex> lock(plugins_mutex_);
-    auto own_it = entity_ownership_.find(entity_id);
+    auto own_it = entity_ownership_.find(MemberRef{entity_type, entity_id});
     if (own_it == entity_ownership_.end()) {
       return std::nullopt;
     }
@@ -490,6 +537,17 @@ std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(const s
   res.status = 200;  // the server defaults handled routes to 200; send_error overrides
 
   try {
+    auto & context = http::detail::request_context;
+    struct RestoreRequest {
+      const httplib::Request *& binding;
+      const httplib::Request * original;
+      ~RestoreRequest() {
+        binding = original;
+      }
+    } restore_request{context.request, context.request};
+    if (caller && context.caller && caller == &*context.caller) {
+      context.request = &req;
+    }
     PluginRequest plugin_req(&req);
     PluginResponse plugin_res(&res);
     handler(plugin_req, plugin_res);
@@ -614,15 +672,15 @@ std::vector<std::string> PluginManager::plugin_names() const {
 }
 
 void PluginManager::register_entity_ownership(const std::string & plugin_name,
-                                              const std::vector<std::string> & entity_ids) {
+                                              const std::vector<MemberRef> & entities) {
   std::unique_lock<std::shared_mutex> lock(plugins_mutex_);
-  for (const auto & eid : entity_ids) {
-    auto it = entity_ownership_.find(eid);
+  for (const auto & entity : entities) {
+    auto it = entity_ownership_.find(entity);
     if (it != entity_ownership_.end() && it->second != plugin_name) {
-      MEDKIT_LOG_WARN(logger(), "Entity '%s' ownership transferred from plugin '%s' to '%s'", eid.c_str(),
-                      it->second.c_str(), plugin_name.c_str());
+      MEDKIT_LOG_WARN(logger(), "%s '%s' ownership transferred from plugin '%s' to '%s'",
+                      to_string(entity.type).c_str(), entity.id.c_str(), it->second.c_str(), plugin_name.c_str());
     }
-    entity_ownership_[eid] = plugin_name;
+    entity_ownership_[entity] = plugin_name;
   }
 }
 
@@ -637,9 +695,10 @@ void PluginManager::clear_entity_ownership(const std::string & plugin_name) {
   }
 }
 
-DataProvider * PluginManager::get_data_provider_for_entity(const std::string & entity_id) const {
+DataProvider * PluginManager::get_data_provider_for_entity(SovdEntityType entity_type,
+                                                           const std::string & entity_id) const {
   std::shared_lock<std::shared_mutex> lock(plugins_mutex_);
-  auto own_it = entity_ownership_.find(entity_id);
+  auto own_it = entity_ownership_.find(MemberRef{entity_type, entity_id});
   if (own_it == entity_ownership_.end()) {
     return nullptr;
   }
@@ -653,9 +712,10 @@ DataProvider * PluginManager::get_data_provider_for_entity(const std::string & e
   return nullptr;
 }
 
-OperationProvider * PluginManager::get_operation_provider_for_entity(const std::string & entity_id) const {
+OperationProvider * PluginManager::get_operation_provider_for_entity(SovdEntityType entity_type,
+                                                                     const std::string & entity_id) const {
   std::shared_lock<std::shared_mutex> lock(plugins_mutex_);
-  auto own_it = entity_ownership_.find(entity_id);
+  auto own_it = entity_ownership_.find(MemberRef{entity_type, entity_id});
   if (own_it == entity_ownership_.end()) {
     return nullptr;
   }
@@ -670,9 +730,10 @@ OperationProvider * PluginManager::get_operation_provider_for_entity(const std::
   return nullptr;
 }
 
-LifecycleProvider * PluginManager::get_lifecycle_provider_for_entity(const std::string & entity_id) const {
+LifecycleProvider * PluginManager::get_lifecycle_provider_for_entity(SovdEntityType entity_type,
+                                                                     const std::string & entity_id) const {
   std::shared_lock<std::shared_mutex> lock(plugins_mutex_);
-  auto own_it = entity_ownership_.find(entity_id);
+  auto own_it = entity_ownership_.find(MemberRef{entity_type, entity_id});
   if (own_it == entity_ownership_.end()) {
     return nullptr;
   }
@@ -684,9 +745,10 @@ LifecycleProvider * PluginManager::get_lifecycle_provider_for_entity(const std::
   return nullptr;
 }
 
-FaultProvider * PluginManager::get_fault_provider_for_entity(const std::string & entity_id) const {
+FaultProvider * PluginManager::get_fault_provider_for_entity(SovdEntityType entity_type,
+                                                             const std::string & entity_id) const {
   std::shared_lock<std::shared_mutex> lock(plugins_mutex_);
-  auto own_it = entity_ownership_.find(entity_id);
+  auto own_it = entity_ownership_.find(MemberRef{entity_type, entity_id});
   if (own_it == entity_ownership_.end()) {
     return nullptr;
   }
@@ -698,9 +760,10 @@ FaultProvider * PluginManager::get_fault_provider_for_entity(const std::string &
   return nullptr;
 }
 
-std::optional<std::string> PluginManager::get_entity_owner(const std::string & entity_id) const {
+std::optional<std::string> PluginManager::get_entity_owner(SovdEntityType entity_type,
+                                                           const std::string & entity_id) const {
   std::shared_lock<std::shared_mutex> lock(plugins_mutex_);
-  auto it = entity_ownership_.find(entity_id);
+  auto it = entity_ownership_.find(MemberRef{entity_type, entity_id});
   if (it != entity_ownership_.end()) {
     return it->second;
   }
@@ -716,16 +779,10 @@ std::vector<openapi::RouteDescriptions> PluginManager::collect_route_description
       continue;
     }
 
-    void * handle = lp.load_result.dl_handle();
-    if (!handle) {
-      continue;
-    }
-
     // Check for optional describe_plugin_routes symbol
-    using DescribeFn = openapi::RouteDescriptions (*)();
-    auto fn = reinterpret_cast<DescribeFn>(dlsym(handle, "describe_plugin_routes"));
+    auto fn = find_route_describer(lp.load_result.dl_handle());
     if (!fn) {
-      continue;  // Plugin doesn't export route descriptions - skip silently
+      continue;  // Any undocumented mounted routes were reported at registration.
     }
 
     try {

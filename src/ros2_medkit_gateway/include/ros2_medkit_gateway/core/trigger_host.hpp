@@ -19,7 +19,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/faults/trigger_fault_feed.hpp"
@@ -41,6 +43,7 @@ struct TriggerHostConfig {
   std::string on_restart_behavior{"reset"};  ///< `triggers.on_restart_behavior`
   std::string storage_path;                  ///< `triggers.storage.path`; empty keeps triggers in memory
   int64_t data_poll_interval_ms{1000};       ///< `triggers.data_poll_interval_ms`; clamped to [100, 60000]
+  std::set<std::string, std::less<>> off_collections;  ///< resources not served; see TriggerConfig
 };
 
 /// What the host supplies around the trigger manager.
@@ -77,14 +80,16 @@ struct TriggerHost {
 /// Registers OnChange, OnChangeTo, EnterRange and LeaveRange.
 void register_builtin_conditions(ConditionRegistry & conditions);
 
-/// The entity a reporting source (a node FQN) belongs to, or an empty string. A leading slash is optional.
-std::string resolve_trigger_entity(const ThreadSafeEntityCache & cache, const std::string & node_fqn);
+/// Maps a fault record's owner to the id of the app whose scope holds it, the app whose
+/// `GET /apps/{id}/faults?status=all` lists the record, or "" when none does. `cache` must outlive the resolver.
+TriggerFaultFeed::FaultOwnerFn make_fault_owner_resolver(const ThreadSafeEntityCache & cache);
 
-/// The topic of `entity_id` a data trigger on `resource_path` binds to: the first one whose name equals the path or
-/// ends with it. Empty when there is none. `resource_path` starts with the separator slash, and the item after it may
-/// carry its own leading slash, as in GET.
+/// The topic of the entity of `entity_type` ("apps", "components", "areas", "functions") and `entity_id` a data
+/// trigger on `resource_path` binds to: the first one whose name equals the path or ends with it. Empty when there is
+/// none. Ids are unique per type only, so the entity is looked up by both. `resource_path` starts with the separator
+/// slash, and the item after it may carry its own leading slash, as in GET.
 std::string resolve_trigger_topic(const ThreadSafeEntityCache & cache, const std::string & entity_id,
-                                  const std::string & resource_path);
+                                  const std::string & entity_type, const std::string & resource_path);
 
 /// Builds the store and the manager, wires them to `cache`, restores persistent triggers and, when the wiring has a
 /// fault event source, starts the fault feed. Throws `std::invalid_argument` when `wiring.cache` is null.

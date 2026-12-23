@@ -67,11 +67,52 @@ Possible causes:
 2. **Wrong port** - Default is 8080 (HTTP) or 8443 (HTTPS)
 3. **Localhost binding** - Gateway binds to 127.0.0.1 by default
 
-For network access, set host to 0.0.0.0:
+For network access, set host to 0.0.0.0. Without authentication the gateway
+refuses to start on a non-loopback host (see :ref:`protected-mode`), so turn
+authentication on or opt out:
 
 .. code-block:: bash
 
-   ros2 launch ros2_medkit_gateway gateway.launch.py server_host:=0.0.0.0
+   # authentication on
+   MEDKIT_JWT_SECRET=<32+ characters> MEDKIT_CLIENTS=<id>:<secret>:admin \
+     ros2 launch ros2_medkit_gateway gateway.launch.py server_host:=0.0.0.0
+
+   # no authentication, trusted network only
+   ros2 launch ros2_medkit_gateway gateway.launch.py server_host:=0.0.0.0 \
+     allow_unauthenticated_remote:=true
+
+**Gateway exits with "Refusing to start: cannot bind the REST API to <host>:<port>"**
+
+Nothing could listen on that address. The message ends with the reason:
+
+- ``Address already in use``: another live process listens on the same
+  address:port (``127.0.0.1:8080`` and ``127.0.0.2:8080`` are different
+  addresses), or the wait ended (``(waited N s; no live listener appeared; ...``).
+  Find the process (``ss -ltnp``), stop it or change ``server.port``. If
+  nothing listens, raise ``server.bind_wait_sec`` (range 0 to 300).
+  The wait: when the first bind fails and no live process listens on the address,
+  the gateway logs ``is held, and no live listener holds it: closing connections
+  of an earlier process, or a socket bound without listening; waiting up to N s``
+  and retries, then ``bound after waiting``. This shows mainly on the first start
+  after an upgrade from an earlier release (its closed connections stay in
+  TIME_WAIT, which normally ends 60 s after the close; a late packet from the old
+  peer can extend it, and then the wait ends with exit 1). It also shows when a
+  process holds the port without listening; ``ss -tanp`` shows which. A restart of
+  this version over its own TIME_WAIT needs no wait.
+- ``Cannot assign requested address``: the machine does not own the address.
+  Fix ``server.host``. (A kernel with ``net.ipv4.ip_nonlocal_bind`` or
+  ``net.ipv6.ip_nonlocal_bind`` set accepts such a bind.)
+- ``cannot resolve the host``: the name does not resolve. A bracketed IPv6
+  address such as ``[::1]`` is not a bind form; write ``::1``.
+
+**Gateway exits with "Refusing to start: authentication is off"**
+
+``server.host`` is not a loopback address and authentication is off (or on with
+``auth.require_auth_for`` ``none``, which the message then says). Do one of:
+set ``MEDKIT_JWT_SECRET`` (and ``MEDKIT_CLIENTS``); bind ``127.0.0.1``; or opt out
+with ``allow_unauthenticated_remote:=true`` (launch), ``server.allow_unauthenticated_remote: true``
+(parameter) or ``MEDKIT_AUTH_DISABLED=1``. A container started with no environment
+exits with this message, because the image binds ``0.0.0.0``.
 
 **"Connection reset by peer" or "Empty reply from server" from a container**
 
@@ -94,12 +135,15 @@ Bind all interfaces inside the container:
 
 .. code-block:: bash
 
-   ros2 launch ros2_medkit_gateway bringup.launch.py server_host:=0.0.0.0
+   ros2 launch ros2_medkit_gateway bringup.launch.py server_host:=0.0.0.0 \
+     allow_unauthenticated_remote:=true
 
-Publish the port as ``-p 127.0.0.1:8080:8080`` to keep the API off the LAN;
-authentication is off by default. With ``--network host`` the default bind is
-enough, because the container shares the host's loopback. The Docker image's
-default command already binds ``0.0.0.0``.
+Drop ``allow_unauthenticated_remote:=true`` and set ``MEDKIT_JWT_SECRET`` and
+``MEDKIT_CLIENTS`` to require a login instead. Publish the port as
+``-p 127.0.0.1:8080:8080`` to keep the API off the LAN. With ``--network host``
+the default bind is enough, because the container shares the host's loopback.
+The Docker image's default command already binds ``0.0.0.0``, so it needs
+``MEDKIT_JWT_SECRET`` or ``MEDKIT_AUTH_DISABLED=1``.
 
 **Topic data returns empty or timeout**
 
@@ -115,6 +159,60 @@ publishers but no data, check if messages are actually being published:
 .. code-block:: bash
 
    ros2 topic hz /your/topic
+
+**A write answers 400 with "Data does not fit"**
+
+A ``PUT`` to a data item, or an execution of a service or action, carries JSON
+that does not fit the message type. Nothing was published or sent.
+``parameters.fields`` names each field and what does not fit it:
+
+.. code-block:: json
+
+   {
+     "error_code": "invalid-parameter",
+     "message": "Data does not fit std_msgs/msg/Float32: data must be a number, not a string",
+     "parameters": {
+       "fields": [{"field": "data", "message": "must be a number, not a string"}]
+     }
+   }
+
+Compare the data with the schema of its type, in ``x-medkit`` of a ``GET`` of
+the item or the operation: ``type_info.schema`` for a data item,
+``type_info.request`` for a service and ``type_info.goal`` for an action. See
+:ref:`message-json` for the rules.
+
+**A custom message type is unknown**
+
+The gateway loads a message type the first time it is used, from the paths of
+the environment it was started in. Source the workspace that builds the message
+package before starting the gateway, in full (``source install/setup.bash``).
+Setting ``AMENT_PREFIX_PATH`` alone is not enough: the type support libraries
+are found through ``LD_LIBRARY_PATH``, and the read fails with
+``dlopen error: lib<package>__rosidl_generator_c.so``.
+
+Restart the gateway after building a new message package, or after rebuilding
+one it has already used: it takes its paths once, at start, and keeps a type it
+has loaded.
+
+**Rosbag capture leaves out a topic: "Failed to create subscription"**
+
+.. code-block:: text
+
+   [fault_manager]: Failed to create subscription for '/robot1/follow_path/_action/feedback':
+   package 'nav2_msgs' not found, ... Not recording it, and not retrying while its type stays
+   nav2_msgs/action/FollowPath_FeedbackMessage
+
+The fault manager records a topic only if it can load the topic's message type,
+from the environment it was started in, the same as the gateway above. A
+container image or workspace without the robot's message packages (``nav2_msgs``
+here) cannot record those topics. The fault manager logs this once per topic and
+type and stops trying that topic; the other topics are recorded as usual. In the
+``all``, ``auto`` and ``entity`` modes it tries again when the topic's type
+changes. In the ``config`` and ``explicit`` modes and with a topic list it gives
+up on the topic after 10 s and logs one more warning that lists the topics it
+gave up on. A restart of the fault manager tries every topic
+again. To record the topic, start the fault manager in an environment that has
+the package, the same way as for the gateway above.
 
 **CORS errors in browser**
 
@@ -152,8 +250,14 @@ Check your role has the required permission:
 
 **Token refresh fails**
 
-Refresh tokens are single-use. After refreshing, use the new refresh token
-from the response.
+A refresh answers with the same refresh token, which is reused until it
+expires or is revoked. A gateway restart drops every refresh record, so
+authenticate again after one. With ``auth.max_refresh_tokens_per_client``
+reached, a login drops the client's oldest unrevoked refresh token. A login
+answered 429 means revoked refresh tokens fill the cap: retry after the
+``Retry-After`` seconds. A revocation answered 503 means the client's pool of
+revocations for tokens without a login record here is full: retry after the
+``Retry-After`` seconds.
 
 TLS/HTTPS Issues
 ----------------
@@ -196,7 +300,10 @@ For development, try ``network_mode: host``.
 
    .. code-block:: bash
 
-      ros2 launch ros2_medkit_gateway bringup.launch.py server_host:=0.0.0.0
+      ros2 launch ros2_medkit_gateway bringup.launch.py server_host:=0.0.0.0 \
+        allow_unauthenticated_remote:=true
+
+   (or set ``MEDKIT_JWT_SECRET`` and ``MEDKIT_CLIENTS`` instead of the last argument).
 
 2. CORS must allow the UI origin exactly as the browser sends it (scheme, host
    and port): ``http://127.0.0.1:3000`` is not ``http://localhost:3000``. The
@@ -240,15 +347,41 @@ Possible causes:
    ``DiagnosticStatus`` messages for the topic at all.
 2. **The producer's monitored-topic list omits this topic** - many producers
    (including the reference ``greenwave_monitor``) resolve their monitored
-   topics once at startup and never re-resolve; a topic added or renamed
-   afterward is silently skipped forever.
+   topics once at startup and never re-resolve on their own; a topic added
+   or renamed afterward is skipped until it is added again (see cause 4).
 3. **Name mismatch** - ``DiagnosticStatus.name`` must equal the ROS topic name
    exactly (leading ``/``, no aliasing, no shortened form). Any other string
    never matches, however close.
 4. **Producer started before its publishers existed** - a producer that
-   resolves its monitored topics once at startup (see cause 2) must be
-   started strictly after the topics it monitors already have live
-   publishers in the ROS graph.
+   resolves its monitored topics once at startup (see cause 2) skips a topic
+   that had no live publisher yet. Start it after the publishers, or add the
+   topic at runtime if the producer allows it. ``greenwave_monitor`` does,
+   through its ``manage_topic`` service:
+
+   .. code-block:: bash
+
+      ros2 service call /greenwave_monitor/manage_topic \
+        greenwave_monitor_interfaces/srv/ManageTopic \
+        "{topic_name: /my/topic, add_topic: true}"
+
+   The gateway serves the same service as an operation of the
+   ``greenwave_monitor`` app:
+
+   .. code-block:: bash
+
+      curl -X POST http://localhost:8080/api/v1/apps/greenwave_monitor/operations/manage_topic/executions \
+        -H "Content-Type: application/json" \
+        -d '{"parameters": {"topic_name": "/my/topic", "add_topic": true}}'
+
+   It answers ``{"parameters": {"message": "Successfully added topic",
+   "success": true}}``; while the topic has no publisher it answers
+   ``success: false`` with ``Failed to find type for topic``, so call it again
+   once the publisher is up. This is runtime discovery. In ``hybrid`` mode an
+   undeclared node is still served like this unless ``unmanifested_nodes:
+   ignore`` hides it (see :doc:`/config/manifest-schema`); then declare the
+   node as an app in the manifest and use that app's id in the URL. In
+   ``manifest_only`` mode the gateway does not serve live services, so use
+   ``ros2 service call``.
 
 Check what is actually being published:
 
