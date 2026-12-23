@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <shared_mutex>
@@ -28,10 +29,12 @@
 
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
+#include "ros2_medkit_gateway/dto/entity_capability.hpp"
 
 namespace ros2_medkit_gateway {
 
 class PluginManager;
+class ThreadSafeEntityCache;
 
 namespace handlers {
 class HandlerContext;
@@ -74,6 +77,12 @@ class CapabilityGenerator {
                       std::string server_host, int64_t server_port, DocsCacheBounds bounds = DocsCacheBounds{},
                       ServerIdentity identity = {});
 
+  /// The port the server URL names. Call before the first document is built: a cached document keeps the port it
+  /// was built with.
+  void set_server_port(int64_t server_port) {
+    server_port_ = server_port;
+  }
+
   /// Number of documents currently cached.
   size_t cache_entry_count() const;
 
@@ -87,7 +96,11 @@ class CapabilityGenerator {
   ///
   /// This is the form the cache holds and the form the `/docs` routes serve,
   /// so a served document is never a copy of a parsed DOM.
-  std::optional<std::string> generate_serialized(const std::string & base_path) const;
+  /// `auth_header` is presented to a peer asked what one of its entities serves
+  /// (the scoped /docs of an entity this gateway serves from a peer). Such a
+  /// document depends on the peer's answer, so it is never cached.
+  std::optional<std::string> generate_serialized(const std::string & base_path,
+                                                 const std::string & auth_header = "") const;
 
   /// The same document parsed.
   ///
@@ -105,12 +118,26 @@ class CapabilityGenerator {
 
   nlohmann::json generate_root() const;
   nlohmann::json generate_entity_collection(const ResolvedPath & resolved) const;
-  nlohmann::json generate_specific_entity(const ResolvedPath & resolved) const;
-  nlohmann::json generate_resource_collection(const ResolvedPath & resolved) const;
-  nlohmann::json generate_specific_resource(const ResolvedPath & resolved) const;
+  nlohmann::json generate_specific_entity(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
+  /// Is `resolved.resource_collection` served for the entity? A collection that
+  /// is a capability (capability_collections) must be listed by the entity; any
+  /// other one is a plugin route described without a capability, and is.
+  bool lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
+  /// The collection names that are capabilities, for an entity of `type`: every
+  /// core capability, and those a plugin registered for the type.
+  std::vector<std::string> capability_collections(SovdEntityType type) const;
+  /// The capabilities this gateway serves for the entity: served_capabilities,
+  /// and for an entity served from a peer only those the peer lists as well.
+  std::vector<dto::EntityCapability> entity_capabilities(SovdEntityType type, const std::string & id,
+                                                         const ThreadSafeEntityCache & cache) const;
+  nlohmann::json generate_resource_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
+  nlohmann::json generate_specific_resource(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
+
+  /// Cheap indexed existence checks for the entity and each parent.
+  static bool entity_ids_exist(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache);
 
   /// Validate entity exists and parent-child relationships hold.
-  bool validate_entity_hierarchy(const ResolvedPath & resolved) const;
+  bool validate_entity_hierarchy(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
 
   /// Build the server URL from node parameters.
   std::string build_server_url() const;
@@ -179,8 +206,8 @@ class CapabilityGenerator {
   /// Adds nothing for a resource the cache does not hold, deliberately: the
   /// projected item route already describes what the gateway will do with the
   /// request, and a hand-built item with an empty schema would say less.
-  void add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved,
-                               const std::string & entity_path) const;
+  void add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved, const std::string & entity_path,
+                               const ThreadSafeEntityCache & cache) const;
 
   /// Every path item the loaded plugins describe (via the optional
   /// `describe_plugin_routes` dlsym export), normalised into the shape the
@@ -217,16 +244,16 @@ class CapabilityGenerator {
   [[nodiscard]] static bool adopt_projected_framework(nlohmann::json & item, const nlohmann::json & paths,
                                                       const std::string & sibling_key);
 
-  /// Build a cache key for the given path, invalidating the cache if the
-  /// entity cache generation has changed.
-  std::string get_cache_key(const std::string & path) const;
+  /// Build a cache key and return its generation, invalidating the cache if
+  /// the entity cache generation has changed.
+  std::pair<std::string, uint64_t> get_cache_key(const std::string & path) const;
 
   /// Look up a previously cached document by key.
   std::optional<std::string> lookup_cache(const std::string & key) const;
 
-  /// Store a serialized document in the cache. A document that would not fit
-  /// the byte budget on its own is not stored.
-  void store_cache(const std::string & key, const std::string & document) const;
+  /// Store a serialized document only if its generation is still current.
+  /// A document that would not fit the byte budget on its own is not stored.
+  void store_cache(const std::string & key, uint64_t generation, const std::string & document) const;
 
   /// Drop every entry and reset the byte total. Caller holds `cache_mutex_`
   /// exclusively.
@@ -237,7 +264,7 @@ class CapabilityGenerator {
   const RouteRegistry * route_registry_;
   SchemaBuilder schema_builder_;
   std::string server_host_;
-  int64_t server_port_;
+  std::atomic<int64_t> server_port_;
   DocsCacheBounds bounds_;
   ServerIdentity identity_;
 

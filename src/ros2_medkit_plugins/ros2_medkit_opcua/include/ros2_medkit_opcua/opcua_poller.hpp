@@ -104,6 +104,7 @@ struct PollerConfig {
   bool prefer_subscriptions{false};  // poll mode by default (subscriptions need event loop)
   double subscription_interval_ms{500.0};
   std::chrono::milliseconds poll_interval{1000};
+  /// First wait after a failed connect. Config: plugins.opcua.reconnect_interval_ms.
   std::chrono::milliseconds reconnect_interval{5000};
   /// Ceiling for the exponential reconnect backoff (it doubles from
   /// ``reconnect_interval`` up to this). A plugin whose reconnect arm also
@@ -196,6 +197,17 @@ class OpcuaPoller {
 
   /// Get current snapshot (thread-safe copy)
   PollSnapshot snapshot() const;
+
+  /// The entries the live session may read or subscribe: every ``node_id``
+  /// entry, and the ``browse_path`` entries resolved on this session. A
+  /// ``browse_path`` entry that kept the NodeId of an earlier session is left
+  /// out, because that NodeId may name another node now.
+  std::vector<const NodeMapEntry *> readable_entries() const;
+
+  /// Drop the cached values of ``node_ids``. For NodeIds whose entry moved or
+  /// is not resolved on the live session: the value was read from a node the
+  /// NodeId may no longer name. Detection state is kept, so nothing clears.
+  void forget_values(const std::vector<std::string> & node_ids);
 
   /// Get value for a specific node (thread-safe)
   std::optional<OpcuaValue> get_value(const std::string & node_id_str) const;
@@ -396,6 +408,17 @@ class OpcuaPoller {
     on_data_change(node_id, value);
   }
 
+  /// The data changes of one publish response, in the order given, the way an
+  /// iterate delivers them. Puts the poller in subscription mode.
+  void publish_response_for_test(const std::vector<std::pair<std::string, OpcuaValue>> & changes) {
+    using_subscriptions_ = true;
+    in_one_pass([&] {
+      for (const auto & [node_id, value] : changes) {
+        on_data_change(node_id, value);
+      }
+    });
+  }
+
   /// ``evaluate_alarms`` as the poll thread runs it for a recheck,
   /// with the poller treated as being in subscription mode.
   void evaluate_alarms_for_test(DetectionPipeline::Pass pass) {
@@ -408,6 +431,13 @@ class OpcuaPoller {
   /// (the default) skips the wait.
   void set_handover_delay_for_test(std::chrono::microseconds delay) {
     handover_delay_for_test_us_ = delay.count();
+  }
+
+  /// ``on_event`` reached without a server: a notification as the event
+  /// MonitoredItem of ``cfg`` delivers it. Not part of the supported surface.
+  void on_event_for_test(const AlarmEventConfig & cfg, const std::vector<opcua::Variant> & values,
+                         const opcua::NodeId & event_type, const opcua::NodeId & condition_id) {
+    on_event(cfg, values, cfg.source_node_id, event_type, condition_id);
   }
 
   /// True only for a real OPC-UA Condition event. Per Part 9 §5.5.2.13 the
@@ -430,9 +460,16 @@ class OpcuaPoller {
   /// the alarm callback (fault_code ``PLC_COMMS_LOST``, scoped to the node
   /// map's root component).
   void emit_comms_lost(bool active);
+  /// With a session up, reads every point once in subscription mode, then subscribes.
+  void read_and_subscribe();
   void setup_subscriptions();
   void evaluate_alarms(DetectionPipeline::Pass pass);
   void on_data_change(const std::string & node_id, const OpcuaValue & value);
+  /// Run the client for ``timeout_ms`` and evaluate the data changes it
+  /// delivered in one pass, so a gated point and its gate that changed together
+  /// are looked at together whichever came first in the publish response.
+  void iterate(uint16_t timeout_ms);
+  void in_one_pass(const std::function<void()> & deliver);
 
   // Issue #386 helpers.
   void setup_event_subscriptions();
@@ -474,9 +511,11 @@ class OpcuaPoller {
   /// otherwise stay latched. ``seen`` is the set of ConditionIds the server
   /// replayed during the burst; any tracked-active condition NOT in it cleared
   /// offline and is cleared here. Unlike the read fallback this needs no
-  /// per-source modeling gate: a delivered RefreshEnd is an authoritative,
-  /// subscription-wide replay (works on EventNotifier-only servers too).
-  void reconcile_after_refresh(const std::set<std::string> & seen);
+  /// per-source modeling gate: a delivered RefreshEnd is an authoritative
+  /// replay for its MonitoredItem (works on EventNotifier-only servers too).
+  /// Only conditions first seen on ``source_id`` are reconciled: the burst of
+  /// one event MonitoredItem says nothing about another item's conditions.
+  void reconcile_after_refresh(const std::string & source_id, const std::set<std::string> & seen);
 
   /// Dispatch a batch of ClearFault deliveries to the event-alarm callback.
   /// Shared by the read- and refresh-based reconcile paths. Must be called with
@@ -584,8 +623,13 @@ class OpcuaPoller {
   // current-branch conditions; the state machine already drops non-current
   // branches via BranchId. Touched only on the poll thread (the burst is
   // delivered via run_iterate there), same convention as read_modeled_sources_.
-  std::atomic<bool> condition_refresh_in_progress_{false};
-  std::set<std::string> refresh_seen_;
+  //
+  // Kept per alarm source: Part 9 §5.5.7 sends the RefreshStart / RefreshEnd
+  // pair to every event MonitoredItem of the subscription, and each item only
+  // carries the conditions of its own notifier. With two sources (one per
+  // machine object), the second item's RefreshEnd must not reconcile the first
+  // item's conditions against its own (possibly empty) burst.
+  std::unordered_map<std::string, std::set<std::string>> refresh_seen_;  // source -> replayed ids
 
   // Throttle the warn-level log emitted from condition_refresh() failures.
   // Reset to false on each fresh subscribe in setup_event_subscriptions()

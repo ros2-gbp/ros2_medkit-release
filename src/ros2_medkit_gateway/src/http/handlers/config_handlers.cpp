@@ -19,12 +19,14 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/fan_out_helpers.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
@@ -84,7 +86,10 @@ tl::expected<std::string, ErrorInfo> read_param_id(const http::TypedRequest & re
 
 /// Parsed parameter ID with optional app prefix.
 struct ParsedParamId {
-  std::string app_id;      ///< Target app ID (empty if not prefixed)
+  std::string app_id;  ///< Target app ID (empty if not prefixed)
+  /// The type of the member `app_id` names. An App wins over a Component that
+  /// shares its id: a parameter belongs to a ROS node, which is an App's.
+  SovdEntityType member_type{SovdEntityType::APP};
   std::string param_name;  ///< Parameter name
   bool has_prefix{false};  ///< Whether the ID had an app prefix
 };
@@ -127,12 +132,18 @@ ParsedParamId address_parameter(const ThreadSafeEntityCache & cache, const Entit
     return result;
   }
 
-  const auto members = cache.get_members(entity.sovd_type(), entity.id);
-  if (std::find(members.begin(), members.end(), candidate) == members.end()) {
+  std::optional<SovdEntityType> named_type;
+  for (const auto & member : cache.get_members(entity.sovd_type(), entity.id)) {
+    if (member.id == candidate && (!named_type || member.type == SovdEntityType::APP)) {
+      named_type = member.type;
+    }
+  }
+  if (!named_type) {
     return result;
   }
 
   result.app_id = std::move(candidate);
+  result.member_type = *named_type;
   result.param_name = param_id.substr(colon_pos + 1);
   result.has_prefix = true;
   return result;
@@ -167,8 +178,9 @@ const NodeConfigInfo * find_node_for_app(const std::vector<NodeConfigInfo> & nod
 std::optional<ErrorInfo> dispatch_configuration(const HandlerContext & ctx, const http::TypedRequest & req,
                                                 const std::string & entity_id, const std::string & param_id,
                                                 const ParsedParamId & parsed) {
-  auto dispatch = ctx.dispatch_to_member(req, parsed.app_id, "configurations/" + parsed.param_name,
-                                         json{{"entity_id", entity_id}, {"id", param_id}});
+  auto dispatch =
+      ctx.dispatch_to_member(req, MemberRef{parsed.member_type, parsed.app_id}, "configurations/" + parsed.param_name,
+                             json{{"entity_id", entity_id}, {"id", param_id}});
   if (!dispatch) {
     return dispatch.error();
   }
@@ -293,6 +305,31 @@ void apply_fan_out_observability(dto::ConfigListXMedkit & xm,
   }
 }
 
+/// The owner a peer names for each parameter of its configuration list, by
+/// name: `x-medkit.source` of each entry of `x-medkit.parameters`, read from
+/// `x_medkit`, the list's `x-medkit` object. A name listed with two owners has
+/// an empty one. Empty when the list has no `x-medkit.parameters`.
+std::optional<std::unordered_map<std::string, std::string>> parameter_owners(const json * x_medkit) {
+  if (x_medkit == nullptr || !x_medkit->is_object() || !x_medkit->contains("parameters") ||
+      !(*x_medkit)["parameters"].is_array()) {
+    return std::nullopt;
+  }
+  std::unordered_map<std::string, std::string> owners;
+  for (const auto & parameter : (*x_medkit)["parameters"]) {
+    if (!parameter.is_object() || !parameter.contains("name") || !parameter["name"].is_string() ||
+        !parameter.contains("x-medkit") || !parameter["x-medkit"].is_object() ||
+        !parameter["x-medkit"].contains("source") || !parameter["x-medkit"]["source"].is_string()) {
+      continue;
+    }
+    const auto & source = parameter["x-medkit"]["source"].get_ref<const std::string &>();
+    auto [it, inserted] = owners.emplace(parameter["name"].get<std::string>(), source);
+    if (!inserted && it->second != source) {
+      it->second.clear();
+    }
+  }
+  return owners;
+}
+
 /// Severity rank for order-independent folding: node-unavailable (503) is the
 /// most actionable verdict (retry), then other server errors, then non-404
 /// client errors; NOT_FOUND ranks lowest so it can never mask a real failure.
@@ -373,7 +410,7 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
   }
 
   const auto & cache = ctx_.services().entity_cache();
-  auto agg_configs = cache.get_entity_configurations(entity_id);
+  auto agg_configs = cache.get_entity_configurations(entity_result->sovd_type(), entity_id);
 
   dto::Collection<dto::ConfigurationMetaData, dto::ConfigListXMedkit> response;
   dto::ConfigListXMedkit xm;
@@ -485,8 +522,98 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   const auto & raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
-  auto fan_out = fan_out_collection<dto::ConfigurationMetaData>(ctx_.aggregation_manager(), raw_req);
-  for (auto & item : fan_out.items) {
+  auto fan_out = fan_out_collection<dto::ConfigurationMetaData>(
+      ctx_.aggregation_manager(), raw_req, &entity_result->peer_targets, &entity_result->member_routes);
+  // A peer names the member that owns a parameter as its own tree names it,
+  // in the source and in the member half of the id (`x:gain`). An App whose id
+  // collided with a local one is merged under `<peer>__<id>`, so `x` names the
+  // local leaf here, and address_parameter resolves a request for `x:gain` to
+  // that local member: a write meant for the peer's parameter changes the local
+  // one. Both are named by the served member (`<peer>__x:gain`), and an item of
+  // a member the merge dropped, or one the peer never declared, is left out:
+  // no id here addresses it. Read against the peer ID index of the generation
+  // the request was validated against, which is the one the fan-out targeted.
+  //
+  // A peer whose side of the entity has one node lists its parameters bare: no
+  // source, whatever colons a name holds (`ns:gain`). A bare id here is served
+  // by the local nodes, so the item is qualified with the member the peer names
+  // as its owner in the `x-medkit.parameters` of its answer, by the served id
+  // (`<member>:gain`). An answer with no such list is not a Medkit gateway's:
+  // its item is qualified with the one App that peer contributes, when there is
+  // one. An item neither places is left out and named in `peer_dropped_items`.
+  std::unordered_map<std::string, std::optional<std::string>> sole_members;
+  const auto sole_member_of = [&](const std::string & peer) -> const std::optional<std::string> & {
+    auto [it, inserted] = sole_members.try_emplace(peer);
+    if (!inserted) {
+      return it->second;
+    }
+    size_t count = 0;
+    for (const auto & member : cache.get_members(entity_result->sovd_type(), entity_id)) {
+      // routed_to is the peer the merge routes the entity to (find_owning_peer).
+      if (member.type != SovdEntityType::APP) {
+        continue;
+      }
+      auto app = cache.get_app(member.id);
+      if (app && app->routed_to == peer && ++count == 1) {
+        it->second = member.id;
+      }
+    }
+    if (count != 1) {
+      it->second.reset();
+    }
+    return it->second;
+  };
+  std::unordered_map<const json *, std::optional<std::unordered_map<std::string, std::string>>> answer_owners;
+  const auto owner_of = [&](size_t index, const std::string & peer,
+                            const std::string & name) -> std::optional<std::string> {
+    const json * x_medkit = index < fan_out.item_x_medkit.size() ? fan_out.item_x_medkit[index].get() : nullptr;
+    auto [answer, inserted] = answer_owners.try_emplace(x_medkit);
+    if (inserted) {
+      answer->second = parameter_owners(x_medkit);
+    }
+    if (!answer->second) {
+      return sole_member_of(peer);
+    }
+    const auto owner = answer->second->find(name);
+    if (owner == answer->second->end() || owner->second.empty()) {
+      return std::nullopt;
+    }
+    return served_member_id(entity_result->peer_ids, peer, owner->second);
+  };
+  for (size_t index = 0; index < fan_out.items.size(); ++index) {
+    auto & item = fan_out.items[index];
+    const std::string peer_name = index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{};
+    if (!peer_name.empty() && !(item.x_medkit.has_value() && item.x_medkit->source.has_value())) {
+      const auto member = owner_of(index, peer_name, item.id);
+      if (!member) {
+        dto::DroppedItem dropped;
+        dropped.reason = "listed with no source, and no member served here is named as its owner";
+        dropped.source_id = item.id;
+        fan_out.dropped_items.push_back(std::move(dropped));
+        continue;
+      }
+      item.id = *member + ":" + item.id;
+      if (!item.x_medkit.has_value()) {
+        item.x_medkit.emplace();
+      }
+      item.x_medkit->source = *member;
+      response.items.push_back(std::move(item));
+      continue;
+    }
+    if (!peer_name.empty()) {
+      if (item.x_medkit.has_value() && item.x_medkit->source.has_value()) {
+        auto source = served_member_id(entity_result->peer_ids, peer_name, *item.x_medkit->source);
+        if (!source) {
+          continue;
+        }
+        item.x_medkit->source = std::move(*source);
+      }
+      auto id = served_member_qualified_id(entity_result->peer_ids, peer_name, item.id);
+      if (!id) {
+        continue;
+      }
+      item.id = std::move(*id);
+    }
     response.items.push_back(std::move(item));
   }
   apply_fan_out_observability(xm, fan_out);
@@ -526,7 +653,7 @@ http::Result<dto::ConfigurationReadValue> ConfigHandlers::get_configuration(cons
   }
 
   const auto & cache = ctx_.services().entity_cache();
-  auto agg_configs = cache.get_entity_configurations(entity_id);
+  auto agg_configs = cache.get_entity_configurations(entity.sovd_type(), entity_id);
   auto parsed = address_parameter(cache, entity, param_id);
 
   // Ownership is settled before the local node set is consulted, because the
@@ -647,7 +774,7 @@ http::Result<dto::ConfigurationReadValue> ConfigHandlers::set_configuration(cons
   }
 
   const auto & cache = ctx_.services().entity_cache();
-  auto agg_configs = cache.get_entity_configurations(entity_id);
+  auto agg_configs = cache.get_entity_configurations(entity.sovd_type(), entity_id);
   auto parsed = address_parameter(cache, entity, param_id);
 
   // Helper: turn a successful set into the typed response. The wire shape
@@ -747,7 +874,7 @@ http::Result<http::NoContent> ConfigHandlers::delete_configuration(const http::T
   }
 
   const auto & cache = ctx_.services().entity_cache();
-  auto agg_configs = cache.get_entity_configurations(entity_id);
+  auto agg_configs = cache.get_entity_configurations(entity.sovd_type(), entity_id);
   auto parsed = address_parameter(cache, entity, param_id);
 
   // Ownership is settled before the local node set is consulted, for the same
@@ -820,7 +947,7 @@ ConfigHandlers::delete_all_configurations(const http::TypedRequest & req) {
   }
 
   const auto & cache = ctx_.services().entity_cache();
-  auto agg_configs = cache.get_entity_configurations(entity_id);
+  auto agg_configs = cache.get_entity_configurations(entity.sovd_type(), entity_id);
 
   auto * config_mgr = ctx_.services().configuration_manager();
   bool all_reset = true;
@@ -857,31 +984,38 @@ ConfigHandlers::delete_all_configurations(const http::TypedRequest & req) {
   // and is not reported - nothing was left undone for it.
   //
   // A member routed to a peer never contributes a local node: an id a peer
-  // announces that this gateway also declares is renamed `<peer>__<id>` by the
-  // merge, so the loop above and this one cannot name the same member.
+  // announces that this gateway also declares, under any entity type, is
+  // renamed `<peer>__<id>` by the merge, and the owner is read off the App
+  // itself, so the loop above and this one cannot name the same member.
   if (auto * agg = ctx_.aggregation_manager(); agg != nullptr) {
     for (const auto & member : cache.get_members(entity.sovd_type(), entity_id)) {
       // Apps only: a parameter belongs to a ROS node, an App is what carries
       // one, and a peer-owned Component's Apps are members in their own right.
       // Naming the Component too would report the same gap twice.
-      if (!cache.get_app(member)) {
+      if (member.type != SovdEntityType::APP) {
         continue;
       }
-      auto peer = agg->find_peer_for_entity(member);
+      auto app = cache.get_app(member.id);
+      if (!app) {
+        continue;
+      }
+      auto peer = agg->find_owning_peer(*app);
       if (!peer) {
         continue;
       }
 
       std::string reason = "Not reset here: '";
-      reason += member;
+      reason += member.id;
       reason += "' is owned by gateway '";
       reason += *peer;
+      // That gateway knows the App by the id it was renamed from, if the merge
+      // renamed it.
       reason += "'. Reset it on that gateway, through its own /apps/";
-      reason += member;
+      reason += peer_entity_id(*app, *peer);
       reason += "/configurations route.";
 
       dto::ConfigurationDeleteResultItem entry;
-      entry.app_id = member;
+      entry.app_id = member.id;
       entry.success = false;
       entry.error = std::move(reason);
       all_reset = false;
