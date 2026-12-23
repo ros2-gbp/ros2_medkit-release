@@ -14,7 +14,9 @@
 
 #include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
+#include <utility>
 
 namespace ros2_medkit_gateway {
 
@@ -24,40 +26,44 @@ AuthMiddleware::AuthMiddleware(const AuthConfig & config, AuthManager * auth_man
   : config_(config), auth_manager_(auth_manager) {
 }
 
+bool AuthMiddleware::requires_authentication(const AuthRequest & request) const {
+  if (!config_.enabled || auth_manager_ == nullptr) {
+    return false;
+  }
+  return auth_manager_->requires_authentication(request.method, request.path);
+}
+
 AuthMiddlewareResult AuthMiddleware::process(const AuthRequest & request) const {
   // If auth is not enabled, allow all requests
   if (!config_.enabled || auth_manager_ == nullptr) {
     return make_success();
   }
 
-  // Check if authentication is required for this request
-  if (!auth_manager_->requires_authentication(request.method, request.path)) {
-    return make_success();
+  const bool required = requires_authentication(request);
+  if (!request.authorization_header) {
+    return required ? make_unauthorized("Missing Authorization header") : make_success();
   }
 
-  // Extract token from Authorization header
-  if (!request.authorization_header.has_value()) {
-    return make_unauthorized("Missing Authorization header");
+  auto token = extract_bearer_token(*request.authorization_header);
+  if (!token) {
+    return required ? make_unauthorized("Invalid Authorization header format. Expected: Bearer <token>")
+                    : make_success();
   }
 
-  auto token = extract_bearer_token(request.authorization_header.value());
-  if (!token.has_value()) {
-    return make_unauthorized("Invalid Authorization header format. Expected: Bearer <token>");
-  }
-
-  // Validate token
-  auto validation = auth_manager_->validate_token(token.value());
+  auto validation = auth_manager_->validate_token(*token);
   if (!validation.valid) {
-    return make_unauthorized(validation.error);
+    return required ? make_unauthorized(validation.error) : make_success();
   }
 
-  // Check authorization (RBAC)
-  auto auth_result = auth_manager_->check_authorization(validation.claims->role, request.method, request.path);
-  if (!auth_result.authorized) {
-    return make_forbidden(auth_result.error);
+  auto result = make_success();
+  if (required) {
+    auto authorization = auth_manager_->check_authorization(validation.claims->role, request.method, request.path);
+    if (!authorization.authorized) {
+      result = make_forbidden(authorization.error);
+    }
   }
-
-  return make_success();
+  result.caller = CallerIdentity{std::move(validation.claims->sub), validation.claims->role};
+  return result;
 }
 
 std::optional<std::string> AuthMiddleware::extract_bearer_token(const std::string & auth_header) {
@@ -65,15 +71,18 @@ std::optional<std::string> AuthMiddleware::extract_bearer_token(const std::strin
     return std::nullopt;
   }
 
-  // Check for "Bearer " prefix (case-insensitive for "Bearer")
+  // The scheme name is case-insensitive (RFC 7235).
   const std::string bearer_prefix = "Bearer ";
   if (auth_header.length() < bearer_prefix.length()) {
     return std::nullopt;
   }
-
-  std::string prefix = auth_header.substr(0, bearer_prefix.length());
-  // Case-insensitive comparison for "Bearer "
-  if (prefix != "Bearer " && prefix != "bearer ") {
+  const bool scheme_matches =
+      std::equal(bearer_prefix.begin(), bearer_prefix.end(), auth_header.begin(), [](char expected, char actual) {
+        return expected == ' ' ? actual == ' '
+                               : std::tolower(static_cast<unsigned char>(actual)) ==
+                                     std::tolower(static_cast<unsigned char>(expected));
+      });
+  if (!scheme_matches) {
     return std::nullopt;
   }
 
