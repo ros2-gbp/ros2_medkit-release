@@ -1,5 +1,0 @@
-# Semgrep skips test directories by default; the rules in .semgrep/ are about tests.
-# Keep only build outputs out.
-build/
-install/
-log/
