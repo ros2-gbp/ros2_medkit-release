@@ -30,12 +30,13 @@ The reach of that lock is one NETWORK NAMESPACE, not one machine, and the
 difference matters. Two containers on the same host each get their own
 namespace, so each can bind ``32768 + 47`` and believe it holds domain 47 - yet
 DDS multicast crosses Docker's default bridge, so nodes in those two containers
-do see each other. Domain isolation between containers on a shared bridge is
-therefore not something this scheme provides. Inherited from
-``domain_coordinator`` and true of upstream's ``ament_add_ros_isolated_gtest``
-in the same way, so it is a limit to know about rather than a bug to fix here:
-isolate containers at the network, or give them separate ``ROS_DOMAIN_ID``
-ranges, if they must not meet.
+would see each other, and so would a robot stack on the same LAN that uses the
+domain. The lock cannot reach them, so every test's discovery is kept on its own
+host instead, see ``apply_to_environ``: ``ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST``,
+or ``ROS_LOCALHOST_ONLY=1`` on Humble, and an inherited ``ROS_STATIC_PEERS`` is
+removed. Nothing a test starts needs discovery beyond the host it runs on. A
+remote host that lists this host in its own ``ROS_STATIC_PEERS`` can still reach
+the tests.
 
 Three things here are ours rather than upstream's:
 
@@ -123,12 +124,11 @@ one, since that assumption is exactly the thing the check exists to stop making.
 
 import contextlib
 import errno
+import fcntl
 import os
 import random
 import re
-import shutil
 import socket
-import subprocess
 import sys
 import time
 
@@ -202,6 +202,47 @@ NO_DOMAIN_LABEL = 'no_ros_domain'
 
 #: Where the extra domains of a multi-domain test are published.
 SECONDARY_ENV = 'MEDKIT_SECONDARY_DOMAINS'
+
+#: Where Fast DDS keeps its shared memory on Linux.
+SHM_DIR = '/dev/shm'
+
+#: Every shared-memory sweep takes this lock. It lives in /dev/shm, so it reaches
+#: exactly the processes whose segments a sweep can remove.
+SHM_SWEEP_LOCK = '/dev/shm/medkit_shm_sweep.lock'
+
+#: The lock file of a Fast DDS data segment. 2.x names start fastrtps, 3.x fastdds.
+SEGMENT_LOCK = re.compile(r'^(?:fastrtps|fastdds)_[0-9a-f]{16}_el$')
+
+#: A Fast DDS port file. Its name is the port number, shared by every participant
+#: on the machine that takes that port, on any domain.
+PORT_FILE = re.compile(r'^(?:fastrtps|fastdds)_port[0-9]+$')
+
+#: The first four bytes of a built port file: boost's InitializedSegment.
+PORT_BUILT = 2
+
+#: A port file left unbuilt this long has no live creator. Fast DDS builds one in
+#: well under a second.
+UNBUILT_PORT_AGE_SEC = 10.0
+
+#: Set to 1 for a test that kills a Fast DDS participant and checks that its own
+#: wrapper reclaims the memory. That wrapper holds SHM_SWEEP_LOCK exclusively from
+#: the start of the command to the end of its own sweep.
+SHM_EXCLUSIVE_ENV = 'MEDKIT_TEST_SHM_EXCLUSIVE'
+
+#: Held exclusively by every wrapper whose test binds UDP 5353. It lives in
+#: /dev/shm, so it serializes the tests of one test run, one container per job.
+MDNS_PORT_LOCK = '/dev/shm/medkit_mdns_5353.lock'
+
+#: Set to 1 for a test that binds UDP 5353 (the mDNS port) and needs it to itself.
+#: Its wrapper holds MDNS_PORT_LOCK exclusively from before the command starts to
+#: the end of the command.
+MDNS_EXCLUSIVE_ENV = 'MEDKIT_TEST_MDNS_EXCLUSIVE'
+
+#: CycloneDDS fragment for Humble's localhost-only discovery: room for 121
+#: participants on one domain, above any test's process count.
+CYCLONEDDS_PARTICIPANT_INDEX = (
+    '<Discovery><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex></Discovery>'
+)
 
 _RETRY_INTERVAL = 0.05
 
@@ -610,39 +651,117 @@ def hold_domains(count=1, domains=None, wait_timeout=None, announce=None):
         _release(managers)
 
 
-def reclaim_shared_memory(timeout=60):
-    """Remove Fast DDS shared memory that no live process holds.
+def _reclaim_segment(lock_path):
+    """Remove a data segment and its lock file when no process holds the lock.
 
-    A participant killed by a signal never frees its segments. ``fastdds shm clean``
-    removes a segment only when no process holds its lock file.
-    Returns ``(ports, segments)`` removed, or None when the tool is missing or fails.
+    Fast DDS takes the lock before it creates the segment. A free lock next to an
+    existing segment therefore means its owner is gone. A free lock without a
+    segment may belong to a participant that is creating it, so it stays. The lock
+    is held across the removals and a missing lock file is never created. Returns
+    True when the segment was removed. Raises OSError when a file cannot be
+    checked or removed.
     """
-    tool = shutil.which('fastdds')
-    if tool is None:
-        return None
-    command = [tool, 'shm', 'clean']
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
     try:
         try:
-            completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=timeout, check=False)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        # The name may have been removed and created again between the open and the lock.
+        try:
+            if os.stat(lock_path).st_ino != os.fstat(fd).st_ino:
+                return False
+        except FileNotFoundError:
+            return False
+        try:
+            os.remove(lock_path[:-len('_el')])
+        except FileNotFoundError:
+            return False
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lock_path)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _reclaim_unbuilt_port(path, now):
+    """Remove a port file that has stayed unbuilt for UNBUILT_PORT_AGE_SEC.
+
+    Fast DDS opens a port file and waits, with no timeout, until it has a size
+    and starts with PORT_BUILT. A creator that died or ran out of space first
+    leaves a file on which every later participant that tries this port number
+    hangs in node creation. Fast DDS replaces a port unopened only when a dead
+    owner left its lock file, so a file with a lock file next to it stays. Sweeps
+    take a flock on the file, Fast DDS never does. Returns True when the file was
+    removed. Raises OSError when it cannot be checked or removed.
+    """
+    if os.path.exists(path + '_el') or os.path.exists(path + '_sl'):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        status = os.fstat(fd)
+        if now - status.st_mtime < UNBUILT_PORT_AGE_SEC:
+            return False
+        head = os.pread(fd, 4, 0)
+        if len(head) == 4 and int.from_bytes(head, sys.byteorder) == PORT_BUILT:
+            return False
+        try:
+            if os.stat(path).st_ino != status.st_ino:
+                return False
+            os.remove(path)
+        except FileNotFoundError:
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+def reclaim_shared_memory(shm_dir=SHM_DIR):
+    """Remove the Fast DDS data segments of participants that died, and unbuilt ports.
+
+    A participant killed by a signal never frees its data segments. A port it
+    built stays: Fast DDS replaces a dead owner's port itself, under its port
+    mutex, when it opens that port number again. A port file left unbuilt goes,
+    see _reclaim_unbuilt_port. A file that cannot be removed is skipped, and the
+    first one is named on stderr. Returns (segments, ports) removed, or None
+    when *shm_dir* cannot be listed.
+    """
+    try:
+        names = os.listdir(shm_dir)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        print(f'[medkit-domain] could not list {shm_dir} ({error.strerror}); no shared '
+              'memory was reclaimed', file=sys.stderr, flush=True)
+        return None
+    now = time.time()
+    segments = 0
+    ports = 0
+    failed = None
+    for name in names:
+        path = os.path.join(shm_dir, name)
+        try:
+            if SEGMENT_LOCK.match(name):
+                segments += _reclaim_segment(path)
+            elif PORT_FILE.match(name):
+                ports += _reclaim_unbuilt_port(path, now)
         except OSError as error:
-            # Humble's launcher is a shell script with no "#!" line.
-            if error.errno != errno.ENOEXEC:
-                raise
-            completed = subprocess.run(
-                ['sh'] + command, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        print(f'[medkit-domain] could not run {tool} shm clean: {error}',
-              file=sys.stderr, flush=True)
-        return None
-    if completed.returncode != 0:
-        lines = completed.stderr.strip().splitlines()
-        print(f'[medkit-domain] {tool} shm clean failed (rc={completed.returncode}): '
-              f'{lines[-1] if lines else ""}', file=sys.stderr, flush=True)
-        return None
-    found = re.findall(r'(\d+) zombie (ports|segments) cleaned', completed.stdout)
-    counts = {kind: int(n) for n, kind in found}
-    return counts.get('ports', 0), counts.get('segments', 0)
+            if failed is None:
+                failed = (error.filename or path, error.strerror)
+    if failed is not None:
+        print(f'[medkit-domain] could not reclaim {failed[0]} ({failed[1]}); the sweep '
+              'skipped it', file=sys.stderr, flush=True)
+    return segments, ports
 
 
 def report_reclaimed_shared_memory(reclaimed):
@@ -650,24 +769,160 @@ def report_reclaimed_shared_memory(reclaimed):
 
     Not stdout: a wrapped command's own output ends there, and callers parse it.
     """
-    if reclaimed and any(reclaimed):
-        print(
-            f'[medkit-domain] reclaimed shared memory left by killed participants: '
-            f'{reclaimed[1]} segment(s), {reclaimed[0]} port(s)',
-            file=sys.stderr,
-            flush=True,
-        )
+    if not reclaimed or not any(reclaimed):
+        return
+    segments, ports = reclaimed
+    line = ('[medkit-domain] reclaimed shared memory left by killed participants: '
+            f'{segments} segment(s)')
+    if ports:
+        line += f', {ports} unbuilt port file(s)'
+    print(line, file=sys.stderr, flush=True)
+
+
+def _open_sweep_lock(path):
+    """Open a lock file read-only, creating it readable for every user."""
+    while True:
+        try:
+            return os.open(path, os.O_RDONLY)
+        except FileNotFoundError:
+            pass
+        # O_CREAT only to create: on another user's file in a sticky directory it
+        # fails under fs.protected_regular.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        os.fchmod(fd, 0o644)
+        return fd
+
+
+@contextlib.contextmanager
+def _sweep_lock(operation, waiting):
+    """Hold SHM_SWEEP_LOCK with *operation*, fcntl.LOCK_SH or fcntl.LOCK_EX.
+
+    Prints *waiting* when another process holds the lock first. The kernel drops
+    the lock when this process dies. A lock file that cannot be opened is reported
+    and the body runs without the lock, so no sweep is skipped.
+    """
+    try:
+        fd = _open_sweep_lock(SHM_SWEEP_LOCK)
+    except OSError as error:
+        print(f'[medkit-domain] could not open {SHM_SWEEP_LOCK} ({error.strerror}); '
+              'the shared-memory sweep runs without its lock', file=sys.stderr, flush=True)
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f'[medkit-domain] {waiting}', file=sys.stderr, flush=True)
+            fcntl.flock(fd, operation)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def hold_mdns_port(env=None):
+    """Hold MDNS_PORT_LOCK exclusively across the body when MDNS_EXCLUSIVE_ENV=1.
+
+    Waits for the holder before it. The kernel drops the lock when this process
+    dies. A lock file that cannot be opened is reported and the body runs without
+    the lock. The variable is removed from *env*, so the command does not inherit it.
+    """
+    if env is None:
+        env = os.environ
+    if env.pop(MDNS_EXCLUSIVE_ENV, None) != '1':
+        yield
+        return
+    try:
+        fd = _open_sweep_lock(MDNS_PORT_LOCK)
+    except OSError as error:
+        print(f'[medkit-domain] could not open {MDNS_PORT_LOCK} ({error.strerror}); '
+              'the test runs without the mDNS port lock', file=sys.stderr, flush=True)
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('[medkit-domain] waiting for a test that holds UDP 5353 to end, '
+                  'this test needs the port to itself', file=sys.stderr, flush=True)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def reclaim_shared_memory_after(env=None):
+    """Run the body, then reclaim Fast DDS shared memory and report it.
+
+    An ordinary sweep holds SHM_SWEEP_LOCK shared: sweeps run side by side, and
+    wait while a test holds the lock exclusively. With SHM_EXCLUSIVE_ENV=1 this
+    process holds the lock exclusively across the body and its own sweep, so no
+    other sweep removes what the body leaves. It never asks for the lock twice,
+    so its own sweep cannot wait for itself. The variable is removed from *env*,
+    so the command does not inherit it.
+    """
+    if env is None:
+        env = os.environ
+    if env.pop(SHM_EXCLUSIVE_ENV, None) == '1':
+        waiting = ('waiting for running shared-memory sweeps to end, this test needs the '
+                   'shared memory to itself')
+        with _sweep_lock(fcntl.LOCK_EX, waiting):
+            try:
+                yield
+            finally:
+                report_reclaimed_shared_memory(reclaim_shared_memory())
+        return
+    try:
+        yield
+    finally:
+        waiting = 'a test holds the shared memory to itself, the sweep waits until it ends'
+        with _sweep_lock(fcntl.LOCK_SH, waiting):
+            report_reclaimed_shared_memory(reclaim_shared_memory())
 
 
 def apply_to_environ(domains, env=None):
-    """Publish the held domains the way every test reads them."""
+    """Publish the held domains the way every test reads them.
+
+    Also keeps the test's DDS discovery on this host. The held domain keeps the
+    tests apart from each other, not from other ROS processes on the network: a
+    robot stack in another container on the same bridge, or on the same LAN,
+    that uses the domain would otherwise answer the test's services and see its
+    nodes. Humble reads ROS_LOCALHOST_ONLY; later distros read
+    ROS_AUTOMATIC_DISCOVERY_RANGE and warn about the older variable. An
+    inherited ROS_STATIC_PEERS is removed. A remote host that lists this host in
+    its own ROS_STATIC_PEERS can still reach the tests.
+
+    Sets PYTHONUNBUFFERED=1 too, unless the caller set it, so both runners do.
+    """
     if env is None:
         env = os.environ
     env['ROS_DOMAIN_ID'] = str(domains[0])
+    if env.get('ROS_DISTRO') == 'humble':
+        env['ROS_LOCALHOST_ONLY'] = '1'
+        # lo has no multicast, so CycloneDDS gives each participant an index
+        # and refuses a participant past MaxAutoParticipantIndex (default 9).
+        uri = env.get('CYCLONEDDS_URI', '')
+        if CYCLONEDDS_PARTICIPANT_INDEX not in uri:
+            parts = [uri, CYCLONEDDS_PARTICIPANT_INDEX] if uri else [CYCLONEDDS_PARTICIPANT_INDEX]
+            env['CYCLONEDDS_URI'] = ','.join(parts)
+    else:
+        env['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+        # LOCALHOST still contacts every static peer, so an inherited list would leave the host.
+        env.pop('ROS_STATIC_PEERS', None)
     if len(domains) > 1:
         env[SECONDARY_ENV] = ','.join(str(domain) for domain in domains[1:])
     else:
         env.pop(SECONDARY_ENV, None)
+    # Python buffers stdout to a pipe. ctest ends a test that overruns its
+    # TIMEOUT with SIGKILL, which loses whatever the buffer held, so the log of
+    # a timed-out launch test stopped before its last lines. Every Python
+    # process the test starts inherits this. An explicit setting from the
+    # caller is kept.
+    env.setdefault('PYTHONUNBUFFERED', '1')
     # The count is an instruction to this wrapper, not to anything it starts.
     # Left in place, a test that runs a wrapped command of its own would inherit
     # its parent's request and ask for that many domains again.
