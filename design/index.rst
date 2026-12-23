@@ -58,9 +58,24 @@ store from it:
   of each reporting source through ``plugin_data_readers()``
   (``core/data/data_item_reader.hpp``, the path of ``GET /{entity}/data``: the
   plugin's ``DataProvider``, else its ``x-plc-data`` route) on a thread of its
-  own, keeps the frames up to ``FreezeFrameCaptureConfig::max_faults`` (oldest
-  fault evicted first), and serves them as ``FreezeFrameSource``. The host
-  passes the config, a ``FaultEventSource`` and the ``PluginManager``. A
+  own, keeps the frames up to ``FreezeFrameCaptureConfig::max_faults`` records
+  (the record captured longest ago evicted first), and serves them as
+  ``FreezeFrameSource``. A record is the fault code and its owner: the
+  reporting source of a per_source record, ``*`` for a shared one. A frame set stays after ``fault_cleared``. The next
+  confirmation replaces it, or drops it with a warning when the read gets no
+  values and the occurrence is another one. With an
+  ``EntityFreezeFrameStore`` (``core/faults/entity_freeze_frame_store.hpp``)
+  each capture is written through with the record's occurrence
+  (``occurrence_count`` and ``first_occurred``), and the stored frames load
+  before the first capture. With a lister, no reloaded frame is served before
+  a fault list of every status has succeeded. That list drops a frame of
+  another occurrence of its record, or of a record the list does not hold, and an empty list
+  keeps every frame. A list that could not be read is retried every
+  ``FreezeFrameCaptureConfig::list_retry_interval``, and live confirms are
+  captured in between. With no lister, every frame is kept and served at once.
+  The catch-up then frames each confirmed, unmuted fault that has no frame,
+  while the bound has room. The host passes the config, a
+  ``FaultEventSource`` and the ``PluginManager``. A
   source serves several subscribers, each ``FaultEventSubscription`` ending
   only its own delivery, so the capture and the fault SSE stream can share
   the source the host returns from ``GatewayServices::fault_events()``. The
@@ -90,7 +105,8 @@ store from it:
 * ``make_trigger_host`` (``core/trigger_host.hpp``) builds the trigger store and
   the ``TriggerManager`` from a ``TriggerHostConfig`` (the ``triggers.*``
   names and defaults, plus ``data_poll_interval_ms``), wires the entity lookups
-  to the entity cache and restores persistent triggers. Fault triggers are fed
+  to the entity cache, sets the ``faults`` and ``logs`` scope functions and the
+  ``logs`` restore replay, and restores persistent triggers. Fault triggers are fed
   by a ``TriggerFaultFeed`` that holds one ``FaultEventSubscription`` on a
   ``FaultEventSource``, so it can share the source with the fault SSE stream
   and the freeze-frame capture. A data trigger with a known topic reads
@@ -323,6 +339,7 @@ The following diagram shows the relationships between the main components of the
            + deserialize(): json
            + to_json(): json
            + from_json(): RosMessage_Cpp
+           + validate(): vector<FieldError>
        }
 
        class Area {
@@ -681,6 +698,7 @@ Each entry below is tagged with the static library it compiles into:
    - Serializes JSON to CDR format for publishing via ``serialize()``
    - Deserializes CDR to JSON for subscriptions via ``deserialize()``
    - Converts between deserialized ROS 2 messages and JSON via ``to_json()`` / ``from_json()``
+   - Checks a write against its type with ``validate()`` before converting it. Data that does not fit throws ``InvalidMessageError``; the topic, service and action transports turn it into ``400 invalid-parameter`` with every field in ``parameters.fields``, and nothing is published or sent
    - Provides static ``yaml_to_json()`` utility for YAML to JSON conversion
    - Thread-safe and stateless design
 
@@ -722,20 +740,46 @@ It consists of five main components:
    - Subscribes to ``ResourceChangeNotifier`` for resource change events
    - Evaluates conditions using registered ``ConditionEvaluator`` instances via the ``ConditionRegistry``
    - Uses O(1) dispatch indexing by ``{collection, entity_id}`` for efficient notification matching
-   - Supports entity hierarchy matching (area-level triggers catch descendant changes)
+   - Matches a change to a trigger by the entity's type and id, as everywhere an entity is named: ids are unique per
+     type only, so a change of an Area does not fire the triggers of a Function that shares its id. A change that names
+     no entity type (an update's status, by its update id) is matched by id
+   - Supports entity hierarchy matching (area-level triggers catch descendant changes): the descendants are the Apps
+     under the trigger's entity, so only an App's change matches through the hierarchy
+   - Lists, reads, updates and deletes a trigger only through the route of its own entity, by type and id; resolves a
+     data trigger's topic, and judges a trigger orphaned, against the entity of its type
+   - A collection can route by a scope function on the change value instead of the change's entity id.
+     ``faults`` uses one: the record's owner against the entity's fault sources. ``logs`` uses one: the
+     entry's ``context.node`` against the entity's log sources and its level against the entity's
+     ``severity_filter``, checked at dispatch
+   - A persistent ``logs`` trigger restored before its entity is discovered replays, once, what
+     ``GET /{entity}/logs`` lists when the entity appears, less markers, and skips the live changes for
+     those entries
+   - The marker a firing writes through ``log_settings`` (``LogManager::add_log_entry``) is notified to every
+     subscription but the manager's own, so no trigger fires for it; ``LogManager::get_logs`` reports which
+     listed entries are markers, and the replay leaves them out
+   - The orphan sweep and the replay look the entity up by the trigger's entity type, so a Component
+     that shares an App's id does not stand in for the App
    - Manages pending events for SSE stream pickup with per-trigger mutexes
    - Persists triggers via the ``TriggerStore`` interface
    - Data-trigger ROS subscriptions are routed through ``TopicSubscriptionTransport`` (``Ros2TopicSubscriptionTransport`` adapter wraps ``TriggerTopicSubscriber``)
 
 2. **ResourceChangeNotifier** ``[gateway_core]`` - Async notification hub for resource changes.
 
-   - Producers (FaultManager, DataAccessManager, UpdateManager, OperationManager, LogManager) call ``notify()``
+   - Producers (FaultManager, DataAccessManager, UpdateManager, OperationManager, LogManager) call ``notify()``;
+     ``notify_except()`` skips one subscription
    - Observers (TriggerManager) register callbacks with filters
    - ``notify()`` is non-blocking - pushes to an internal queue processed by a dedicated worker thread
-   - Filters support collection, entity_id, and resource_path matching
+   - A change names its entity by type (``SovdEntityType``) and id; filters support collection, entity type, entity_id,
+     and resource_path matching
+   - ``notify_shared_id()`` sends one change of the entities several types hold under one id (a fault under a bare
+     id): a filter without a type gets it once, as a change of ``UNKNOWN`` that lists the types in
+     ``entity_types``, and a filter of one of those types gets it once, as a change of its type
    - ``unsubscribe(id)`` from another thread returns once that callback is not running, and the callback is never
      called again, so an observer can be destroyed right after it unsubscribes. From inside a notifier callback it
      returns at once, the current invocation continues, and the callback is not called again after it returns.
+   - The queue holds 10000 changes and drops the oldest past that
+   - A ``logs`` change names the one app whose log scope holds the logger, or no entity; the logger name is
+     ``context.node`` in the value
    - **Teardown contract:** producers hold a non-owning ``ResourceChangeNotifier *``, so every producer must be
      quiesced before the notifier is destroyed. ``notify()``'s internal drain guard only protects calls that are
      already in progress - it cannot help a call that starts after the object is freed. Most producers notify from

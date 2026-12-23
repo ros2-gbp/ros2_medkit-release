@@ -19,6 +19,8 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
+#include "ros2_medkit_gateway/core/models/entity_types.hpp"
+
 namespace ros2_medkit_gateway {
 
 using json = nlohmann::json;
@@ -34,6 +36,7 @@ enum class CallOutcome : uint8_t {
   kTimeout,             ///< No answer inside the budget - the work may still be running.
   kServiceUnavailable,  ///< The endpoint is not discoverable on the graph.
   kTransportError,      ///< Null response, unknown type, serialization failure, exception.
+  kInvalidRequest,      ///< The request does not fit its type; nothing was sent (see field_errors).
 };
 
 /// Result of a synchronous service call.
@@ -45,6 +48,8 @@ struct ServiceCallResult {
   /// defensive default `ActionCancelResult::outcome` carries.
   CallOutcome outcome = CallOutcome::kTransportError;
   std::string error_message;
+  /// With kInvalidRequest: [{"field": "<path>", "message": "<what does not fit>"}].
+  json field_errors = json::array();
 };
 
 /// Action goal status (matches ROS 2 action_msgs/msg/GoalStatus enum values
@@ -70,6 +75,8 @@ struct ActionSendGoalResult {
   /// Meaningful only when `success` is false; see CallOutcome.
   CallOutcome outcome = CallOutcome::kTransportError;
   std::string error_message;
+  /// With kInvalidRequest: [{"field": "<path>", "message": "<what does not fit>"}].
+  json field_errors = json::array();
 };
 
 /// Outcome of a CancelGoal round-trip (issue #576). Distinguishes "the
@@ -113,10 +120,42 @@ struct ActionGoalInfo {
   std::string action_path;  ///< e.g., /powertrain/engine/long_calibration
   std::string action_type;  ///< e.g., example_interfaces/action/Fibonacci
   std::string entity_id;    ///< SOVD entity ID (e.g., engine) for trigger notifications
+  /// The type of the entity the goal was started through. An Area and a
+  /// Function may share an id, so the goal is the entity's only when type and
+  /// id both match; a goal tracked without one (UNKNOWN) belongs to no route.
+  SovdEntityType entity_type{SovdEntityType::UNKNOWN};
+  /// The member of that entity which owns the goal's operation, when the
+  /// entity is a grouping one (an Area, a Function, a Component with Apps):
+  /// the member a qualified operation id names. Recorded when the goal is
+  /// sent, because the grouping stops listing the operation once its server
+  /// has gone, and the goal's qualified Location still has to answer.
+  std::string owner_id;
   ActionGoalStatus status;
   json last_feedback;
   std::chrono::system_clock::time_point created_at;
   std::chrono::system_clock::time_point last_update;
+};
+
+/// A goal whose start a grouping entity forwarded to a member another gateway
+/// owns. That gateway tracks the goal; this record names the member, so a bare
+/// operation id through the grouping still reaches the goal once the grouping
+/// stops listing the operation.
+struct ForwardedGoalInfo {
+  std::string goal_id;
+  /// The grouping the goal was started through, by type and id.
+  SovdEntityType entity_type{SovdEntityType::UNKNOWN};
+  std::string entity_id;
+  std::string member_id;  ///< The member the start was forwarded to.
+  /// The type of that member: an App and a Component may share an id.
+  SovdEntityType member_type{SovdEntityType::UNKNOWN};
+  std::string operation_name;  ///< Short name of the operation.
+  std::string action_path;     ///< ROS path of the action; empty when the start named none.
+  /// Where the member is served on its peer: the peer's name, `apps` or
+  /// `components`, and the member's id there. A runtime peer's App leaves this
+  /// gateway's cache with its node, and its goal is still on that peer.
+  std::string peer_name;
+  std::string peer_collection;
+  std::string peer_member_id;
 };
 
 }  // namespace ros2_medkit_gateway
