@@ -51,8 +51,8 @@ gateway launched past all three ceilings serves ``/health`` correctly and warns
 for each parameter, at **1299 threads and 1486 MB RSS**. Paying that (on a
 runner already hosting the three other gateways, and again under a sanitizer)
 buys the same four-line compare-and-warn that the floor case already drives,
-that the in-range case pins the guard of, and that the other 15 parameters
-already drive in the ceiling direction.
+that the in-range case pins the guard of, and that every other parameter in
+the table already drives in the ceiling direction.
 
 Be precise about what that costs, because it is more than a log line: for those
 three, and only those three, the CEILING CONSTANT ITSELF is unpinned. Widening
@@ -60,7 +60,7 @@ three, and only those three, the CEILING CONSTANT ITSELF is unpinned. Widening
 from 256 to 4096, leaves every test in this file green while the config docs go
 on advertising the old range. The floor row still warns and the in-range value
 is still silent under either bound. The table comment below says a range that
-moves in code without moving here gets caught - that holds for the 15 rows with
+moves in code without moving here gets caught - that holds for every row with
 a ceiling value, not for these three.
 """
 
@@ -112,18 +112,26 @@ CLAMPED_PARAMS = [
     ('data_provider.idle_safety_net_sec', 0, 86400, -1, 172800),
     ('data_provider.idle_sweep_tick_sec', 0, 3600, -1, 7200),
     # aggregation.* - gateway_node.cpp, only read when aggregation is enabled.
-    # The three budgets share one range; the "above" value is past INT_MAX on
-    # purpose, because they are read as int64 and narrowed only after the
-    # clamp - narrowing first would wrap 4294967296 back to 0 and let a value
-    # far outside the range pass as if it were inside it.
+    # The budgets and both deadlines share one range; the "above" value
+    # is past INT_MAX on purpose, because they are read as int64 and narrowed
+    # only after the clamp - narrowing first would wrap 4294967296 back to 0
+    # and let a value far outside the range pass as if it were inside it.
     ('aggregation.max_discovered_peers', 1, 1000, 0, 2000),
     ('aggregation.timeout_ms', 100, 600000, 0, 4294967296),
     ('aggregation.forward_timeout_ms', 100, 600000, 0, 4294967296),
     ('aggregation.write_timeout_ms', 100, 600000, -1, 4294967296),
+    ('aggregation.request_deadline_ms', 100, 600000, 0, 4294967296),
+    ('aggregation.fetch_deadline_ms', 100, 600000, 0, 4294967296),
+    # Its own range: 0 leaves the fixed fetch deadline.
+    ('aggregation.fetch_deadline_per_entity_ms', 0, 1000, -1, 4294967296),
+    ('aggregation.discovered_peer_expiry_ms', 1000, 86400000, 999, 4294967296),
     # fault_triggers.* - gateway_node.cpp, only read once a plugin is loaded.
     # The ceiling is INT_MAX because the value is narrowed to int for the timer;
     # it is a type boundary, not a tuning choice.
     ('fault_triggers.poll_interval_ms', 50, 2147483647, 0, 4294967296),
+    # triggers.* - gateway_node.cpp, read when triggers are enabled (default).
+    ('triggers.topic_retry_interval_ms', 100, 60000, 50, 120000),
+    ('triggers.topic_resolve_timeout_sec', 1, 3600, 0, 7200),
 ]
 
 # In-range values, one per clamped parameter. A gateway launched with these must
@@ -155,7 +163,13 @@ IN_RANGE_PARAMS = {
     'aggregation.timeout_ms': 2000,
     'aggregation.forward_timeout_ms': 15000,
     'aggregation.write_timeout_ms': 5000,
+    'aggregation.request_deadline_ms': 30000,
+    'aggregation.fetch_deadline_ms': 10000,
+    'aggregation.fetch_deadline_per_entity_ms': 5,
+    'aggregation.discovered_peer_expiry_ms': 240000,
     'fault_triggers.poll_interval_ms': 1000,
+    'triggers.topic_retry_interval_ms': 5000,
+    'triggers.topic_resolve_timeout_sec': 60,
 }
 
 # Parameters whose out-of-range value is REFUSED and replaced by the documented
@@ -169,7 +183,8 @@ IN_RANGE_PARAMS = {
 # band and was accepted in silence: port 4294976296 narrows to 9000.
 REJECTED_PARAMS = [
     ('server.port', 4294976296,
-     'Invalid port 4294976296. Must be between 1024-65535. Using default 8080.'),
+     'Invalid port 4294976296. Must be 0 (any free port) or between 1024-65535. '
+     'Using default 8080.'),
     ('refresh_interval_ms', 4294967396,
      'Invalid backstop refresh interval 4294967396ms'),
     ('sse.max_duration_sec', 4294967300,
