@@ -18,6 +18,7 @@
 #include <chrono>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
+#include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_models.hpp"
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
 #include "ros2_medkit_gateway/core/discovery/discovery_enums.hpp"
@@ -60,12 +61,42 @@ ErrorInfo make_internal_error(const char * where, const std::exception & e) {
 
 }  // namespace
 
+namespace {
+
+/// True when the answer is cut to liveness: the route is in `auth.public_routes` and the caller
+/// presented no token this gateway accepts. Reads under `require_auth_for: write` are open without
+/// being listed, so they keep the full body. With authentication on and no manager the
+/// answer is cut.
+bool serves_reduced_body(const HandlerContext & ctx, const http::TypedRequest & req) {
+  if (!ctx.auth_config().enabled) {
+    return false;
+  }
+  auto * manager = ctx.auth_manager();
+  if (manager == nullptr) {
+    return true;
+  }
+  return req.caller() == nullptr && (manager->is_public_route("GET", req.path()) ||
+                                     (req.method() == "HEAD" && manager->is_public_route(req.method(), req.path())));
+}
+
+}  // namespace
+
 http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & req) {
-  (void)req;  // Unused parameter
   try {
     dto::Health response;
     response.status = "healthy";
     response.timestamp = std::chrono::system_clock::now().time_since_epoch().count();
+
+    // Returned before any section is built, so a section added later stays out of the reduced body.
+    if (serves_reduced_body(ctx_, req)) {
+      response.x_medkit_reduced = true;
+      return response;
+    }
+
+    if (request_audit_) {
+      const auto stats = request_audit_->stats();
+      response.x_medkit_audit = dto::HealthAudit{stats.dropped, stats.healthy};
+    }
 
     // Operator-actionable warnings the gateway flags without taking itself
     // offline. Collected across every subsystem that can produce one, so the
@@ -79,6 +110,9 @@ http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & 
       dto::HealthDiscovery discovery;
       discovery.mode = discovery_mode_to_string(dm->get_mode());
       discovery.strategy = dm->get_strategy_name();
+      const auto refresh = dm->get_refresh_status();
+      discovery.refresh.passes = static_cast<int64_t>(refresh.passes);
+      discovery.refresh.pending = refresh.pending;
 
       auto report = dm->get_merge_report();
       if (report) {
@@ -120,13 +154,15 @@ http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & 
           // do, the App id is derived from the bare node name and only becomes
           // namespace-qualified when some other node collides with it
           // (ros2_runtime_introspection.cpp), so it can change between two
-          // polls while the FQN cannot. One thing is taken out of it while
-          // discovery.runtime.filter_internal_nodes is on (runtime_linker.cpp):
-          // the gateway's own in-process helper nodes, which the app filter
-          // then removes, so naming them here would be an instruction to
-          // declare something that can never become an App. With the filter off
-          // they are served as Apps and appear here like any other undeclared
-          // node.
+          // polls while the FQN cannot. Two things are taken out of it
+          // (runtime_linker.cpp): the gateway's own node, whatever
+          // discovery.runtime.filter_internal_nodes says, and while that filter
+          // is on, the gateway's in-process helper nodes and the nodes named
+          // /_param_client_node, /_graph_watchdog_param_client and
+          // /_param_beacon_node, which the app filter then removes, so naming
+          // them here would be an instruction to declare something that can
+          // never become an App. With the filter off the helper nodes are
+          // served as Apps and appear here like any other undeclared node.
           warning.ros_node_fqns = linking->orphan_nodes;
           warnings.push_back(std::move(warning));
         }
@@ -273,6 +309,9 @@ http::Result<dto::RootOverview> HealthHandlers::get_root(const http::TypedReques
     // and it is the only endpoint `docs.enabled` now hides from this list. The
     // `/docs` routes stay listed when the capability is off, because they stay
     // mounted and answer 501: this list says what is mounted, not what is on.
+    // A resource the gateway does not serve at all is the exception:
+    // its routes are mounted only to answer 404, and `to_endpoint_list`
+    // leaves them out.
     if (docs_enabled_) {
       endpoints.push_back("GET " + std::string(API_BASE_PATH) + "/swagger-ui");
     }
@@ -283,27 +322,29 @@ http::Result<dto::RootOverview> HealthHandlers::get_root(const http::TypedReques
 
     dto::RootCapabilities capabilities;
     capabilities.discovery = true;
-    capabilities.data_access = true;
-    capabilities.operations = true;
-    capabilities.async_actions = true;
-    capabilities.configurations = true;
-    capabilities.faults = true;
-    capabilities.logs = true;
+    // The same set the routes, entity capabilities and documents read, so a flag is true exactly when the resource is
+    // served.
+    const auto & switches = ctx_.resource_switches();
+    capabilities.data_access = switches.on("data");
+    capabilities.operations = switches.on("operations");
+    capabilities.async_actions = switches.on("operations");
+    capabilities.configurations = switches.on("configurations");
+    capabilities.faults = switches.on("faults");
+    capabilities.logs = switches.on("logs");
     const auto * fault_mgr = ctx_.services().fault_manager();
     const auto * transports = ctx_.services().transport_registry();
     const auto * samplers = ctx_.services().sampler_registry();
-    capabilities.bulk_data =
-        ctx_.services().bulk_data_store() != nullptr || (fault_mgr != nullptr && fault_mgr->serves_rosbags());
-    capabilities.cyclic_subscriptions = ctx_.services().subscription_manager() != nullptr && transports != nullptr &&
-                                        !transports->empty() && samplers != nullptr &&
-                                        !samplers->collection_names().empty();
-    capabilities.locking = ctx_.services().lock_manager() != nullptr;
-    capabilities.triggers = ctx_.services().trigger_manager() != nullptr;
-    capabilities.updates = ctx_.services().update_manager() != nullptr;
+    capabilities.bulk_data = switches.on("bulk-data") && (ctx_.services().bulk_data_store() != nullptr ||
+                                                          (fault_mgr != nullptr && fault_mgr->serves_rosbags()));
+    capabilities.cyclic_subscriptions =
+        switches.on("cyclic-subscriptions") && ctx_.services().subscription_manager() != nullptr &&
+        transports != nullptr && !transports->empty() && samplers != nullptr && !samplers->collection_names().empty();
+    capabilities.locking = switches.on("locks");
+    capabilities.triggers = switches.on("triggers");
+    capabilities.updates = switches.on("updates");
     capabilities.authentication = auth_config.enabled;
     capabilities.tls = tls_config.enabled;
-    capabilities.scripts =
-        ctx_.services().script_manager() != nullptr && ctx_.services().script_manager()->has_backend();
+    capabilities.scripts = switches.on("scripts");
     capabilities.aggregation = ctx_.aggregation_manager() != nullptr;
     capabilities.vendor_extensions =
         ctx_.services().plugin_manager() && ctx_.services().plugin_manager()->has_plugins();
