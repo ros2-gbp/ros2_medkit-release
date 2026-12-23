@@ -27,6 +27,7 @@ between a request and a null dereference.
 """
 
 import json
+import re
 import threading
 import time
 import unittest
@@ -43,7 +44,6 @@ from ros2_medkit_test_utils.constants import (
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_test_launch
 
-HTTP_METHODS = {'get', 'post', 'put', 'delete', 'patch', 'head', 'options'}
 
 PORT_TRIGGERS_OFF = get_test_port(1)
 
@@ -324,6 +324,113 @@ class TestTriggersData(GatewayTestCase):
         for event in received_events:
             self.assertIn('timestamp', event, 'EventEnvelope must have timestamp')
             self.assertIn('payload', event, 'EventEnvelope must have payload')
+
+    def _read_stream_lines(self, events_url, headers, want_data_lines):
+        """Read the stream's lines until want_data_lines `data:` lines arrived."""
+        with requests.get(events_url, headers=headers, stream=True,
+                          timeout=20) as resp:
+            self.assertEqual(resp.status_code, 200)
+            return self._read_lines(resp.iter_lines(decode_unicode=True), want_data_lines)
+
+    @staticmethod
+    def _read_lines(line_iter, want_data_lines):
+        """Take lines until want_data_lines `data:` lines arrived."""
+        lines = []
+        data_lines = 0
+        for line in line_iter:
+            lines.append(line)
+            if line.startswith('data: '):
+                data_lines += 1
+                if data_lines >= want_data_lines:
+                    break
+        return lines
+
+    @staticmethod
+    def _event_ids(lines):
+        """Ids of the stream's events: `id:` lines followed by a `data:` line."""
+        return [int(line[4:]) for line, nxt in zip(lines, lines[1:])
+                if line.startswith('id: ') and nxt.startswith('data: ')]
+
+    def _events_url(self, trig):
+        return f'{self.BASE_URL}{trig["event_source"].removeprefix(API_BASE_PATH)}'
+
+    def test_11b_sse_stream_ids_resume_and_report_lost_events(self):
+        """Stream ids carry across connections; a lost cursor is reported.
+
+        With no Last-Event-ID the stream opens with an id-only block, so a
+        client has a cursor before any event. A Last-Event-ID the trigger
+        still holds the events after resumes right after it. Any other id
+        gets an `x-medkit-events-lost` error frame first: here one above the
+        newest; after a restart, any id of the earlier run (each trigger
+        draws a new random start, see test_trigger_manager).
+        """
+        trig = self._create_trigger(multishot=True, lifetime=60)
+        self.addCleanup(self._delete_trigger, trig['id'])
+        events_url = self._events_url(trig)
+
+        lines = self._read_stream_lines(events_url, {}, 1)
+        self.assertRegex(lines[0], r'^id: \d+$', lines)
+        self.assertEqual(lines[1], '', f'the id block must carry no data: {lines}')
+        event_ids = self._event_ids(lines)
+        self.assertEqual(event_ids, [int(lines[0][4:]) + 1], lines)
+
+        resumed = self._read_stream_lines(
+            events_url, {'Last-Event-ID': str(event_ids[-1])}, 2)
+        self.assertEqual(
+            self._event_ids(resumed), [event_ids[-1] + 1, event_ids[-1] + 2], resumed)
+
+        lost = self._read_stream_lines(
+            events_url, {'Last-Event-ID': str(event_ids[-1] + 1000)}, 2)
+        frames = [json.loads(line[6:]) for line in lost if line.startswith('data: ')]
+        self.assertNotIn('payload', frames[0], lost)
+        self.assertEqual(frames[0]['error']['error_code'], 'vendor-error', lost)
+        self.assertEqual(frames[0]['error']['vendor_code'], 'x-medkit-events-lost', lost)
+        self.assertIn('Last-Event-ID', frames[0]['error']['message'], lost)
+        self.assertIn('payload', frames[1], lost)
+
+    def test_11c_two_clients_on_one_trigger_both_get_every_event(self):
+        """Two open streams of one trigger each get every event.
+
+        Both start at the same cursor (the second sends the first's opening
+        id as Last-Event-ID), stay open together, and must see the same
+        consecutive ids with no lost frame.
+        """
+        trig = self._create_trigger(multishot=True, lifetime=60)
+        self.addCleanup(self._delete_trigger, trig['id'])
+        events_url = self._events_url(trig)
+
+        with requests.get(events_url, stream=True, timeout=20) as first:
+            self.assertEqual(first.status_code, 200)
+            first_lines = first.iter_lines(decode_unicode=True)
+            opening = next(first_lines)
+            self.assertRegex(opening, r'^id: \d+$')
+            cursor = int(opening[4:])
+            with requests.get(events_url, headers={'Last-Event-ID': str(cursor)},
+                              stream=True, timeout=20) as second:
+                self.assertEqual(second.status_code, 200)
+                got_second = self._read_lines(second.iter_lines(decode_unicode=True), 3)
+                got_first = [opening] + self._read_lines(first_lines, 3)
+        want = [cursor + 1, cursor + 2, cursor + 3]
+        self.assertEqual(self._event_ids(got_first), want, got_first)
+        self.assertEqual(self._event_ids(got_second), want, got_second)
+
+    def test_11d_client_that_reconnects_at_once_gets_the_events_that_follow(self):
+        """A client that closes and reconnects at once misses nothing.
+
+        The closed stream frees its SSE slot and takes no event from the
+        new one. Three reconnects in a row: more than the two SSE slots the
+        closed streams would hold if they waited for their keepalive.
+        """
+        trig = self._create_trigger(multishot=True, lifetime=60)
+        self.addCleanup(self._delete_trigger, trig['id'])
+        events_url = self._events_url(trig)
+
+        lines = self._read_stream_lines(events_url, {}, 1)
+        last = self._event_ids(lines)[-1]
+        for _ in range(3):
+            lines = self._read_stream_lines(events_url, {'Last-Event-ID': str(last)}, 1)
+            self.assertEqual(self._event_ids(lines), [last + 1], lines)
+            last += 1
 
     # @verifies REQ_INTEROP_032
     # @verifies REQ_INTEROP_097
@@ -697,33 +804,36 @@ class TestTriggersData(GatewayTestCase):
 class TestTriggersDisabled(GatewayTestCase):
     """Trigger routes on a gateway launched with ``triggers.enabled: false``.
 
-    With the trigger manager absent the handlers are never constructed, so the
-    registration gate is the only thing between a request and a null
-    dereference. Every assertion here therefore does double duty: it checks the
-    501 wire shape and it proves the gate actually fires.
+    With the trigger manager absent triggers are not supported:
+    every trigger route answers 404 ``x-medkit-resource-not-supported`` before
+    any handler runs, and nothing describes them. The handlers are never
+    constructed, so every assertion also proves the route never reaches one.
     """
 
     BASE_URL = f'http://127.0.0.1:{PORT_TRIGGERS_OFF}{API_BASE_PATH}'
-    MIN_EXPECTED_APPS = 0
+    # The entity is read in test_08, so wait until this gateway has found it.
+    MIN_EXPECTED_APPS = 1
+    REQUIRED_APPS = {'temp_sensor'}
 
     APP = 'temp_sensor'
 
-    def assert_not_available(self, resp):
-        """Every gated trigger route answers the same SOVD GenericError."""
-        self.assertEqual(resp.status_code, 501, resp.text)
+    def assert_not_supported(self, resp):
+        """Every trigger route answers the same not-supported error."""
+        self.assertEqual(resp.status_code, 404, resp.text)
         body = resp.json()
-        self.assertEqual(body['error_code'], 'not-implemented')
-        self.assertEqual(body['message'], 'Triggers not available')
+        self.assertEqual(body['error_code'], 'vendor-error', body)
+        self.assertEqual(body['vendor_code'], 'x-medkit-resource-not-supported', body)
+        self.assertEqual(body['parameters']['resource'], 'triggers', body)
 
-    def test_01_list_triggers_returns_501(self):
-        """GET /apps/{id}/triggers is gated off."""
-        self.assert_not_available(
+    def test_01_list_triggers_not_supported(self):
+        """GET /apps/{id}/triggers answers 404."""
+        self.assert_not_supported(
             requests.get(f'{self.BASE_URL}/apps/{self.APP}/triggers', timeout=5)
         )
 
-    def test_02_create_trigger_returns_501(self):
-        """POST /apps/{id}/triggers is gated off."""
-        self.assert_not_available(
+    def test_02_create_trigger_not_supported(self):
+        """POST /apps/{id}/triggers answers 404."""
+        self.assert_not_supported(
             requests.post(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers',
                 json={
@@ -735,21 +845,17 @@ class TestTriggersDisabled(GatewayTestCase):
             )
         )
 
-    def test_03_get_trigger_returns_501(self):
-        """GET /apps/{id}/triggers/{trigger_id} is gated off."""
-        self.assert_not_available(
+    def test_03_get_trigger_not_supported(self):
+        """GET /apps/{id}/triggers/{trigger_id} answers 404."""
+        self.assert_not_supported(
             requests.get(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost', timeout=5
             )
         )
 
-    def test_04_update_trigger_returns_501(self):
-        """PUT /apps/{id}/triggers/{trigger_id} is gated off.
-
-        The body has to be valid, because the gate runs after body parsing -
-        an invalid one would be answered with 400 before the gate is reached.
-        """
-        self.assert_not_available(
+    def test_04_update_trigger_not_supported(self):
+        """PUT /apps/{id}/triggers/{trigger_id} answers 404."""
+        self.assert_not_supported(
             requests.put(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost',
                 json={'lifetime': 60},
@@ -757,58 +863,51 @@ class TestTriggersDisabled(GatewayTestCase):
             )
         )
 
-    def test_05_delete_trigger_returns_501(self):
-        """DELETE /apps/{id}/triggers/{trigger_id} is gated off."""
-        self.assert_not_available(
+    def test_05_delete_trigger_not_supported(self):
+        """DELETE /apps/{id}/triggers/{trigger_id} answers 404."""
+        self.assert_not_supported(
             requests.delete(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost', timeout=5
             )
         )
 
-    def test_06_trigger_events_stream_returns_501(self):
-        """GET /apps/{id}/triggers/{trigger_id}/events (SSE) is gated off.
+    def test_06_trigger_events_stream_not_supported(self):
+        """GET /apps/{id}/triggers/{trigger_id}/events (SSE) answers 404.
 
-        The SSE escape hatch has its own wrapper, so the gate has to be wired
-        there separately from the typed CRUD wrappers.
+        The SSE escape hatch has its own wrapper; turning the route off
+        replaces the handler, so it is covered the same way.
         """
-        self.assert_not_available(
+        self.assert_not_supported(
             requests.get(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost/events',
                 timeout=5,
             )
         )
 
-    def test_07_malformed_json_returns_400_not_501(self):
-        """A malformed body outranks the feature gate.
-
-        The gate runs inside the typed wrapper, after body parsing. Trigger
-        POST goes through a different wrapper than the update routes
-        (``wrap_with_body`` rather than ``wrap_with_body_attachments``), so
-        the ordering is worth proving on both.
-        """
+    def test_07_malformed_json_still_not_supported(self):
+        """The body of a request for a resource the gateway lacks is not read."""
         resp = requests.post(
             f'{self.BASE_URL}/apps/{self.APP}/triggers',
             data='not{valid json',
             headers={'Content-Type': 'application/json'},
             timeout=5,
         )
-        self.assertEqual(resp.status_code, 400, resp.text)
-        self.assertEqual(resp.json()['error_code'], 'invalid-request')
+        self.assert_not_supported(resp)
 
     # @verifies REQ_INTEROP_002
-    def test_08_spec_declares_the_gated_status(self):
-        """Every documented trigger operation declares the 501 the gate returns."""
+    def test_08_triggers_not_described(self):
+        """No trigger path in the document or the root list; no link or flag."""
+        def is_trigger_path(path):
+            return re.search(r'/triggers(/|$)', path) is not None
+
         spec = self.get_json('/docs')
-        checked = 0
-        for path, item in spec['paths'].items():
-            if '/triggers' not in path:
-                continue
-            for method, op in item.items():
-                if method not in HTTP_METHODS:
-                    continue
-                checked += 1
-                self.assertIn('501', op['responses'], f'{method.upper()} {path}')
-        self.assertGreater(checked, 0, 'No trigger operations in the document')
+        self.assertEqual([p for p in spec['paths'] if is_trigger_path(p)], [])
+        root = self.get_json('/')
+        self.assertEqual([e for e in root['endpoints'] if is_trigger_path(e)], [])
+        self.assertFalse(root['capabilities']['triggers'])
+        detail = self.get_json(f'/apps/{self.APP}')
+        self.assertNotIn('triggers', [c['name'] for c in detail['capabilities']])
+        self.assertNotIn('triggers', detail)
 
 
 @launch_testing.post_shutdown_test()
