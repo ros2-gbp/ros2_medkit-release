@@ -1,201 +1,213 @@
-<!-- The logo, header and diagram live in the selfpatch/.github repository (profile/design/ros2_medkit.html), so this repository carries no image binaries. Change them there, and keep each image's alt text here in step with its words. -->
+# ros2_medkit_msgs
 
-<a href="https://selfpatch.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/logo-dark.png"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/logo-light.png" alt="selfpatch.ai" height="30"></picture></a>
+ROS 2 message and service definitions for the ros2_medkit fault management system.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/header-dark.png"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/header-light.png" alt="ros2_medkit: see what broke on any ROS 2 robot, from one REST API." width="100%"></picture>
+## Overview
 
-[![CI](https://github.com/selfpatch/ros2_medkit/actions/workflows/ci.yml/badge.svg)](https://github.com/selfpatch/ros2_medkit/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/selfpatch/ros2_medkit/branch/main/graph/badge.svg)](https://codecov.io/gh/selfpatch/ros2_medkit)
-[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://selfpatch.github.io/ros2_medkit/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![ROS 2 Jazzy | Humble | Lyrical](https://img.shields.io/badge/ROS%202-Jazzy%20%7C%20Humble%20%7C%20Lyrical-blue)](https://docs.ros.org/en/jazzy/)
-[![Discord](https://img.shields.io/badge/Discord-Join%20Us-7289DA?logo=discord&logoColor=white)](https://discord.gg/6CXPMApAyq)
+This package provides the interface definitions used by the fault management components:
 
-ros2_medkit gives your ROS 2 robot a diagnostics REST API. It finds every node, topic, service and
-action by itself, and turns failures - error logs, failed actions, `/diagnostics` - into clear
-faults: what broke, where, how bad, with a snapshot and a rosbag of the moment it happened.
-No changes to your code.
+- **FaultManager** (`ros2_medkit_fault_manager`) - Central fault aggregation and lifecycle management
+- **FaultReporter** (`ros2_medkit_fault_reporter`) - Client library for fault reporting
+- **Gateway** (`ros2_medkit_gateway`) - REST API endpoints for fault access
 
-<a name="run-it-in-5-minutes"></a>
+## Messages
 
-## Quick start
+### Fault.msg
 
-1. Get [Docker](https://docs.docker.com/get-started/get-docker/), if you don't have it yet.
+Core fault data model representing one fault record with AUTOSAR DEM-style debounce filtering.
 
-2. While your robot is running, start ros2_medkit on its computer:
+A record is identified by the pair (`fault_code`, owner). A code listed with `per_source: true`
+in `fault_thresholds.yaml` has one record per reporting source, owned by the `source_id` of the
+`ReportFault` call. Every other code has one record shared by all its sources, owned by the
+reserved id `*`, which `ReportFault` refuses as a `source_id`. Each record has its own status,
+debounce counter, `occurrence_count`, severity and timestamps, and is cleared on its own. The
+services that act on a single record (`ClearFault`, `GetFault`, `GetSnapshots`, `GetRosbag`) carry
+a `source_id` request field. It names the owner (`*` for a shared record). A reporting source that
+owns no record reaches the record it reports into, and so does a source whose own record is CLEARED
+while the code now sends its reports to another record. An empty `source_id` is unscoped: it means
+the one record of the `fault_code` that is not CLEARED. With several active records, a code
+configured shared means its shared record only while that record is active; otherwise the call
+fails as ambiguous, and an old per-source record left from before a switch to shared is reached with
+its `source_id`. With none active, a shared code means its shared record and a code with one record
+means that one.
 
-   ```bash
-   docker run --rm --network host --ipc host \
-     -e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" \
-     -e RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}" \
-     ghcr.io/selfpatch/ros2_medkit-jazzy:latest \
-     ros2 launch ros2_medkit_gateway bringup.launch.py
-   ```
+| Field | Type | Description |
+|-------|------|-------------|
+| `fault_code` | string | Global fault identifier (e.g., "MOTOR_OVERHEAT") |
+| `severity` | uint8 | Severity level (use SEVERITY_* constants) |
+| `description` | string | Human-readable description |
+| `first_occurred` | builtin_interfaces/Time | When the current occurrence started; reset when a FAILED event reactivates a CLEARED fault, so it moves with `occurrence_count` |
+| `last_occurred` | builtin_interfaces/Time | When fault last occurred (FAILED events only) |
+| `last_passed` | builtin_interfaces/Time | When fault last reported PASSED (zero = never) |
+| `occurrence_count` | uint32 | Times this fault has occurred, counted on edges (first FAILED, then each FAILED that arrives while CLEARED). Repeats within one occurrence do not increment it |
+| `status` | string | Current status (see STATUS_* constants) |
+| `reporting_sources` | string[] | Every source that reported this record: one for a per-source record, all of them for a shared one |
+| `owner` | string | Owner of the record: the reporting source of a per-source record, `*` for a shared one |
 
-   On Humble or Lyrical, change `jazzy` to `humble` or `lyrical`.
+**Severity Levels:**
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `SEVERITY_INFO` | 0 | Informational, no action required |
+| `SEVERITY_WARN` | 1 | May require attention, no impact on functionality |
+| `SEVERITY_ERROR` | 2 | Impacts functionality, requires intervention |
+| `SEVERITY_CRITICAL` | 3 | Severe, may compromise safety or system operation. Bypasses debounce. |
 
-3. See what it found:
+**Status Constants:**
+| Constant | Description |
+|----------|-------------|
+| `STATUS_PREFAILED` | Debounce counter < 0 but above confirmation threshold |
+| `STATUS_PREPASSED` | Debounce counter > 0 but below healing threshold |
+| `STATUS_CONFIRMED` | Fault confirmed (counter <= threshold, e.g., -3) |
+| `STATUS_HEALED` | Fault healed by PASSED events (if healing enabled) |
+| `STATUS_CLEARED` | Fault manually cleared via ClearFault service |
 
-   ```bash
-   curl localhost:8080/api/v1/apps     # every node on your robot
-   curl localhost:8080/api/v1/faults   # everything that has failed
-   ```
+**Status Lifecycle (Debounce Model):**
+```
+PREFAILED ←→ PREPASSED → HEALED (retained)
+    ↓
+CONFIRMED → CLEARED (manual)
+```
+- FAILED events decrement counter (towards confirmation)
+- PASSED events increment counter (towards healing)
+- CRITICAL severity bypasses debounce and confirms immediately
 
-   Or browse the whole API at [localhost:8080/api/v1/docs](http://localhost:8080/api/v1/docs).
+### FaultEvent.msg
 
-> [!TIP]
-> That's it. ros2_medkit is now watching your robot, and every new failure shows up as a fault.
+Real-time fault event notification for SSE streaming (published on `/fault_manager/events`).
 
-**See it in the browser.** Connect the robot to the [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit)
-to see its faults, replay the rosbag around each one and find the cause, without SSH or a VPN.
+| Field | Type | Description |
+|-------|------|-------------|
+| `event_type` | string | Event type (see constants below) |
+| `fault` | Fault | The fault data (state after event) |
+| `timestamp` | builtin_interfaces/Time | When the event occurred |
+| `auto_cleared_codes` | string[] | Symptom codes auto-cleared with the root cause (correlation) |
 
-**No robot at hand?** The sensor demo runs on any laptop and lets you break things on purpose
-(it needs `curl` and `jq`):
+**Event Types:**
+| Constant | Trigger |
+|----------|---------|
+| `EVENT_CONFIRMED` | Fault transitions PREFAILED → CONFIRMED |
+| `EVENT_CLEARED` | Fault ends: CLEARED via ClearFault, or HEALED by PASSED events (`fault.status` tells which) |
+| `EVENT_UPDATED` | Fault data changes without status transition |
+
+## Services
+
+### ReportFault.srv
+
+Report a fault event (FAILED or PASSED) to the FaultManager.
+
+**Request:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `fault_code` | string | Global identifier (UPPER_SNAKE_CASE, max 256 chars; alphanumerics, `_`, `-` and `.` only) |
+| `event_type` | uint8 | Event type: EVENT_FAILED (0) or EVENT_PASSED (1) |
+| `severity` | uint8 | Severity level (0-3, only for FAILED events) |
+| `description` | string | Human-readable description (only for FAILED events) |
+| `source_id` | string | Reporting node FQN (e.g., "/powertrain/engine/temp_sensor") |
+
+**Response:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `accepted` | bool | True if the event was accepted |
+
+**Event Types:**
+- `EVENT_FAILED` (0): Fault condition detected - decrements debounce counter
+- `EVENT_PASSED` (1): Fault condition cleared - increments debounce counter
+
+### ListFaults.srv
+
+Query faults with optional filtering.
+
+**Request:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `filter_by_severity` | bool | If true, filter by severity field; if false, return all severities |
+| `severity` | uint8 | Severity level (0-3), only used if filter_by_severity is true |
+| `statuses` | string[] | Statuses to include (empty = CONFIRMED only) |
+
+**Response:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `faults` | Fault[] | Matching faults |
+
+**Examples:**
+- Default (active faults): `filter_by_severity=false, statuses=[]` → all CONFIRMED faults
+- Only errors: `filter_by_severity=true, severity=2, statuses=[]` → CONFIRMED with ERROR
+- All faults: `filter_by_severity=false, statuses=["PREFAILED", "CONFIRMED", "CLEARED"]`
+- Historical: `filter_by_severity=false, statuses=["CLEARED"]`
+
+### ClearFault.srv
+
+Clear/acknowledge one fault record. Cleared records are retained and queryable with
+`statuses=["CLEARED"]`.
+
+**Request:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `fault_code` | string | The fault code to clear |
+| `source_id` | string | Owner of the record (`*` for a shared record), or a source that reports into it. Empty means unscoped and follows the rule above: the one active record; with several, the shared record of a shared code while it is active; with none, the shared record or the only record. Otherwise it fails with a message beginning `ambiguous:` and clears nothing |
+| `skip_correlation_auto_clear` | bool | When `true`, only the requested fault_code is cleared; symptom faults that the correlation engine would normally auto-clear via `auto_clear_with_root` rules are left untouched. Default `false` (cascade clear). The gateway sets this to `true` on per-entity `DELETE /{entity-path}/faults/{fault_code}` so that an operator with access to one entity cannot cascade-clear correlated symptoms reported by apps in other entities. |
+
+**Response:**
+| Field | Type | Description |
+|-------|------|-------------|
+| `success` | bool | True if fault was cleared |
+| `message` | string | Status or error message |
+| `auto_cleared_codes` | string[] | Symptom fault codes auto-cleared with the root cause (empty when `skip_correlation_auto_clear=true`) |
+
+> **Note:** `skip_correlation_auto_clear` was added in `ros2_medkit_msgs` post-0.4.0, and `source_id`
+> after it. `source_id` was also added to `GetFault`, `GetSnapshots` and `GetRosbag` (request),
+> `fault_owners` to `GetRosbag` (response), `owner` to `Fault`, `source_id` to `MutedFaultInfo`, and
+> `fault_owners` and `representative_owner` to `ClusterInfo`. Adding a field changes the type hash.
+> Ten interfaces change: `Fault`, `FaultEvent`, `ListFaults` and `ListFaultsForEntity` (they contain
+> `Fault`), `MutedFaultInfo` and `ClusterInfo`, and `ClearFault`, `GetFault`, `GetSnapshots` and
+> `GetRosbag`. `ReportFault` keeps its hash, so reporters that were not rebuilt keep working. Every
+> other client of the fault manager must be rebuilt against this `ros2_medkit_msgs`, including
+> out-of-tree callers that use `ros2 service call` or a generated client. A peer that was not rebuilt
+> gets no error: on Jazzy with Fast DDS it gets no fault events and its `ListFaults`, `GetFault` and
+> `ClearFault` calls never answer, and with Cyclone DDS `ListFaults` returns wrong entries.
+
+## Usage
+
+### C++
+
+```cpp
+#include "ros2_medkit_msgs/msg/fault.hpp"
+#include "ros2_medkit_msgs/srv/report_fault.hpp"
+
+// Create a fault message
+ros2_medkit_msgs::msg::Fault fault;
+fault.fault_code = "MOTOR_OVERHEAT";
+fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
+fault.status = ros2_medkit_msgs::msg::Fault::STATUS_CONFIRMED;
+```
+
+### Python
+
+```python
+from ros2_medkit_msgs.msg import Fault
+from ros2_medkit_msgs.srv import ReportFault
+
+# Create a fault message
+fault = Fault()
+fault.fault_code = "MOTOR_OVERHEAT"
+fault.severity = Fault.SEVERITY_ERROR
+fault.status = Fault.STATUS_CONFIRMED
+```
+
+## Building
 
 ```bash
-git clone https://github.com/selfpatch/selfpatch_demos.git
-cd selfpatch_demos/demos/sensor_diagnostics
-./run-demo.sh     # start the demo robot
-./inject-nan.sh   # break a sensor, then watch the fault appear
+colcon build --packages-select ros2_medkit_msgs
+source install/setup.bash  # or setup.zsh for zsh users
 ```
 
-<details>
-<summary>What a fault looks like</summary>
-
-<br>
-
-After a Nav2 goal is aborted:
-
-```jsonc
-// GET /api/v1/faults
-{
-  "items": [
-    { "fault_code": "ACTION_NAVIGATE_TO_POSE_ABORTED",
-      "severity_label": "ERROR", "status": "CONFIRMED",
-      "reporting_sources": ["/bt_navigator"] }
-  ],
-  "x-medkit": { "count": 1 }
-}
-```
-
-Each fault also keeps a snapshot of the moment it happened and a rosbag of the seconds around it:
+## Verifying
 
 ```bash
-curl localhost:8080/api/v1/apps/bt_navigator/faults/ACTION_NAVIGATE_TO_POSE_ABORTED
-curl -O -J localhost:8080/api/v1/apps/bt_navigator/bulk-data/rosbags/ACTION_NAVIGATE_TO_POSE_ABORTED
+ros2 interface show ros2_medkit_msgs/msg/Fault
+ros2 interface show ros2_medkit_msgs/srv/ReportFault
 ```
-
-</details>
-
-<details>
-<summary>Watch faults live</summary>
-
-<br>
-
-```bash
-curl -N localhost:8080/api/v1/faults/stream
-```
-
-</details>
-
-<details>
-<summary>Install without Docker</summary>
-
-<br>
-
-ros2_medkit is on its way into the official ROS packages. Once it reaches your distro:
-
-```bash
-sudo apt install ros-jazzy-ros2-medkit-gateway   # or ros-humble- / ros-lyrical-
-ros2 launch ros2_medkit_gateway bringup.launch.py
-```
-
-To build from source or use Pixi, follow the
-[installation guide](https://selfpatch.github.io/ros2_medkit/installation.html).
-
-</details>
-
-<details>
-<summary>Troubleshooting</summary>
-
-<br>
-
-- Robot missing? Run ros2_medkit on the robot's computer, or one on the same network, from a
-  terminal where your ROS 2 setup works.
-- Opening it from another computer? Add `server_host:=0.0.0.0 allow_unauthenticated_remote:=true`
-  to the end of the command in step 2, on a network you trust, and use the robot's IP address
-  instead of `localhost`. Without authentication the gateway refuses to bind anything but a
-  loopback address unless you pass `allow_unauthenticated_remote:=true`; to require a login
-  instead, set `MEDKIT_JWT_SECRET` and `MEDKIT_CLIENTS`.
-- Running it in a container without `--network host`? `bringup.launch.py` binds the REST API to
-  `127.0.0.1`, which is then the container's own loopback, and the published port answers with
-  `Connection reset by peer` or an empty reply. Add `server_host:=0.0.0.0 allow_unauthenticated_remote:=true` and publish the port as
-  `-p 127.0.0.1:8080:8080`, which keeps the API, unauthenticated by default, off the LAN.
-- No faults from `/diagnostics`? Add `enable_diagnostic_bridge:=true` to the end of the command
-  in step 2.
-- Still stuck? See [troubleshooting](https://selfpatch.github.io/ros2_medkit/troubleshooting.html)
-  or ask on [Discord](https://discord.gg/6CXPMApAyq).
-
-</details>
-
-## How it works
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/how-it-works-dark.png"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/how-it-works-light.png" alt="How it works. Your robot: error logs, failed actions, /diagnostics, and your own nodes through FaultReporter. ros2_medkit listens to logs, actions and diagnostics, records each fault with its history, a snapshot and a rosbag, and serves it all on one REST API, with every node it found. You read it from a browser, curl, the web UI or an AI assistant." width="100%"></picture>
-
-ros2_medkit listens to what your robot already publishes, so it works without code changes. For
-more control, report faults from your own nodes with the
-[`FaultReporter`](src/ros2_medkit_fault_reporter) client, see the
-[integration tutorial](https://selfpatch.github.io/ros2_medkit/tutorials/integration.html).
-The API follows SOVD (ISO 17978), the diagnostics standard from the automotive world.
-
-## Features
-
-- Finds every node, topic, service and action, with no config
-- Turns error logs, failed actions and `/diagnostics` into faults
-- Confirms each fault, keeps its history and clears it once it's fixed
-- Saves a snapshot and a rosbag of the moment each fault happened
-- Reads any topic as JSON, calls services and actions, and reads and sets parameters
-- Streams faults as they happen
-- Software updates through a plugin, and sign-in with per-user permissions
-- Rosbags open in whatever tool you already use to browse robot data
-
-<a name="vs-standard-ros-2-diagnostics"></a>
-
-## Compared with standard ROS 2 diagnostics
-
-ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnostic_updater` code.
-
-| | Standard ROS 2 diagnostics | ros2_medkit |
-|---|---|---|
-| Where you see it | A desktop app next to the robot | A REST API, from anywhere |
-| Code changes | Each node reports its own health | None needed |
-| What you get | OK, WARN, ERROR or STALE, right now | A fault that is confirmed, tracked and cleared once fixed |
-| When it breaks | Nothing is saved | A snapshot and a rosbag |
-| History | None | Saved, so you can look back |
-| Covers | ROS only | ROS today, PLCs and vehicle controllers through the same API |
-| AI assistants | No | Yes, through MCP |
-
-## Ecosystem
-
-- [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit) - your robots' faults, recordings and root cause in the browser
-- [ros2_medkit_mcp](https://github.com/selfpatch/ros2_medkit_mcp) - let an AI assistant look into your robot
-- [ros2_medkit_clients](https://github.com/selfpatch/ros2_medkit_clients) - Python and TypeScript clients
-- [selfpatch_demos](https://github.com/selfpatch/selfpatch_demos) - ready-made demo robots, from a mobile robot to an arm
-
-## Documentation
-
-- [Documentation](https://selfpatch.github.io/ros2_medkit/) and the [step-by-step tutorial](https://selfpatch.github.io/ros2_medkit/getting_started.html)
-- [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html), and the live OpenAPI docs at `localhost:8080/api/v1/docs`
-- [Examples](examples/README.md) - complete setups that run as they are: a Husarion Panther or Lynx in Gazebo, and a simulated SO-101 arm with a LeRobot policy
-
-## Contributing
-
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), pick a
-[good first issue](https://github.com/selfpatch/ros2_medkit/labels/good%20first%20issue), or ask on
-[Discord](https://discord.gg/6CXPMApAyq) and in [Discussions](https://github.com/selfpatch/ros2_medkit/discussions).
-Report security issues privately, see [SECURITY.md](SECURITY.md).
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE). ros2_medkit is built and maintained by
-[selfpatch.ai](https://selfpatch.ai).
+Apache-2.0
