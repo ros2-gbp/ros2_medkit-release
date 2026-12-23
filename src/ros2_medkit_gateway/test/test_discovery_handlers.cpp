@@ -14,9 +14,7 @@
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
 #include <httplib.h>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 
 #include <cerrno>
@@ -27,7 +25,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <regex>
 #include <string>
-#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
@@ -130,36 +127,6 @@ functions:
     hosts: ["mapper"]
 )";
 
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    ADD_FAILURE() << "Failed to create socket for test port reservation: " << std::strerror(errno);
-    return 0;
-  }
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    ADD_FAILURE() << "Failed to bind socket for test port reservation: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    ADD_FAILURE() << "Failed to inspect reserved test port: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
-
 // PR-403 commit 17: typed handlers take TypedRequest, which wraps an
 // httplib::Request. The request's `matches` array is populated by
 // std::regex_match before the wrapper is built so the typed handler's
@@ -231,15 +198,10 @@ TEST_F(DiscoveryHandlersValidationTest, GetAreaMissingMatchesReturns400) {
 class DiscoveryHandlersFixtureTest : public ::testing::Test {
  protected:
   static inline std::shared_ptr<GatewayNode> suite_node_;
-  static inline int suite_server_port_ = 0;
 
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0);
-
-    std::vector<std::string> args = {
-        "test_discovery_handlers",   "--ros-args", "-p", "server.port:=" + std::to_string(suite_server_port_), "-p",
-        "refresh_interval_ms:=60000"};
+    std::vector<std::string> args = {"test_discovery_handlers", "--ros-args", "-p",
+                                     "server.port:=0",          "-p",         "refresh_interval_ms:=60000"};
     std::vector<char *> argv;
     argv.reserve(args.size());
     for (auto & arg : args) {
@@ -1138,4 +1100,78 @@ TEST_F(DiscoveryHandlersFixtureTest, FunctionHostsReturnsHostingApps) {
   // Reads from cache where planner app has is_online=true (set in SetUp)
   EXPECT_EQ(body["items"][0]["x-medkit"]["is_online"], true);
   EXPECT_EQ(body["_links"]["function"], "/api/v1/functions/navigation");
+}
+
+// An Area only a silent peer contributes is served from its retained
+// declaration: its list item and its detail say it cannot be reached. A
+// reachable Area carries no `available` field at all.
+TEST_F(DiscoveryHandlersFixtureTest, RetainedAreaIsListedAndDescribedAsUnavailable) {
+  ros2_medkit_gateway::Area retained;
+  retained.id = "silent_zone";
+  retained.name = "Silent Zone";
+  retained.source = "peer:silent_peer";
+  retained.available = false;
+  ros2_medkit_gateway::Area reachable;
+  reachable.id = "live_zone";
+  reachable.name = "Live Zone";
+  reachable.source = "manifest";
+  auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
+  cache.update_all({retained, reachable}, {}, {}, {});
+
+  httplib::Request list_req;
+  auto list = body_json(handlers_->get_areas(TypedRequest(list_req)));
+  ASSERT_EQ(list["items"].size(), 2u) << list.dump();
+  for (const auto & item : list["items"]) {
+    const auto x_medkit = item.value("x-medkit", json::object());
+    if (item.value("id", "") == "silent_zone") {
+      EXPECT_EQ(x_medkit.value("available", true), false) << item.dump();
+    } else {
+      EXPECT_FALSE(x_medkit.contains("available")) << item.dump();
+    }
+  }
+
+  httplib::Request silent_req;
+  auto silent = body_json(
+      handlers_->get_area(make_typed_request(silent_req, "/api/v1/areas/silent_zone", R"(/api/v1/areas/([^/]+))")));
+  EXPECT_EQ(silent["x-medkit"]["available"], false) << silent.dump();
+  httplib::Request live_req;
+  auto live = body_json(
+      handlers_->get_area(make_typed_request(live_req, "/api/v1/areas/live_zone", R"(/api/v1/areas/([^/]+))")));
+  EXPECT_FALSE(live["x-medkit"].contains("available")) << live.dump();
+}
+
+// The same for a Function only a silent peer contributes.
+TEST_F(DiscoveryHandlersFixtureTest, RetainedFunctionIsListedAndDescribedAsUnavailable) {
+  ros2_medkit_gateway::Function retained;
+  retained.id = "silent_fn";
+  retained.name = "Silent Function";
+  retained.source = "peer:silent_peer";
+  retained.available = false;
+  ros2_medkit_gateway::Function reachable;
+  reachable.id = "live_fn";
+  reachable.name = "Live Function";
+  reachable.source = "manifest";
+  auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
+  cache.update_all({}, {}, {}, {retained, reachable});
+
+  httplib::Request list_req;
+  auto list = body_json(handlers_->get_functions(TypedRequest(list_req)));
+  ASSERT_EQ(list["items"].size(), 2u) << list.dump();
+  for (const auto & item : list["items"]) {
+    const auto x_medkit = item.value("x-medkit", json::object());
+    if (item.value("id", "") == "silent_fn") {
+      EXPECT_EQ(x_medkit.value("available", true), false) << item.dump();
+    } else {
+      EXPECT_FALSE(x_medkit.contains("available")) << item.dump();
+    }
+  }
+
+  httplib::Request silent_req;
+  auto silent = body_json(handlers_->get_function(
+      make_typed_request(silent_req, "/api/v1/functions/silent_fn", R"(/api/v1/functions/([^/]+))")));
+  EXPECT_EQ(silent["x-medkit"]["available"], false) << silent.dump();
+  httplib::Request live_req;
+  auto live = body_json(handlers_->get_function(
+      make_typed_request(live_req, "/api/v1/functions/live_fn", R"(/api/v1/functions/([^/]+))")));
+  EXPECT_FALSE(live["x-medkit"].contains("available")) << live.dump();
 }

@@ -58,7 +58,7 @@ medkit_target_dependencies(ros2_medkit_graph_provider_plugin
 
 # Allow unresolved symbols - they resolve from the host process at runtime
 target_link_options(ros2_medkit_graph_provider_plugin PRIVATE
-  -Wl,--unresolved-symbols=ignore-all
+  "$<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup,-Wl$<COMMA>--unresolved-symbols=ignore-all>"
 )
 
 target_link_libraries(ros2_medkit_graph_provider_plugin
@@ -84,7 +84,7 @@ if(BUILD_TESTING)
   # avoids hard-failing when the package is not installed.
   find_package(ament_cmake_clang_format QUIET)
   if(ament_cmake_clang_format_FOUND)
-    file(GLOB_RECURSE _format_files
+    file(GLOB_RECURSE _format_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
       "include/*.hpp" "src/*.cpp" "test/*.cpp"
     )
     medkit_lint_config(.clang-format _clang_format_config)

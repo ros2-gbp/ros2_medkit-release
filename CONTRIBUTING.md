@@ -92,12 +92,13 @@ invoke `colcon test` directly.
 Every run also reclaims shared memory left behind by DDS participants that were killed
 rather than shut down. The aggregation suites kill peers on purpose, and nothing gives
 those segments back: about 0.65 MB each, and a container's `/dev/shm` is 64 MB by default,
-so they accumulate across runs until something unrelated fails for lack of space. The
-reclaiming is `fastdds shm clean`, the vendor's own tool, which removes a segment only when
-no process holds its lock. Every test registered through the `ros2_medkit_cmake` helpers
-also runs it when the test ends, so a run started with plain `ctest` cleans up after itself
-too. Run it on its own with `./scripts/sweep_shm.sh`; it refuses while ROS processes are
-alive, and `--force` overrides that.
+so they accumulate across runs until something unrelated fails for lack of space. Before a
+run, `./scripts/sweep_shm.sh` reclaims them with `fastdds shm clean`, the vendor's own tool;
+it refuses while ROS processes are alive, and `--force` overrides that. Every test registered
+through the `ros2_medkit_cmake` helpers also sweeps when it ends, so a run started with plain
+`ctest` cleans up after itself too. That sweep is the wrapper's own and removes data segments
+only, because other tests are still creating participants at that moment; see the
+`ros2_medkit_cmake` design notes.
 
 #### Pre-commit and Pre-push Hooks
 
@@ -157,6 +158,16 @@ test rather than as the shared pattern it is.
 them, and cancels and joins before any node leaves, so the two never overlap.
 A fixture may still add its nodes in `SetUp()` as long as it does so before the
 spin thread starts and removes them after joining it.
+
+#### Tests wait on events, not on time
+
+A test that sleeps a fixed time is too slow on an idle machine and too fast on a loaded CI runner. The `test-wait-gate` job in the Quality workflow runs [Semgrep](https://semgrep.dev) with the rules in `.semgrep/test-waits.yml` over the lines a pull request adds to test code, and fails on:
+
+- any `time.sleep`, `asyncio.sleep` or `<event>.wait(<number>)` in Python test code, and any `sleep_for`, `sleep_until` (also a clock's, as in `clock.sleep_for(...)` or `node->get_clock()->sleep_until(...)`), `rclcpp::sleep_for`, `usleep`, `sleep`, `nanosleep` or `clock_nanosleep` (also `::`-qualified) in C++ test code, including the shared helpers in `**/test_support/**` and `medkit_test_harness.py`. A test that waits for a state polls it through the shared helper and asserts on the result: `ros2_medkit_test_utils.ros_graph.wait_until(lambda: ..., timeout=...)` in Python, `medkit_test::wait_until([&] { return ...; }, timeout)` from `<medkit_test/wait_until.hpp>` in C++ (`medkit_add_gtest` and `medkit_add_gmock` put it on the include path, `medkit_test_use_helpers(<target>)` does it for any other target). The C++ one scales the timeout by `MEDKIT_TEST_TIME_SCALE` itself, so pass it the unscaled budget; the Python one does not scale on its own. The shared polls' own sleeps carry a `nosemgrep` with a reason like any other. Not checked: `rclpy` clock sleeps, `rclcpp::Rate::sleep()` (such as `loop_rate.sleep()`), `select` timeouts, and `spin_once(timeout_sec=...)` loops;
+- a process's `communicate()` or `wait()`, or `subprocess.run`, with no timeout or `timeout=None`. A process is one named like one (`proc`, `process` or `popen` as a whole part of the name) or one made by `subprocess.Popen` in the same function. `wait()` after `<proc>.kill()` or `os.killpg(<proc>.pid, signal.SIGKILL)` earlier in the same block is fine (a kill inside an `if` or a `try` is not seen); `communicate()` after a kill is not, because a grandchild that holds the pipe open can still block it;
+- a `TimerAction` start delay in a launch test or in the shared launch helpers of `ros2_medkit_test_utils`.
+
+Each message names what to use instead: `ros2_medkit_test_utils.ros_graph.wait_until`, `wait_for_publishers`, `probe_service`, `entity_cache.wait_refresh_passes`, `medkit_test_harness.ManagedProcess`. A sleep that is not a wait, such as a slow fake or a publish rate, carries `# nosemgrep: <rule-id> -- <reason>` (`// nosemgrep: ...` in C++); a `nosem` or `nosemgrep` without a rule id and a reason fails too (`.semgrep/exemptions.yml`). Existing waits are not reported, but Semgrep matches a finding to the base by its text: a wait moved to another file or copied counts as new and needs the comment, and so does an edit to an existing wait, such as a new duration or a renamed variable. A file renamed with `git mv` reports none of its waits when git detects the rename, because Semgrep follows it. A changed file that Semgrep can parse only in part fails the job (`--strict`), because the part it cannot parse is not checked: rewrite the construct the error names. Shell scripts are not checked. To run it locally: `pip install semgrep==1.188.0`, `base=$(git merge-base origin/main HEAD)`, then `semgrep scan --config .semgrep/test-waits.yml --baseline-commit $base .`, `semgrep scan --disable-nosem --config .semgrep/exemptions.yml --baseline-commit $base .` and, for the parse check, `semgrep scan --strict --config .semgrep/test-waits.yml --config .semgrep/exemptions.yml -- $(git diff --name-only --diff-filter=d $base HEAD | while read -r f; do [ -L "$f" ] || echo "$f"; done)` (symlinks left out: Semgrep refuses one as a scanning root) (`--strict` stays off the first two: with `--baseline-commit` it also fails on a file the base parses only in part)
 
 #### Code Coverage
 

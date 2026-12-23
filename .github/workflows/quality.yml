@@ -5,8 +5,8 @@ on:
     branches: [main]
   push:
     branches: [main]
-  # Caches are restored on merge_group and never saved: no other run can read the
-  # queue ref they would be saved under.
+  # Only runs on main save caches. A cache saved by a pull request or merge queue run
+  # is readable only by that run's ref, and a save can evict the entries of main.
   merge_group:
     types: [checks_requested]
 
@@ -35,6 +35,94 @@ jobs:
         id: classify
         run: ./scripts/ci_code_changed.sh >> "$GITHUB_OUTPUT"
 
+  # Test code must wait on events, not on time. Only the lines this change adds
+  # are checked (--baseline-commit). Semgrep matches findings to the base by
+  # their text, so a moved or copied wait counts as new. The rules and how to
+  # exempt a line are in .semgrep/.
+  test-wait-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        run: python -m pip install --retries 5 semgrep==1.188.0
+
+      # Each `ruleid:` fixture line must match and each `ok:` line must not. Run
+      # from a plain directory: semgrep --test fails on a path under a dot
+      # directory (1.188.0). --test applies nosem, so the exemption fixtures are
+      # checked by a scan with --disable-nosem on a copy under test/ (the rule's
+      # include path).
+      - name: The rules match their fixtures
+        run: |
+          mkdir "$RUNNER_TEMP/rules" "$RUNNER_TEMP/test"
+          cp .semgrep/test-waits.* .semgrep/exemptions.yml "$RUNNER_TEMP/rules/"
+          cp .semgrep/exemptions.py "$RUNNER_TEMP/test/"
+          cd "$RUNNER_TEMP"
+          semgrep --metrics=off --test rules
+          semgrep scan --metrics=off --quiet --disable-nosem --json \
+            --config rules/exemptions.yml test/exemptions.py > exemptions.json
+          python - <<'EOF'
+          import json
+          found = sorted(r['start']['line'] for r in json.load(open('exemptions.json'))['results'])
+          lines = open('test/exemptions.py').read().splitlines()
+          want = [i + 2 for i, line in enumerate(lines) if 'ruleid: medkit-test-exemption' in line]
+          assert found == want, f'exemption rule matched lines {found}, fixtures expect {want}'
+          print(f'exemption rule: {len(want)} expected lines matched')
+          EOF
+
+      - name: Check the lines this change adds
+        env:
+          EVENT: ${{ github.event_name }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            # HEAD is the test merge commit, so its first parent is the base it
+            # was merged onto. pull_request.base.sha is not that: it stays at the
+            # base the event recorded, and once main moves on the diff would take
+            # in every commit main gained since.
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            merge_group) base="$QUEUE_BASE" ;;
+            *) base="$PUSH_BEFORE" ;;
+          esac
+          # A new branch has no before commit; a force push can drop it.
+          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::warning::No base commit ($base) to compare with; the wait gate checked nothing."
+            exit 0
+          fi
+          rc=0
+          semgrep scan --metrics=off --error --config .semgrep/test-waits.yml --baseline-commit "$base" . || rc=1
+          # nosem hides every rule on its line, so the reason check runs without it.
+          semgrep scan --metrics=off --error --disable-nosem --config .semgrep/exemptions.yml --baseline-commit "$base" . || rc=1
+          # A file Semgrep parses only in part gives no findings for the rest
+          # of it, and the scans above still exit 0. --strict catches that,
+          # but with --baseline-commit it also fails on the base side, so the
+          # parse check runs on its own over the changed files at HEAD. No
+          # --error: findings here are the scans' job, this one only parses.
+          mapfile -d '' all_changed < <(git diff -z --name-only --diff-filter=d "$base" HEAD)
+          # Semgrep refuses a symlink as a scanning root (`Invalid scanning
+          # root: ... is a symbolic link`, exit 2), and a link under docs/design
+          # or to .clang-format holds no code to parse.
+          changed=()
+          for f in "${all_changed[@]}"; do
+            [ -L "$f" ] || changed+=("$f")
+          done
+          if [ "${#changed[@]}" -gt 0 ]; then
+            semgrep scan --metrics=off --strict --json --output "$RUNNER_TEMP/parse.json" \
+              --config .semgrep/test-waits.yml --config .semgrep/exemptions.yml -- "${changed[@]}" \
+              || { rc=1; jq -r '.errors[] | "::error file=\(.path // "?"),line=\(.spans[0].start.line // 1)::\(.message | split("\n")[0])"' "$RUNNER_TEMP/parse.json"; }
+          fi
+          exit $rc
+
   # Runs on docs-only changes too: some linter-labelled tests read docs/api and
   # the gateway design docs.
   format-lint:
@@ -59,11 +147,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y clang-format ccache
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          # One retry unit: each attempt refreshes the package index once, then upgrades and installs
+          # from it, so every package comes from the same apt sync.
+          install_deps() {
+            apt-get install -y clang-format ccache
+            rosdep install --from-paths src --ignore-src -y
+          }
+          export -f install_deps
+          .github/scripts/apt-retry.sh -- bash -ec install_deps
 
       - name: Restore ccache
         id: ccache
@@ -108,12 +201,15 @@ jobs:
       - name: Stale result sweep removes everything colcon would count
         run: ./scripts/test_drop_stale_results.sh
 
+      - name: Test ledger reads ctest's JUnit and finds flakes by tree
+        run: python3 scripts/test_ci_test_ledger.py
+
       - name: Show results
         if: always()
         run: colcon test-result --verbose
 
       - name: Save ccache
-        if: github.event_name != 'merge_group' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: /root/.cache/ccache
@@ -141,8 +237,7 @@ jobs:
 
       - name: Install ccache and clang-tidy
         run: |
-          apt-get update
-          apt-get install -y ccache clang-tidy
+          .github/scripts/apt-retry.sh install -y ccache clang-tidy
 
       - name: Restore ccache
         id: ccache
@@ -155,8 +250,7 @@ jobs:
 
       - name: Install clang-tidy-cache (ctcache)
         run: |
-          apt-get update
-          apt-get install -y python3-pip
+          .github/scripts/apt-retry.sh install -y python3-pip
           for attempt in 1 2 3; do pip3 install --break-system-packages git+https://github.com/matus-chochlik/ctcache.git@3880541496c7ce0d2e2830d2f525375078fe0b1f && break; [ "$attempt" = 3 ] && exit 1; echo "ctcache install attempt $attempt failed, retrying" >&2; sleep 5; done
           printf '#!/bin/sh\nexec clang-tidy-cache /usr/bin/clang-tidy "$@"\n' > /usr/local/bin/ctcache-wrapper
           chmod +x /usr/local/bin/ctcache-wrapper
@@ -172,11 +266,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          # One retry unit: each attempt refreshes the package index once, then upgrades and installs
+          # from it, so every package comes from the same apt sync.
+          install_deps() {
+            apt-get install -y ros-jazzy-test-msgs
+            rosdep install --from-paths src --ignore-src -y
+          }
+          export -f install_deps
+          .github/scripts/apt-retry.sh -- bash -ec install_deps
 
       - name: Build (compile database only, no clang-tidy)
         env:
@@ -254,25 +353,36 @@ jobs:
           fi
 
       - name: Save ccache
-        if: github.event_name != 'merge_group' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: /root/.cache/ccache
           key: ccache-jazzy-tidy-${{ github.sha }}
 
       - name: Save ctcache results
-        if: github.event_name != 'merge_group' && steps.ctcache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ctcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: /root/.ctcache
           key: ctcache-jazzy-${{ hashFiles('src/ros2_medkit_cmake/cmake/.clang-tidy') }}-${{ github.sha }}
 
   sanitizer-asan:
+    name: sanitizer-asan (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     container:
       image: ros:jazzy-ros-base
+      # See ci.yml's build-and-test for the size. Fast DDS runs here, so its
+      # shared memory segments and port files land in this /dev/shm.
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
       # Bind-mount the runner's large temp disk. The ASan+UBSan build tree
       # measured ~27 GB before the sanitizer module started passing -g1; the
       # post -g1 size has not been measured on a real run yet, so treat that
@@ -296,10 +406,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache, eu-stack and py-spy
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils python3-pip
+          # py-spy gives the test watchdog a hung Python test's own stack, and
+          # test_test_watchdog runs its py-spy case only when it is there.
+          # --break-system-packages: PEP 668 on Noble and later; the pip of
+          # Jammy (Humble) does not know the flag and does not need it.
+          python3 -m pip install --break-system-packages py-spy==0.4.4 \
+            || python3 -m pip install py-spy==0.4.4
 
       - name: Restore ccache
         id: ccache
@@ -312,11 +427,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          # One retry unit: each attempt refreshes the package index once, then upgrades and installs
+          # from it, so every package comes from the same apt sync.
+          install_deps() {
+            apt-get install -y ros-jazzy-test-msgs
+            rosdep install --from-paths src --ignore-src -y
+          }
+          export -f install_deps
+          .github/scripts/apt-retry.sh -- bash -ec install_deps
 
       - name: Redirect heavy build output to /mnt
         run: |
@@ -371,8 +491,12 @@ jobs:
           # a budget is raised for good reasons, and the failure it produces is
           # the worst kind: ctest kills the process and the test's own output
           # dies with it, so the run reports a timeout and no test name.
+          # The test watchdog's MEDKIT_TEST_DEADLINE gets the same factor: it is
+          # the declared TIMEOUT, and left unscaled it would stop the test at its
+          # native budget, long before ctest's scaled one.
           find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
+            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge;
+              s/\bMEDKIT_TEST_DEADLINE=(\d+)/sprintf(q{MEDKIT_TEST_DEADLINE=%d}, $1 * 3)/ge' {} +
           # Print what the tests will actually run with, so a sanitizer job that
           # is killed on time can be read against its real budgets. `cat` first
           # so grep sees one stream: its exit status then means "the rewrite had
@@ -384,6 +508,7 @@ jobs:
       - name: Run unit + integration tests with ASan + UBSan
         timeout-minutes: 45
         env:
+          SHARD: ${{ matrix.shard }}
           # detect_leaks=0: FastDDS allocator leaks on shutdown (not our code)
           # new_delete_type_mismatch=0: ROS 2 DDS scalar/array new/delete mismatch
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=0:new_delete_type_mismatch=0
@@ -396,20 +521,68 @@ jobs:
           # period under instrumentation). Detection also falls back to the
           # sanitizer's own *SAN_OPTIONS, so this is belt and braces.
           MEDKIT_TEST_SANITIZED: 1
+          # Tests each package's ctest runs at once. The loop runs at most
+          # nproc / this many packages at once, so the peak is about nproc
+          # instrumented tests. Sanitizer builds use more CPU and memory per
+          # test than Release ones.
+          CTEST_PARALLEL_LEVEL: 2
         run: |
           source /opt/ros/jazzy/setup.bash
           source install/setup.bash
-          failed=0
-          for pkg_dir in build/ros2_medkit_*/; do
-            pkg=$(basename "$pkg_dir")
-            # graph_watchdog is tested in sanitizer-graph-watchdog. Its
-            # end-to-end suite is 24 minutes under instrumentation, which is
-            # more than the headroom left here, and a package that overruns
-            # this step takes every package after it down with it.
-            if [ "$pkg" = "ros2_medkit_graph_watchdog" ]; then continue; fi
-            echo "::group::Testing $pkg"
-            (cd "$pkg_dir" && ctest -LE "linter" --output-on-failure) || failed=1
+          # At most nproc / CTEST_PARALLEL_LEVEL packages run at once, and a
+          # package starts as soon as a slot frees. Each one's output goes to a
+          # file and is printed as one block, in package order, when the package
+          # is done.
+          # This shard's tests are positions shard_index, shard_index + shard_count, ... of the
+          # non-linter list. Positions are listed out because ctest -I n,,k runs every test when
+          # n is past the last one. exec keeps the ctest process the one the trap kills.
+          shard_index=${SHARD%/*}
+          shard_count=${SHARD#*/}
+          run_shard() {
+            local total list="" i
+            total=$(ctest -N -LE "linter" | sed -n 's/^Total Tests: //p')
+            [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
+            for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
+            if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
+            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
+              --output-junit test_results/ctest.junit
+          }
+          max_pkgs=$(( $(nproc) / CTEST_PARALLEL_LEVEL ))
+          [ "$max_pkgs" -ge 1 ] || max_pkgs=1
+          log_dir=$(mktemp -d)
+          pkgs=()
+          pids=()
+          next=0
+          print_block() {
+            echo "::group::Testing $1"
+            cat "$log_dir/$1.log"
             echo "::endgroup::"
+          }
+          # A step cancelled by its timeout still prints what ran so far.
+          trap 'kill "${pids[@]}" 2>/dev/null; for p in "${pkgs[@]:$next}"; do print_block "$p"; done; exit 1' INT TERM
+          # ros2_medkit_cmake's allocator tests hold ports across the whole domain
+          # band, so it runs first and alone: nothing else starts until it ends.
+          cmake_rc=0
+          for pkg_dir in build/ros2_medkit_cmake/ build/ros2_medkit_*/; do
+            pkg=$(basename "$pkg_dir")
+            if [[ " ${pkgs[*]} " == *" $pkg "* ]]; then continue; fi
+            while [ "$(jobs -rp | wc -l)" -ge "$max_pkgs" ]; do wait -n || true; done
+            (cd "$pkg_dir" && run_shard) \
+              > "$log_dir/$pkg.log" 2>&1 &
+            pkgs+=("$pkg")
+            pids+=($!)
+            if [ "$pkg" = "ros2_medkit_cmake" ]; then wait "${pids[0]}" || cmake_rc=$?; fi
+          done
+          failed=0
+          for i in "${!pkgs[@]}"; do
+            rc=0
+            if [ "$i" -eq 0 ]; then rc=$cmake_rc; else wait "${pids[$i]}" || rc=$?; fi
+            next=$((i + 1))
+            print_block "${pkgs[$i]}"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::ctest failed in ${pkgs[$i]} (exit $rc)"
+              failed=1
+            fi
           done
           exit $failed
 
@@ -417,28 +590,45 @@ jobs:
         if: always()
         run: |
           for pkg_dir in build/ros2_medkit_*/; do
-            if [ "$(basename "$pkg_dir")" = "ros2_medkit_graph_watchdog" ]; then continue; fi
             colcon test-result --test-result-base "$pkg_dir" --verbose 2>/dev/null || true
           done
 
+      # The test ledger reads these: each test's result and duration. The
+      # shard ("1/2") cannot go into an artifact name, so the job index does.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-sanitizer-asan-${{ strategy.job-index }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
+          path: build/*/test_results/ctest.junit
+
+      # Both shards build the same objects, so one saves.
       - name: Save ccache
-        if: github.event_name != 'merge_group' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && matrix.shard == '1/2'
         uses: actions/cache/save@v4
         with:
           path: /root/.cache/ccache
           key: ccache-jazzy-asan-${{ github.sha }}
 
   sanitizer-tsan:
+    name: sanitizer-tsan (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
     container:
       image: ros:jazzy-ros-base
       # See sanitizer-asan: the instrumented RelWithDebInfo build tree does not
       # fit the container overlay on small GitHub runners, so build on /mnt.
       volumes:
         - "/mnt:/mnt"
-      options: --privileged
+      options: --privileged --shm-size=1g
     # Successful runs reach 69 min, and a timeout here reads as "TSan found
     # something" rather than "the job ran out of clock". Keep the headroom:
     # the test step alone may take 60 min on top of a slow build.
@@ -458,10 +648,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache, eu-stack and py-spy
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils python3-pip
+          # py-spy gives the test watchdog a hung Python test's own stack, and
+          # test_test_watchdog runs its py-spy case only when it is there.
+          # --break-system-packages: PEP 668 on Noble and later; the pip of
+          # Jammy (Humble) does not know the flag and does not need it.
+          python3 -m pip install --break-system-packages py-spy==0.4.4 \
+            || python3 -m pip install py-spy==0.4.4
 
       - name: Restore ccache
         id: ccache
@@ -474,11 +669,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          # One retry unit: each attempt refreshes the package index once, then upgrades and installs
+          # from it, so every package comes from the same apt sync.
+          install_deps() {
+            apt-get install -y ros-jazzy-test-msgs
+            rosdep install --from-paths src --ignore-src -y
+          }
+          export -f install_deps
+          .github/scripts/apt-retry.sh -- bash -ec install_deps
 
       - name: Redirect heavy build output to /mnt
         run: |
@@ -512,14 +712,15 @@ jobs:
           # Same generic x3 rewrite as the ASan job - see the comment there for
           # why it is not a list of literal values.
           find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
+            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge;
+              s/\bMEDKIT_TEST_DEADLINE=(\d+)/sprintf(q{MEDKIT_TEST_DEADLINE=%d}, $1 * 3)/ge' {} +
           find build/ -name "CTestTestfile.cmake" -exec cat {} + \
             | grep -oE 'TIMEOUT "[0-9]+"' | sort -t'"' -k2 -n | uniq -c
 
       - name: Run unit + integration tests with TSan
-        # Runs on main take 40-45 min, so 45 failed on any slower runner.
         timeout-minutes: 60
         env:
+          SHARD: ${{ matrix.shard }}
           # Same factor as the ctest TIMEOUT rewrite above, for the wall-clock
           # budgets tests assert internally - ctest's clock cannot reach those.
           MEDKIT_TEST_TIME_SCALE: 3
@@ -528,22 +729,70 @@ jobs:
           # period under instrumentation). Detection also falls back to the
           # sanitizer's own *SAN_OPTIONS, so this is belt and braces.
           MEDKIT_TEST_SANITIZED: 1
+          # Tests each package's ctest runs at once. The loop runs at most
+          # nproc / this many packages at once, so the peak is about nproc
+          # instrumented tests. Sanitizer builds use more CPU and memory per
+          # test than Release ones.
+          CTEST_PARALLEL_LEVEL: 2
         run: |
           TSAN_OPTIONS="halt_on_error=0:history_size=4:suppressions=$(pwd)/tsan_suppressions.txt"
           export TSAN_OPTIONS
           source /opt/ros/jazzy/setup.bash
           source install/setup.bash
-          failed=0
-          for pkg_dir in build/ros2_medkit_*/; do
-            pkg=$(basename "$pkg_dir")
-            # graph_watchdog is tested in sanitizer-graph-watchdog. Its
-            # end-to-end suite is 24 minutes under instrumentation, which is
-            # more than the headroom left here, and a package that overruns
-            # this step takes every package after it down with it.
-            if [ "$pkg" = "ros2_medkit_graph_watchdog" ]; then continue; fi
-            echo "::group::Testing $pkg"
-            (cd "$pkg_dir" && ctest -j1 -LE "linter" --output-on-failure) || failed=1
+          # At most nproc / CTEST_PARALLEL_LEVEL packages run at once, and a
+          # package starts as soon as a slot frees. Each one's output goes to a
+          # file and is printed as one block, in package order, when the package
+          # is done.
+          # This shard's tests are positions shard_index, shard_index + shard_count, ... of the
+          # non-linter list. Positions are listed out because ctest -I n,,k runs every test when
+          # n is past the last one. exec keeps the ctest process the one the trap kills.
+          shard_index=${SHARD%/*}
+          shard_count=${SHARD#*/}
+          run_shard() {
+            local total list="" i
+            total=$(ctest -N -LE "linter" | sed -n 's/^Total Tests: //p')
+            [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
+            for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
+            if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
+            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
+              --output-junit test_results/ctest.junit
+          }
+          max_pkgs=$(( $(nproc) / CTEST_PARALLEL_LEVEL ))
+          [ "$max_pkgs" -ge 1 ] || max_pkgs=1
+          log_dir=$(mktemp -d)
+          pkgs=()
+          pids=()
+          next=0
+          print_block() {
+            echo "::group::Testing $1"
+            cat "$log_dir/$1.log"
             echo "::endgroup::"
+          }
+          # A step cancelled by its timeout still prints what ran so far.
+          trap 'kill "${pids[@]}" 2>/dev/null; for p in "${pkgs[@]:$next}"; do print_block "$p"; done; exit 1' INT TERM
+          # ros2_medkit_cmake's allocator tests hold ports across the whole domain
+          # band, so it runs first and alone: nothing else starts until it ends.
+          cmake_rc=0
+          for pkg_dir in build/ros2_medkit_cmake/ build/ros2_medkit_*/; do
+            pkg=$(basename "$pkg_dir")
+            if [[ " ${pkgs[*]} " == *" $pkg "* ]]; then continue; fi
+            while [ "$(jobs -rp | wc -l)" -ge "$max_pkgs" ]; do wait -n || true; done
+            (cd "$pkg_dir" && run_shard) \
+              > "$log_dir/$pkg.log" 2>&1 &
+            pkgs+=("$pkg")
+            pids+=($!)
+            if [ "$pkg" = "ros2_medkit_cmake" ]; then wait "${pids[0]}" || cmake_rc=$?; fi
+          done
+          failed=0
+          for i in "${!pkgs[@]}"; do
+            rc=0
+            if [ "$i" -eq 0 ]; then rc=$cmake_rc; else wait "${pids[$i]}" || rc=$?; fi
+            next=$((i + 1))
+            print_block "${pkgs[$i]}"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::ctest failed in ${pkgs[$i]} (exit $rc)"
+              failed=1
+            fi
           done
           exit $failed
 
@@ -551,163 +800,28 @@ jobs:
         if: always()
         run: |
           for pkg_dir in build/ros2_medkit_*/; do
-            if [ "$(basename "$pkg_dir")" = "ros2_medkit_graph_watchdog" ]; then continue; fi
             colcon test-result --test-result-base "$pkg_dir" --verbose 2>/dev/null || true
           done
 
+      # The test ledger reads these: each test's result and duration. The
+      # shard ("1/2") cannot go into an artifact name, so the job index does.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-sanitizer-tsan-${{ strategy.job-index }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
+          path: build/*/test_results/ctest.junit
+
+      # The shards build the same objects, so the first saves.
       - name: Save ccache
-        if: github.event_name != 'merge_group' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && matrix.shard == '1/3'
         uses: actions/cache/save@v4
         with:
           path: /root/.cache/ccache
           key: ccache-jazzy-tsan-${{ github.sha }}
-
-  # ros2_medkit_graph_watchdog's end-to-end suite runs 24 minutes under
-  # instrumentation, against a 45-minute test budget the rest of the workspace
-  # already spends 22 to 38 of. Testing it here instead of in the workspace
-  # sweeps gives it a budget of its own, and stops a suite that grows with every
-  # new detector from deciding whether the packages behind it get to run at all.
-  # It is not path-filtered: the plugin drives the gateway, the fault manager and
-  # discovery, so the changes most likely to break it are not in its own tree.
-  sanitizer-graph-watchdog:
-    name: Sanitizer ${{ matrix.name }} (graph_watchdog)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - sanitizer: asan
-            name: ASan + UBSan
-            cmake_sanitizer: asan,ubsan
-            # Both sizes are the ones the matching workspace job argued for.
-            # This job restores that job's cache and must not evict what it
-            # restored, so it cannot be smaller here.
-            ccache_size: 2G
-          - sanitizer: tsan
-            name: TSan
-            cmake_sanitizer: tsan
-            ccache_size: 1.5G
-    container:
-      image: ros:jazzy-ros-base
-      # See sanitizer-asan: the instrumented build tree does not fit the
-      # container overlay on small GitHub runners, so build on /mnt.
-      volumes:
-        - "/mnt:/mnt"
-      options: ${{ matrix.sanitizer == 'tsan' && '--privileged' || '' }}
-    # A cold cache builds the chain from scratch, which is the ~20 min the TSan
-    # workspace job measures, before the 45-minute test budget starts.
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      # TSan needs at most 28 bits of mmap ASLR entropy. Newer runner kernels use more.
-      - name: Lower mmap ASLR entropy
-        if: matrix.sanitizer == 'tsan'
-        run: |
-          sysctl -w vm.mmap_rnd_bits=28
-          cat /proc/sys/vm/mmap_rnd_bits
-          test "$(cat /proc/sys/vm/mmap_rnd_bits)" = 28
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install ccache
-        run: |
-          apt-get update
-          apt-get install -y ccache
-
-      - name: Restore ccache
-        # Restore, never save. This job compiles a subset of the sources
-        # sanitizer-${{ matrix.sanitizer }} compiles, with the same flags, so
-        # that job's cache is a superset of what this one needs and serves its
-        # misses. A second copy would buy nothing and would spend the
-        # repository's 10 GB Actions cache quota twice for one set of objects.
-        uses: actions/cache/restore@v4
-        with:
-          path: /root/.cache/ccache
-          key: ccache-jazzy-${{ matrix.sanitizer }}-${{ github.sha }}
-          restore-keys: |
-            ccache-jazzy-${{ matrix.sanitizer }}-
-
-      - name: Install dependencies
-        run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
-          source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
-
-      - name: Redirect heavy build output to /mnt
-        run: |
-          # Same reasoning as the workspace sanitizer jobs, and the same need:
-          # the chain built here still includes the gateway.
-          mkdir -p /mnt/gw/build /mnt/gw/tmp
-          ln -sfn /mnt/gw/build build
-          df -h / /mnt
-
-      - name: Build with ${{ matrix.name }}
-        env:
-          CCACHE_DIR: /root/.cache/ccache
-          CCACHE_MAXSIZE: ${{ matrix.ccache_size }}
-          CCACHE_SLOPPINESS: pch_defines,time_macros
-          TMPDIR: /mnt/gw/tmp
-        run: |
-          source /opt/ros/jazzy/setup.bash
-          ccache -z
-          # --packages-up-to rather than the workspace: the chain reaches the
-          # gateway, the fault manager and ros2_medkit_integration_tests, which
-          # is a test dependency and is where the launch helpers and the demo
-          # nodes the end-to-end scenarios start actually live.
-          colcon build --symlink-install \
-            --packages-up-to ros2_medkit_graph_watchdog \
-            --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-              -DSANITIZER=${{ matrix.cmake_sanitizer }} \
-            --event-handlers console_direct+
-          ccache -s
-          ./scripts/ccache_report.sh jazzy-${{ matrix.sanitizer }}-graph-watchdog
-          df -h / /mnt
-
-      - name: Extend test timeouts for sanitizer overhead
-        run: |
-          # The same generic x3 rewrite the workspace sanitizer jobs apply - see
-          # the comment in sanitizer-asan for why it is not a list of literals.
-          find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
-          find build/ -name "CTestTestfile.cmake" -exec cat {} + \
-            | grep -oE 'TIMEOUT "[0-9]+"' | sort -t'"' -k2 -n | uniq -c
-
-      - name: Run graph_watchdog tests with ${{ matrix.name }}
-        timeout-minutes: 45
-        env:
-          # Same factor as the ctest TIMEOUT rewrite above, for the wall-clock
-          # budgets tests assert internally - ctest's clock cannot reach those.
-          MEDKIT_TEST_TIME_SCALE: 3
-          # Lets tests size instrumented-only-expensive resources down.
-          MEDKIT_TEST_SANITIZED: 1
-        run: |
-          if [ "${{ matrix.sanitizer }}" = "tsan" ]; then
-            TSAN_OPTIONS="halt_on_error=0:history_size=4:suppressions=$(pwd)/tsan_suppressions.txt"
-            export TSAN_OPTIONS
-          else
-            # detect_leaks=0: FastDDS allocator leaks on shutdown (not our code)
-            # new_delete_type_mismatch=0: ROS 2 DDS scalar/array new/delete mismatch
-            export ASAN_OPTIONS=halt_on_error=1:detect_leaks=0:new_delete_type_mismatch=0
-            export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
-          fi
-          source /opt/ros/jazzy/setup.bash
-          source install/setup.bash
-          cd build/ros2_medkit_graph_watchdog
-          ctest -j1 -LE "linter" --output-on-failure
-
-      - name: Show test results
-        if: always()
-        run: |
-          colcon test-result --test-result-base build/ros2_medkit_graph_watchdog \
-            --verbose 2>/dev/null || true
 
   # The one check branch rules require from this workflow. A matrix job skipped by
   # its `if` does not report its per-entry checks, so the rules cannot require them.
@@ -715,7 +829,7 @@ jobs:
   # stays out: it is advisory.
   quality-ok:
     if: always()
-    needs: [changes, format-lint, sanitizer-asan, sanitizer-tsan, sanitizer-graph-watchdog]
+    needs: [changes, test-wait-gate, format-lint, sanitizer-asan, sanitizer-tsan]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -733,3 +847,48 @@ jobs:
             echo "::error::required jobs did not pass: ${bad//$'\n'/ }"
             exit 1
           fi
+
+  # The test ledger's rows of this run attempt: each test's result and duration
+  # from the ctest-junit-* artifacts above, and each job's minutes. Two REST
+  # calls; the daily test-ledger.yml reads the one artifact this writes, so the
+  # ledger costs about one call per run instead of one per artifact. Skipped
+  # when the run is cancelled; a cancelled job is left out of the rows.
+  test-ledger-rows:
+    if: ${{ !cancelled() }}
+    # Every other job, so all their minutes are final.
+    needs:
+      - changes
+      - test-wait-gate
+      - format-lint
+      - clang-tidy
+      - sanitizer-asan
+      - sanitizer-tsan
+      - quality-ok
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci_test_ledger.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download this attempt's ctest results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ctest-junit-*-a${{ github.run_attempt }}
+          path: junit
+
+      - name: Ledger rows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_test_ledger.py rows --workflow quality.yml --junit-dir junit --out rows
+
+      - name: Upload the ledger rows
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-ledger-rows
+          retention-days: 7
+          path: rows/

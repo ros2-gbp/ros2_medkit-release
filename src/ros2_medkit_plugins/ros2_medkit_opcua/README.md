@@ -192,7 +192,7 @@ A write-capable build restores everything above; nothing else differs.
 | GET | `/apps/{id}/x-plc-data` | All OPC-UA values for entity (with units, types, timestamps) |
 | GET | `/apps/{id}/x-plc-data/{name}` | Single data point value |
 | POST | `/apps/{id}/x-plc-operations/set_{name}` | Write value to PLC (`{"value": 75.0}`) - write-capable build only; not registered otherwise |
-| GET | `/components/{id}/x-plc-status` | Connection state, poll stats, active alarms, and `write_capable` - the write surface of the plugin object itself |
+| GET | `/components/{id}/x-plc-status` | Connection state, poll stats, active alarms, and `write_capable` - the write surface of the plugin object itself. Served for the plugin's own component only. Any other component answers 404 `resource-not-found` |
 
 ### Standard SOVD (provided by gateway)
 
@@ -206,7 +206,7 @@ A write-capable build restores everything above; nothing else differs.
 ### Example Responses
 
 **Live PLC data:**
-```json
+```text
 GET /api/v1/apps/tank_process/x-plc-data
 
 {
@@ -224,8 +224,27 @@ GET /api/v1/apps/tank_process/x-plc-data
 `writable` is `false` on every item in the default read-only build, whatever the
 node map or the server says.
 
+`GET /api/v1/apps/{id}/data` serves the same points and adds an `x-medkit` block
+with the snapshot's `connected` flag and `timestamp`, in the encoding of the
+`x-plc-data` route:
+
+```text
+GET /api/v1/apps/tank_process/data
+
+{
+  "items": [ ... ],
+  "x-medkit": {"connected": true, "timestamp": 1774185903}
+}
+```
+
+While the link is down the poller keeps the last values and does not touch the
+snapshot time, so `connected` is `false` and `timestamp` is the time of the last
+poll or data change before the poller saw the link down. A freeze frame of a loss-of-comms fault carries both as
+`connected` and `source_timestamp`, and a fault-trigger rule on these values holds its state while `connected` is
+`false`.
+
 **Write to PLC:**
-```json
+```text
 POST /api/v1/apps/fill_pump/x-plc-operations/set_pump_speed
 {"value": 80.0}
 
@@ -233,7 +252,7 @@ POST /api/v1/apps/fill_pump/x-plc-operations/set_pump_speed
 ```
 
 **PLC connection status:**
-```json
+```text
 GET /api/v1/components/openplc_runtime/x-plc-status
 
 {
@@ -245,15 +264,43 @@ GET /api/v1/components/openplc_runtime/x-plc-status
   "write_capable": false,
   "poll_count": 142,
   "error_count": 0,
+  "last_error": "",
   "node_count": 5,
+  "unresolved_browse_paths": [],
   "active_alarms": []
 }
 ```
+
+`unresolved_browse_paths` lists the `browse_path` entries that have no NodeId on
+the live session: never resolved, or resolved on an earlier session only. They
+are not read until a session has them (see "Addressing nodes by browse path").
+
+`last_error` says why the link last failed, as the OPC UA status name: a failed
+connect (`BadCertificateUntrusted` when the server's certificate is not in the
+trust list, the status of the server's ERR message such as
+`BadSecurityChecksFailed` when the server does not trust the client's
+certificate, `BadUserAccessDenied` for a refused user, `BadTimeout` or
+`BadConnectionClosed` for a server that does not answer), a session that dropped,
+or a value read the server refused. open62541 ends a connect whose channel was
+refused with `BadConnectionClosed` and only logs why, so the client takes the
+reason from its certificate check and from the server's ERR message. It is `BadConfigurationError` when the
+client's own certificate, key or security settings could not be applied. It is
+empty after a connect that succeeded, until something fails again, so a value
+next to `connected: true` is a read that failed in this session. The route never
+waits for a connect in progress to answer.
 
 `write_capable` is the build, not a setting: `false` in the default read-only
 build, `true` only in one built with `-DMEDKIT_OPCUA_READ_ONLY=OFF`. An absent
 `x-plc-operations` capability alone does not say this, because a write-capable
 build whose node map marks nothing writable shows the same absence.
+
+The status describes the plugin's own OPC UA session, so it is served only under
+the component the plugin introspects (`openplc_runtime` above). When the plugin
+re-derives its component id from the device, the id `/components` still lists
+keeps answering until the next discovery refresh lists the new one. Any other
+component in the gateway, for example one another plugin introspects, answers
+404 `resource-not-found`, the same answer the data route gives an entity with no
+mapped points.
 
 ## Finding Node IDs on your PLC
 
@@ -296,7 +343,8 @@ component_id: openplc_runtime
 component_name: OpenPLC Runtime
 
 nodes:
-  - node_id: "ns=2;i=1"          # OPC-UA NodeId (numeric or string)
+  - node_id: "ns=2;i=1"          # OPC-UA NodeId (numeric or string), or
+                                  # browse_path: (see "Addressing nodes by browse path")
     entity_id: tank_process       # SOVD app this belongs to
     data_name: tank_level         # Data point name in REST API
     display_name: Tank Level
@@ -373,6 +421,60 @@ nodes:
           fault_code: VFD_OVERCURRENT
           severity: ERROR
 
+  # State register: a machine state machine (for example the ISA-TR88 state
+  # numbers) has many healthy values. `ok_values` lists the ones beside
+  # `ok_value`, so they do not raise the catch-all.
+  - node_id: "ns=2;s=Machine.State"
+    entity_id: machine
+    data_name: state
+    data_type: int
+    fault_enum:
+      ok_value: 6                  # Execute
+      ok_values: [1, 2, 3, 4, 5, 7, 13, 14, 15, 16, 17]
+      codes:
+        - code: 9
+          fault_code: MACHINE_ABORTED
+          severity: ERROR
+    # Not raised while the gate point reads one of `values` (a planned stop,
+    # changeover or setup mode). A fault raised before the gate matched is
+    # kept until the state itself clears it.
+    inhibit_when:
+      node_id: "ns=2;s=Machine.UnitMode"   # another entry under nodes:
+      values: [2, 3]
+
+  - node_id: "ns=2;s=Machine.StopReason"
+    entity_id: machine
+    data_name: stop_reason
+    data_type: int
+    fault_enum:
+      ok_values: [10, 11]          # planned stop reasons
+      codes:
+        - code: 101
+          fault_code: MACHINE_JAM
+    # Evaluated only while the gate point reads one of `values`; outside them
+    # the faults of this point clear. For a reason that stays latched after
+    # the machine runs again.
+    only_when:
+      node_id: "ns=2;s=Machine.State"
+      values: [2, 9]
+
+  - node_id: "ns=2;s=Machine.UnitMode"
+    entity_id: machine
+    data_name: unit_mode
+    data_type: int
+
+# A gate names another `nodes:` entry by its `node_id`, written the same way,
+# and compares that point's integer value. The load fails when the gate point
+# is not in the map, is the entry itself, or `values` is not a non-empty list
+# of integers. The gate point must be a `node_id` entry, the gated entry may
+# be a `browse_path` one. Until the gate point has been read once the rule is ungated.
+# Under a subscription a gated point and its gate that change in one publish
+# response are evaluated together, and after a reconnect a gated point is not
+# evaluated until its gate point has reported again.
+# Gates work with all three detection modes. A gate is applied before
+# `raise_after_samples` / `raise_after_ms`: a fault a gate holds back does not
+# wait, and its wait starts when the gate lets it through.
+
 # The three modes (`alarm`, `status_bits`, `fault_enum`) are evaluated by the
 # shared `ros2_medkit_fault_detection` module so every protocol plugin maps raw
 # values to faults identically. They are mutually exclusive on a single node.
@@ -411,13 +513,14 @@ nodes:
 # is not listed in `active_alarms` on `x-plc-status`. Out-of-range values are
 # clamped with a warning.
 #
-# Fault codes must be globally unique across ALL fault sources - every `alarm` /
-# `status_bits` / `fault_enum` entry AND every `event_alarms` entry (including
-# each of its `mappings[].fault_code`) - regardless of which entity owns them. The fault manager keys and clears faults by
-# fault_code alone, so a code reused on two sources (even on different entities,
-# even one polled and one event-driven) would flap raise/clear or clear the other
-# source's fault. The loader rejects the whole file at load with an actionable
-# error naming both sources.
+# Fault codes must be unique across ALL fault sources in this file - every
+# `alarm` / `status_bits` / `fault_enum` entry AND every `event_alarms` entry
+# (including each of its `mappings[].fault_code`) - regardless of which entity
+# owns them. The reason is this plugin's own shared `FaultTransitionTracker`,
+# which is keyed by fault_code alone: two sources emitting one code would
+# alternately raise and clear it every cycle, before either report is sent. The
+# loader rejects the whole file at load with an actionable error naming both
+# sources.
 
 # Native OPC-UA AlarmConditionType events (issue #386). Subscribes to alarms
 # defined inside the PLC (Siemens Program_Alarm / ProDiag, Beckhoff TF6100,
@@ -485,6 +588,58 @@ curl -X POST http://localhost:8080/api/v1/apps/tank_process/operations/acknowled
 ```
 
 See `design/index.rst` for the full state machine table and vendor matrix.
+
+### Addressing nodes by browse path (`browse_path`)
+
+A companion specification (OPC 40010 Robotics, Machinery, PackML, ...) fixes
+the BrowseNames of its nodes and the namespace they live in, but not their
+NodeIds and not the namespace index: the server picks both, and may number
+its namespaces differently after a restart. A node map written against one
+server's NodeIds is a map of that server. `browse_path` addresses a node by
+the names the specification gives it instead:
+
+```yaml
+namespaces:                      # alias -> namespace URI
+  di: "http://opcfoundation.org/UA/DI/"
+  rob: "http://opcfoundation.org/UA/Robotics/"
+
+nodes:
+  - browse_path: "di:DeviceSet/*/rob:SafetyStates/*/di:ParameterSet/rob:EmergencyStop"
+    entity_id: robot_safety
+    data_name: emergency_stop
+    data_type: bool
+    alarm: {fault_code: ROBOT_EMERGENCY_STOP, severity: ERROR, threshold: 0.5, above_threshold: true}
+```
+
+- The path starts at the Objects folder. Each step is `<alias>:<BrowseName>`
+  (alias from `namespaces:`), `<index>:<BrowseName>` for a namespace given by
+  index, or `*` for any child - the instance the specification leaves to the
+  vendor to name, such as the robot under `MotionDevices`. A `/` or `\` inside
+  a BrowseName is escaped with `\`. The last step must name a Variable.
+- An entry has either `node_id` or `browse_path`, never both. Everything else
+  (`entity_id`, `data_name`, `alarm` / `status_bits` / `fault_enum`, ...) is
+  the same, and fault codes stay unique across both kinds.
+- The path is resolved by browsing once a session is up, before the poller
+  subscribes. Until then the entry is not served. A path the server does not
+  have is logged and tried again on the next session. Every new session walks
+  every path again, so a server that restarted with its namespaces in another
+  order is followed to the new NodeIds.
+- Under a `*` the children are tried in the server's browse order and the first
+  that completes the path wins. That is unambiguous while the server has one
+  such instance; with two robots on one controller, name the robot instead of
+  `*`. The walk looks at no more than 2000 children per path.
+- A `browse_path` entry wins over an `auto_browse` entry for the same node.
+- A path that an entry already in the map no longer finds on a new session is
+  logged and listed in `unresolved_browse_paths` on `x-plc-status`. The entry
+  keeps the NodeId of the session before, but that NodeId may name another
+  node now, so the entry rests until a session resolves its path again: it is
+  not read or subscribed, `x-plc-data` shows it with `value: null`, nothing is
+  published on its topic, and its detection rule neither raises nor clears. A
+  fault it raised before stays as it is until the path resolves and the node
+  is read again. The same holds while the paths are walked after a reconnect.
+- Write-capable build only: a write to such an entry is refused with 503.
+- Read-only: resolving uses Browse and reads the server's NamespaceArray,
+  nothing else.
 
 ### auto_browse (zero-config discovery)
 
@@ -566,6 +721,11 @@ request anybody made.
 The JSON/ROS-param form takes precedence over whatever the node-map YAML's
 `auto_browse:` block set, mirroring how environment variables override the
 rest of the plugin's YAML config.
+Without `enabled`, the ROS-param form turns the walk on only when it sets a
+walk knob (`root_nodes`, `max_depth`, `max_nodes`, `namespace_allow`,
+`namespace_deny`). `infer_writable` or `read_initial_values` alone keep the
+node map's own setting, so a read-only guard beside a curated node map with
+`auto_browse: false` does not start a walk.
 
 ### Zero-config native A&C (`auto_alarms`)
 
@@ -621,9 +781,9 @@ no node-map file required.
   SourceNode + EventType + Message. The SourceNode is folded into every tier so
   two distinct conditions sharing a ConditionName/SourceName but sitting on
   different sources (e.g. two identical FB instances each raising
-  "Overpressure") never collapse onto one code - the fault manager keys/clears
-  by code alone, so a collision would let one condition's clear wipe the
-  other's still-active fault. Message is NOT folded into the slug tiers, so a
+  "Overpressure") never collapse onto one code - the shared transition tracker
+  is keyed by code alone, so a collision would flap raise/clear between the two
+  conditions every cycle. Message is NOT folded into the slug tiers, so a
   condition whose Message differs between its active and inactive notifications
   still maps to one code. The hash tier additionally folds in the Message
   deliberately - a real Siemens S7-1500 multiplexes every `Program_Alarm` of
@@ -688,12 +848,13 @@ ros2_medkit_gateway:
 | `auto_browse` | `false` | Boolean or object; recursively discover the SOVD tree from the live address space instead of (or in addition to) `node_map_path` - see above |
 | `auto_alarms` | `false` | Boolean or object; subscribe a server EventNotifier and auto-derive a fault per AlarmCondition with no per-alarm `event_alarms` mapping - the zero-config native A&C surface (see above) |
 | `poll_interval_ms` | `1000` | Polling interval in ms (clamped to [100, 60000]) |
+| `reconnect_interval_ms` | `5000` | Wait after the first failed connect while the server is down. Each further failure doubles it, up to 60 s, or up to the discovery `interval_s` while discovery re-scans, but never below this value (out of range [100, 60000] ms or not an integer is refused with a warning and the default is kept) |
 | `prefer_subscriptions` | `false` | Use OPC-UA subscriptions instead of polling |
-| `subscription_interval_ms` | `500` | Publishing interval for OPC-UA subscriptions when `prefer_subscriptions: true`. Between two polls the client is also iterated at this interval (at least 20 ms apart, at most once per poll), so changes arrive at this cadence and not once per `poll_interval_ms` |
+| `subscription_interval_ms` | `500` | Publishing interval for OPC-UA subscriptions when `prefer_subscriptions: true`. Between two polls the client is also iterated at this interval (at least 20 ms apart, at most once per poll), so changes arrive at this cadence and not once per `poll_interval_ms`. Before the plugin creates its data subscription, at start and after every reconnect, it reads every subscribed point once, so values are served as soon as the session is up. No subscription exists during the read, so no publish can carry a newer value. For `raise_after_*` the read counts as a data change |
 | `condition_replay_strategy` | `auto` | Active-condition replay on reconnect: `method`, `read`, `auto`, `off` (see below) |
 | `require_confirm_for_clear` | `true` | Require both Acknowledge AND Confirm before a native alarm auto-clears. Set `false` for Confirm-less servers (e.g. Siemens S7-1500) so alarms clear on Acknowledge alone (see below) |
 | `comms_lost_fault_enabled` | `true` | Raise a component-scoped `PLC_COMMS_LOST` fault when the connection stays down, and clear it on every successful connect (issue #496) |
-| `comms_lost_debounce_ms` | `5000` | Continuous down time before `PLC_COMMS_LOST` is raised (debounces reconnect blips; clamped to [0, 3600000] ms, with a warning) |
+| `comms_lost_debounce_ms` | `5000` | Continuous down time before `PLC_COMMS_LOST` is raised, checked at each reconnect attempt, so a long `reconnect_interval_ms` delays the raise (debounces reconnect blips; clamped to [0, 3600000] ms, with a warning) |
 | `comms_lost_severity` | `ERROR` | SOVD severity bucket for the `PLC_COMMS_LOST` fault |
 | `fault_service_timeout_ms` | `5000` | How long a fault-store read may stay outstanding before the `PLC_COMMS_LOST` decision is owed again (out of range [100, 600000] ms is refused with a warning and the previous value is kept) |
 | `discovery.enabled` | `false` | Opt-in read-only PLC network discovery (auto endpoint). See below |
@@ -785,8 +946,9 @@ How it works:
    adopts the server it is **bound** to at whatever address it now answers on,
    logging the swap at INFO. The re-scan is consulted once per reconnect attempt, and those are
    spaced by an exponential backoff, so the backoff ceiling is capped at
-   `interval_s` while discovery is re-scanning, which is what makes the stated
-   cadence the real one: uncapped it would be `max(interval_s, backoff)`. This
+   `interval_s` while discovery is re-scanning (or at `reconnect_interval_ms`
+   if that is larger), which is what makes the stated cadence the real one:
+   uncapped it would be `max(interval_s, backoff)`. This
    covers the common race where the gateway and the PLC boot together: the
    startup scan finds nothing because the PLC is still coming up, and without a
    re-scan the plugin would retry the fallback endpoint until someone restarted
@@ -1013,8 +1175,9 @@ the plugin raises one component-scoped `PLC_COMMS_LOST` fault (a shorter blip
 during a normal reconnect does not flap it).
 
 Every successful connect - the initial one and every later reconnect - puts a
-decision about the standing `PLC_COMMS_LOST` on the poll thread. The fault
-manager keys faults by fault code and persists them, which cuts both ways: a
+decision about the standing `PLC_COMMS_LOST` on the poll thread. By default the
+fault manager keeps one record of `PLC_COMMS_LOST` for all sources (owner `*`)
+and persists it, which cuts both ways: a
 fault raised before a gateway restart is still standing while the new process
 has no memory of it, so the decision cannot rest on this process's own memory;
 and a gateway that also loads another field-bus bridge shares the one
@@ -1031,10 +1194,21 @@ that never reached its PLC: it reported under the stand-in of the configured
 `endpoint_url`, or of the client default `opc.tcp://localhost:4840` when
 discovery had found nothing, and the next process derives the same id from the
 same configuration. A PLC that changed address between the two processes is not
-covered: that row is cleared by an operator. `ClearFault` carries no source and clears the whole
-row, so a fault whose sources include a foreign one is left standing and the
-decision is logged at INFO. A `PLC_COMMS_LOST` that two bridges raised is cleared
-by an operator; the fault manager has no per-source de-assert.
+covered: that row is cleared by an operator. On a shared record the clear ends
+the record for every source, so a fault whose sources include a foreign one is
+left standing and the decision is logged at INFO; a shared `PLC_COMMS_LOST` that
+two bridges raised is cleared by an operator.
+
+The probe (`GetFault`) and the clear (`ClearFault`) carry a `source_id`: the
+component id this process raised the fault under, or its current component id
+when it raised none. The raise can be under the `opcua-<host>` stand-in, and the
+first connect renames the component to its nameplate id, so the record is
+addressed by the id it was raised under. With `PLC_COMMS_LOST` configured
+`per_source: true` in the fault manager, each bridge has its own record, and the
+probe and the clear reach only this bridge's record; another bridge's outage is
+not touched. A record raised under a stand-in by an earlier process is still
+probed under the current id, so for a `per_source` code that record is left to
+an operator.
 
 The decision is driven from the poll thread and only while the session is up, so
 a clear is never sent against a link that is down; an answer that arrives after
@@ -1176,12 +1350,15 @@ the expectations applied to it, so the two cannot drift. CI runs both legs.
 ```bash
 cd src/ros2_medkit_plugins/ros2_medkit_opcua/docker
 
-# Start OpenPLC + gateway (builds everything). Default: the read-only image.
+# Start OpenPLC + gateway + fault manager (builds everything). Default: the read-only image.
 bash scripts/start.sh
 MEDKIT_OPCUA_VARIANT=write-capable bash scripts/start.sh
 
 # Manual testing
 curl -s http://localhost:8080/api/v1/apps/tank_process/x-plc-data | jq .
+
+# The faults the PLC's alarms raise
+curl -s http://localhost:8080/api/v1/apps/tank_process/faults | jq .
 
 # Automated tests against a running pair
 bash scripts/run_integration_tests.sh
@@ -1191,8 +1368,42 @@ MEDKIT_OPCUA_VARIANT=write-capable bash scripts/run_integration_tests.sh
 bash scripts/test_all.sh
 MEDKIT_OPCUA_VARIANT=write-capable bash scripts/test_all.sh
 
-# Stop
+# Stop (keeps the gateway's state)
 bash scripts/stop.sh
+```
+
+`start.sh` mounts the named volume `ros2-medkit-opcua-state` at
+`/var/lib/ros2_medkit` in the gateway container. It holds `faults.db`, the
+entity freeze-frames (`entity_freeze_frames.db`, set by
+`entity_freeze_frame.storage.path` in `docker/gateway_params.yaml`) and the
+rosbags. `stop.sh` removes the containers and keeps the volume, so a fault
+raised before `stop.sh` is still there after the next `start.sh`, and its
+detail serves the values frozen when it confirmed, with the same
+`captured_at`. Set `OPCUA_DEMO_STATE_VOLUME` to use another volume. To start
+from a clean state, purge the volume:
+
+```bash
+bash scripts/stop.sh
+docker volume rm ros2-medkit-opcua-state
+```
+
+`start.sh` runs a `fault_manager_node` inside the gateway container, on the same
+ROS domain. It starts before `gateway_node`, and the script waits until
+`/fault_manager/report_fault` is advertised. Without a fault manager,
+`GET /api/v1/faults` answers 503 and the alarms the plugin detects are not
+stored. The fault manager log is inside the container:
+
+```bash
+docker exec gateway cat /var/lib/ros2_medkit/fault_manager.log
+```
+
+The tank heats slowly, so `PLC_HIGH_TEMP` (80 C) takes a long time to raise on
+its own. With the write-capable variant you can raise it at once:
+
+```bash
+curl -s -X PUT http://localhost:8080/api/v1/apps/tank_process/data/tank_temperature \
+  -H 'Content-Type: application/json' -d '{"value": 90.0}'
+curl -s http://localhost:8080/api/v1/faults | jq .
 ```
 
 A separate scenario covers the config-less discovery start-up race, which the
@@ -1203,6 +1414,42 @@ the gateway adopts it without a restart:
 
 ```bash
 bash src/ros2_medkit_plugins/ros2_medkit_opcua/docker/scripts/run_discovery_race_test.sh
+```
+
+Another scenario runs `fault_manager_node` and `gateway_node` in one container
+against the `test_alarm_server` fixture, with the state on a named volume. It
+checks that:
+
+- a restart serves the frame captured at confirmation, also for a fault cleared
+  while the gateway ran;
+- a frame of an earlier occurrence is discarded with a warning that names the
+  fault and the entity, and a startup frame replaces it when the fault is
+  confirmed and the server answers;
+- a fault manager that lists no fault drops nothing, and one that does not hold
+  a fault drops its frame with the warning `Entity freeze-frame: dropped the reloaded frames of <N> fault(s) the fault manager no longer holds: <codes>`;
+- subscription mode with a 60 s publishing interval serves values right after
+  start, right after a server that was down at start comes up, and right after
+  a server restart that changed a value;
+- each `entity_freeze_frame.storage.path` case works: a path, empty with
+  `triggers.storage.path`, both empty, and a path that cannot be opened.
+
+```bash
+bash src/ros2_medkit_plugins/ros2_medkit_opcua/docker/scripts/run_freeze_frame_restart_tests.sh
+```
+
+The last scenario covers the freeze frame of a loss-of-comms fault. The
+`plc_runtime` component maps no node, so the frames of `PLC_COMMS_LOST` come from
+the apps it hosts. The scenario sets a distinctive value on the server node of
+each of two hosted apps, kills the server, and asserts that the component's fault
+carries one frame per app with the value read before the link died and none for
+the component. Then the gateway container restarts, and the frames keep their
+`captured_at`. Last, the link comes back and the fault clears. The gateway stops,
+the link dies, and the gateway starts: the fault confirms again as occurrence 2
+with empty reads, and no frame of occurrence 1 is served. It runs in the
+read-only leg of the `integration-alarms` job of `opcua-plugin.yml`.
+
+```bash
+bash src/ros2_medkit_plugins/ros2_medkit_opcua/docker/scripts/run_comms_lost_frame_test.sh
 ```
 
 ### Test Coverage
@@ -1256,10 +1503,12 @@ GET /api/v1/apps/tank_process/faults
 ```
 
 When the value returns below threshold, the plugin calls the fault manager's
-`~/clear_fault` service (`/fault_manager/clear_fault`) for that fault code. That
-is the same service an operator's
-`DELETE /api/v1/apps/{app_id}/faults/{fault_code}` ends up calling, so a device
-de-assert is a clear like any other. It drops the fault's value snapshots unless
+`~/clear_fault` service (`/fault_manager/clear_fault`) for that fault code and
+the entity that reported it, which together address one record. That is the same
+service an operator's `DELETE /api/v1/apps/{app_id}/faults/{fault_code}` ends up
+calling, so a device de-assert is a clear like any other. That REST route reaches the plugin
+through `FaultProvider::clear_fault_record` with the owner the gateway resolved, so on a
+component route the clear names the hosted app that reported the record. It drops the fault's value snapshots unless
 `snapshots.retain_on_clear` is set, and its rosbag recording unless
 `snapshots.rosbag.auto_cleanup` is off or `snapshots.rosbag.max_bags_per_fault`
 keeps a history.
