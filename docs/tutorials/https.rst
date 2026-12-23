@@ -36,6 +36,9 @@ Test with curl (skip certificate verification for self-signed):
 
    curl -k https://localhost:8443/api/v1/health
 
+For a hardened deployment use ``config/gateway_params.secure.yaml``, which turns on TLS
+1.3 together with authentication and rate limiting; see ``design/hardening.rst``.
+
 Generating Development Certificates
 -----------------------------------
 
@@ -48,11 +51,12 @@ The package includes a helper script:
 
 This creates:
 
-- ``ca.crt`` - Certificate Authority certificate
-- ``server.crt`` - Server certificate
-- ``server.key`` - Server private key
-- ``client.crt`` - Client certificate (for mutual TLS)
-- ``client.key`` - Client private key
+- ``ca.pem`` - Certificate Authority certificate
+- ``ca_key.pem`` - Certificate Authority private key
+- ``cert.pem`` - Server certificate
+- ``key.pem`` - Server private key
+- ``client.pem`` - Client certificate (for mutual TLS)
+- ``client-key.pem`` - Client private key
 
 Manual Configuration
 --------------------
@@ -71,6 +75,12 @@ Manual Configuration
               cert_file: "/path/to/server.crt"
               key_file: "/path/to/server.key"
               min_version: "1.2"
+
+   TLS encrypts the traffic but does not authenticate clients. With
+   ``server.host`` ``"0.0.0.0"`` and authentication off, the gateway refuses to
+   start (protected mode): set ``MEDKIT_JWT_SECRET`` and ``MEDKIT_CLIENTS`` (see
+   :doc:`authentication`), or add ``allow_unauthenticated_remote: true`` under
+   ``server``.
 
 2. **Launch with TLS:**
 
@@ -100,10 +110,53 @@ Configuration Options
      - Path to PEM-encoded private key
    * - ``server.tls.ca_file``
      - ``""``
-     - CA certificate (for future mutual TLS)
+     - CA bundle. When set, the file must exist; it is checked against client certificates only with ``require_client_cert``
+   * - ``server.tls.require_client_cert``
+     - ``false``
+     - Require a client certificate signed by ``ca_file`` (mutual TLS)
    * - ``server.tls.min_version``
      - ``"1.2"``
-     - Minimum TLS version: ``"1.2"`` or ``"1.3"``
+     - Protocol floor of the server: ``"1.2"`` or ``"1.3"``; with TLS on, any other value stops the start
+
+Mutual TLS
+----------
+
+Set ``require_client_cert`` and name the CA that signed the client certificates:
+
+.. code-block:: yaml
+
+   ros2_medkit_gateway:
+     ros__parameters:
+       server:
+         tls:
+           enabled: true
+           cert_file: "/path/to/server.crt"
+           key_file: "/path/to/server.key"
+           ca_file: "/path/to/ca.crt"
+           require_client_cert: true
+
+A client presents its certificate with curl:
+
+.. code-block:: bash
+
+   curl --cacert ./certs/ca.pem \
+        --cert ./certs/client.pem \
+        --key ./certs/client-key.pem \
+        https://localhost:8443/api/v1/areas
+
+Without ``--cert``, or with a certificate from another CA, the handshake fails.
+The certificate does not replace a token when authentication is on.
+
+``gateway_https.launch.py`` turns mutual TLS on with ``require_client_cert:=true``
+or with a ``config_file`` that sets ``server.tls.require_client_cert: true``.
+Without a ``server.tls.ca_file`` in that file, the launch's own CA in
+``cert_dir`` signs the client certificate: the launch writes ``client.pem`` and
+``client-key.pem``, makes them again unless that CA signed them and the key is
+the certificate's, and prints a curl line with them. A ``ca_file`` the file sets
+is kept, and the client certificate must come from that CA. The launch never
+writes over it and never signs with it, even when it is ``cert_dir/ca.pem``; if
+``cert_dir`` then has no ``cert.pem`` and ``key.pem`` to reuse, the launch stops
+with an error naming the file.
 
 Using with curl
 ---------------
@@ -112,7 +165,7 @@ Using with curl
 
 .. code-block:: bash
 
-   curl --cacert ./certs/ca.crt https://localhost:8443/api/v1/areas
+   curl --cacert ./certs/ca.pem https://localhost:8443/api/v1/areas
 
 **Skip verification (development only):**
 
@@ -133,7 +186,7 @@ Using with Postman
 
 1. Go to Settings → Certificates
 2. Under "CA Certificates", click "Select File"
-3. Select your ``ca.crt`` file
+3. Select your ``ca.pem`` file
 
 Production Certificates
 -----------------------
@@ -171,7 +224,7 @@ Security Best Practices
 
    .. code-block:: bash
 
-      chmod 600 server.key
+      chmod 600 key.pem
 
 2. **Use TLS 1.3 when possible:**
 
