@@ -16,12 +16,14 @@ cmake_minimum_required(VERSION 3.8)
 project(ros2_medkit_cmake NONE)
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 
 # Install cmake modules to the ament share directory.
 # The *-extras.cmake hook adds this path to CMAKE_MODULE_PATH automatically.
 install(
   FILES
     cmake/ROS2MedkitCompat.cmake
+    cmake/ROS2MedkitYamlCpp.cmake
     cmake/ROS2MedkitCcache.cmake
     cmake/ROS2MedkitCoverage.cmake
     cmake/ROS2MedkitLinting.cmake
@@ -31,17 +33,32 @@ install(
   DESTINATION share/${PROJECT_NAME}/cmake
 )
 
-# Installed next to the modules, not in a scripts/ directory of its own, so
-# ROS2MedkitTestDomain.cmake can find them from CMAKE_CURRENT_LIST_DIR under both
-# a plain install and a --symlink-install.
+# Install helpers next to the modules so ROS2MedkitLinting.cmake and
+# ROS2MedkitTestDomain.cmake can find them from CMAKE_CURRENT_LIST_DIR under
+# both a plain install and a --symlink-install.
 install(
   PROGRAMS
+    cmake/deduplicate_compile_commands.py
     scripts/check_test_domains.py
     scripts/domain_crosstalk_peer.py
     scripts/medkit_domain.py
     scripts/medkit_domain_runner.py
     scripts/medkit_run_with_domain.py
+    scripts/medkit_test_watchdog.py
   DESTINATION share/${PROJECT_NAME}/cmake
+)
+
+# The child-process harness of the Python tests, a module on the Python path of
+# every package. It lives here because this package is a build dependency of all
+# of them, with no cycle: fault_reporter's tests cannot import a module of
+# ros2_medkit_integration_tests, whose tests depend on fault_reporter.
+ament_python_install_module(python/medkit_test_harness.py)
+
+# The shared C++ test helpers, next to the modules so ROS2MedkitTestDomain.cmake
+# finds them from CMAKE_CURRENT_LIST_DIR the same way as the scripts.
+install(
+  DIRECTORY cmake/include/
+  DESTINATION share/${PROJECT_NAME}/cmake/include
 )
 
 # The shared lint configs are files of this package and are installed next to
@@ -62,7 +79,7 @@ install(
 )
 
 if(BUILD_TESTING)
-  # Lints the domain-allocation scripts. Without this they sit outside
+  # Lints the helper scripts. Without this they sit outside
   # `colcon test -L linter` even though every package in the tree runs them.
   find_package(ament_cmake_flake8 REQUIRED)
   # Without CONFIG_FILE, ament_flake8 reads the ini bundled inside the
@@ -89,13 +106,12 @@ if(BUILD_TESTING)
   # the gate still registers after this package's own tests exist.
   cmake_language(DEFER CALL _medkit_register_domain_gate)
   cmake_language(DEFER CALL _medkit_set_domain_wait_budgets)
+  cmake_language(DEFER CALL _medkit_set_test_deadlines)
 
-  # These three drive the allocator directly: they hold coordination ports across
-  # the whole band to reach the degenerate cases (band exhausted, every domain
-  # busy), so they must not hold a domain of their own, and they must not run
-  # while a test in this package is holding one. The lock buys the second part;
-  # this package sits at the root of the dependency graph, so colcon tests it
-  # before any package that allocates domains.
+  # test_domain_band and test_domain_wrapper drive the allocator directly: they hold
+  # coordination ports across the whole band, so they hold no domain of their own
+  # and no other test may hold one while they run. The lock covers this package;
+  # CI tests the package alone, before every other one.
   ament_add_pytest_test(test_domain_band test/test_domain_band.py TIMEOUT 300)
   set_tests_properties(test_domain_band PROPERTIES LABELS "unit")
   medkit_test_needs_no_domain(test_domain_band)
@@ -115,6 +131,10 @@ if(BUILD_TESTING)
   set_tests_properties(test_lint_config PROPERTIES LABELS "unit")
   medkit_test_needs_no_domain(test_lint_config)
 
+  ament_add_pytest_test(test_clang_tidy_database test/test_clang_tidy_database.py TIMEOUT 300)
+  set_tests_properties(test_clang_tidy_database PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_clang_tidy_database)
+
   ament_add_pytest_test(test_launch_test_guard test/test_launch_test_guard.py TIMEOUT 300)
   set_tests_properties(test_launch_test_guard PROPERTIES LABELS "unit")
   medkit_test_needs_no_domain(test_launch_test_guard)
@@ -128,6 +148,19 @@ if(BUILD_TESTING)
 
   set_property(TEST test_domain_band APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
   set_property(TEST test_domain_wrapper APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
+
+  # The harness over fake children that flood the pipe, ignore SIGTERM or leave a
+  # grandchild holding the pipe. Plain processes, no ROS.
+  ament_add_pytest_test(test_test_harness test/test_test_harness.py TIMEOUT 120)
+  set_tests_properties(test_test_harness PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_test_harness)
+
+  # Drives both runners over fake tests that hang, leave processes behind or hold
+  # the output pipe. The runners take domains, so it takes the band like above.
+  ament_add_pytest_test(test_test_watchdog test/test_test_watchdog.py TIMEOUT 300)
+  set_tests_properties(test_test_watchdog PROPERTIES LABELS "integration")
+  medkit_test_needs_no_domain(test_test_watchdog)
+  set_property(TEST test_test_watchdog APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
 
   # Real ROS nodes: the control that proves the probe can see cross-talk at all,
   # and the isolated pair that must then hear nothing.

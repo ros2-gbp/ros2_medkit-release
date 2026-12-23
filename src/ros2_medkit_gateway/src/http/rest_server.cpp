@@ -21,7 +21,9 @@
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
@@ -29,6 +31,7 @@
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/http/parameter_error_classification.hpp"
+#include "ros2_medkit_gateway/core/http/request_audit.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 #include "ros2_medkit_gateway/core/managers/bulk_data_store.hpp"
 #include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
@@ -41,6 +44,7 @@
 #include "ros2_medkit_gateway/core/thread_pool_config.hpp"
 #include "ros2_medkit_gateway/dto/fault_triggers.hpp"
 #include "ros2_medkit_gateway/dto/sse_frames.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 #include "ros2_medkit_gateway/http/detail/status_recorder.hpp"
 
 #include "../openapi/route_registry.hpp"
@@ -49,6 +53,54 @@
 namespace ros2_medkit_gateway {
 
 namespace {
+
+constexpr char kAuthorizePath[] = "/auth/authorize";
+constexpr char kTokenPath[] = "/auth/token";
+constexpr char kRevokePath[] = "/auth/revoke";
+
+bool uses_oauth_client_credentials(const httplib::Request & request) {
+  std::string_view path = request.path;
+  constexpr std::string_view prefix = API_BASE_PATH;
+  if (request.method != "POST" || path.substr(0, prefix.size()) != prefix) {
+    return false;
+  }
+  path.remove_prefix(prefix.size());
+  if (!path.empty() && path.back() == '/') {
+    path.remove_suffix(1);
+  }
+  return path == kAuthorizePath || path == kTokenPath || path == kRevokePath;
+}
+
+class LoggerRequestAuditSink : public RequestAuditSink {
+ public:
+  bool write(const RequestAuditEntry & entry) override {
+    if (!logger_.enabled(log::Level::kInfo)) {
+      return false;
+    }
+
+    nlohmann::json record = {{"method", entry.method},
+                             {"path", entry.path},
+                             {"status", entry.status},
+                             {"response_time_unix_ms", entry.response_time_unix_ms}};
+    if (entry.caller) {
+      record["sub"] = entry.caller->sub;
+      record["role"] = role_to_string(entry.caller->role);
+    }
+    if (!entry.cleared_fault_codes.empty()) {
+      record["cleared_fault_codes"] = entry.cleared_fault_codes;
+    }
+    if (!entry.auto_cleared_codes.empty()) {
+      record["auto_cleared_codes"] = entry.auto_cleared_codes;
+    }
+
+    const auto line = record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    log::detail::emit(logger_, log::Level::kInfo, {__FILE__, __func__, __LINE__}, "%s", line.c_str());
+    return true;
+  }
+
+ private:
+  log::Logger logger_{"request_audit"};
+};
 
 void set_internal_server_error(httplib::Response & res, const std::string & details) {
   nlohmann::json error;
@@ -89,18 +141,50 @@ struct HttplibExceptionHandlerAdapter {
 static_assert(std::is_constructible_v<httplib::Server::ExceptionHandler, HttplibExceptionHandlerAdapter>,
               "cpp-httplib exception handler signature changed; update HttplibExceptionHandlerAdapter");
 
+/// The SOVD error code for an error status that no handler described.
+const char * error_code_for_status(int status) {
+  switch (status) {
+    case 401:
+      return ERR_UNAUTHORIZED;
+    case 403:
+      return ERR_FORBIDDEN;
+    case 404:
+      return ERR_RESOURCE_NOT_FOUND;
+    case 413:
+      return ERR_PAYLOAD_TOO_LARGE;
+    case 429:
+      return ERR_RATE_LIMIT_EXCEEDED;
+    case 501:
+      return ERR_NOT_IMPLEMENTED;
+    case 503:
+      return ERR_SERVICE_UNAVAILABLE;
+    default:
+      return status < 500 ? ERR_INVALID_REQUEST : ERR_INTERNAL_ERROR;
+  }
+}
+
 }  // namespace
 
 RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStateReader> lifecycle_reader,
                        const std::string & host, int port, const CorsConfig & cors_config,
                        const AuthConfig & auth_config, const RateLimitConfig & rate_limit_config,
-                       const RestConfig & rest_config, const TlsConfig & tls_config)
+                       const RestConfig & rest_config, const TlsConfig & tls_config,
+                       std::unique_ptr<RequestAuditSink> audit_sink)
   : services_(services)
   , host_(host)
   , port_(port)
+  , bind_wait_sec_(rest_config.bind_wait_sec)
   , cors_config_(cors_config)
   , auth_config_(auth_config)
-  , tls_config_(tls_config) {
+  , tls_config_(tls_config)
+  , audit_filter_(rest_config.audit) {
+  if (rest_config.audit.enabled && rest_config.audit.record_for != AuthRequirement::NONE) {
+    if (!audit_sink) {
+      audit_sink = std::make_unique<LoggerRequestAuditSink>();
+    }
+    request_audit_ = std::make_unique<AsyncRequestAudit>(std::move(audit_sink), AsyncRequestAudit::kDefaultCapacity,
+                                                         rest_config.audit.byte_budget);
+  }
   // Create HTTP/HTTPS server manager with a bounded request thread pool and a
   // bounded keep-alive idle timeout (issue #440). clamp_thread_count keeps the
   // pool in [1, 1024]: a pool of 0 would queue every request forever, and a
@@ -163,6 +247,7 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
   // Create handler context and domain-specific handlers
   handler_ctx_ = std::make_unique<handlers::HandlerContext>(services_, cors_config_, auth_config_, tls_config_,
                                                             auth_manager_.get(), services_.bulk_data_store());
+  handler_ctx_->set_resource_switches(rest_config.resources);
 
   // Create route registry before handlers that need it (HealthHandlers, DocsHandlers).
   // Routes are populated later in setup_routes(), but both handlers only access
@@ -174,6 +259,23 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
   // members of this server, declared in that order), so the borrowed policy
   // stays valid for as long as the registry can be asked.
   route_registry_->set_auth_policy(auth_manager_ ? auth_manager_->auth_policy() : nullptr, API_BASE_PATH);
+  // An open stream re-checks the token it was opened with, so revocation and expiry also end it. The manager
+  // outlives the registry and the HTTP server, as above.
+  if (auth_manager_) {
+    route_registry_->set_stream_auth_check(
+        [manager = auth_manager_.get()](const httplib::Request & req) -> openapi::RouteRegistry::StreamAuthCheck {
+          if (!manager->requires_authentication(req.method, req.path)) {
+            return {};
+          }
+          auto token = AuthMiddleware::extract_bearer_token(req.get_header_value("Authorization"));
+          if (!token.has_value()) {
+            return {};
+          }
+          return [manager, bearer = std::move(*token)]() {
+            return manager->validate_token(bearer).valid;
+          };
+        });
+  }
   // Read the same flag the middleware branch above reads, so the document
   // declares 429 exactly when the limiter is live.
   route_registry_->set_rate_limit_enabled(rate_limit_config.enabled);
@@ -189,8 +291,9 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
   // HealthHandlers as a null pointer and silently omit the field.
   sse_client_tracker_ = services_.sse_client_tracker();
 
-  health_handlers_ = std::make_unique<handlers::HealthHandlers>(
-      *handler_ctx_, route_registry_.get(), sse_client_tracker_, rest_config.docs_enabled, rest_config);
+  health_handlers_ =
+      std::make_unique<handlers::HealthHandlers>(*handler_ctx_, route_registry_.get(), sse_client_tracker_,
+                                                 rest_config.docs_enabled, rest_config, request_audit_.get());
   discovery_handlers_ = std::make_unique<handlers::DiscoveryHandlers>(*handler_ctx_);
   data_handlers_ = std::make_unique<handlers::DataHandlers>(*handler_ctx_);
   lifecycle_handlers_ = std::make_unique<handlers::LifecycleHandlers>(*handler_ctx_, services_.plugin_manager(),
@@ -310,9 +413,57 @@ void RESTServer::setup_pre_routing_handler() {
     return httplib::Server::HandlerResponse::Handled;
   };
 
+  if (auth_middleware_ || request_audit_) {
+    // cpp-httplib calls this for early errors as well as routed responses, after status
+    // and ranges are resolved and before streaming a body or writing response headers.
+    srv->set_post_routing_handler([this](const httplib::Request & req, httplib::Response & res) {
+      auto & active = http::detail::request_context;
+      auto context = std::exchange(active, {});
+      if (!request_audit_) {
+        return;
+      }
+      try {
+        const auto response_time = std::chrono::system_clock::now();
+        if (context.request != &req) {
+          context = {};
+          context.audit_eligible = audit_filter_.records(req.method, req.path);
+        }
+        if (!context.audit_eligible) {
+          return;
+        }
+        if (!context.audit_entry_complete) {
+          request_audit_->record_drop();
+          return;
+        }
+        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(response_time.time_since_epoch());
+        request_audit_->enqueue({req.method, req.path, res.status, timestamp.count(), std::move(context.caller),
+                                 std::move(context.cleared_fault_codes), std::move(context.auto_cleared_codes)});
+      } catch (...) {
+        // Auditing is best-effort. The already selected response must still go out.
+        request_audit_->record_drop();
+      }
+    });
+  }
+
   // Set up pre-routing handler for CORS and Authentication
   // This handler runs before any route handler
   srv->set_pre_routing_handler([this, handled](const httplib::Request & req, httplib::Response & res) {
+    auto & context = http::detail::request_context;
+    if (auth_middleware_ || request_audit_) {
+      context = {};
+      context.request = &req;
+      if (request_audit_) {
+        try {
+          if (audit_filter_.records(req.method, req.path)) {
+            context.audit_eligible = true;
+            context.audit_cascade_bytes_left = request_audit_->byte_budget();
+          }
+        } catch (...) {
+          request_audit_->record_drop();
+        }
+      }
+    }
+
     // 1. Handle CORS (existing logic)
     if (cors_config_.enabled) {
       std::string origin = req.get_header_value("Origin");
@@ -329,8 +480,10 @@ void RESTServer::setup_pre_routing_handler() {
         }
       }
 
-      // 2. Handle preflight OPTIONS requests
-      if (req.method == "OPTIONS") {
+      // 2. A preflight is an OPTIONS with Access-Control-Request-Method. A browser cannot
+      // authenticate it, so it is answered here, before metering and authentication.
+      // Any other OPTIONS is an ordinary request.
+      if (req.method == "OPTIONS" && req.has_header("Access-Control-Request-Method")) {
         if (origin_allowed) {
           res.set_header("Access-Control-Max-Age", std::to_string(cors_config_.max_age_seconds));
           res.status = 204;
@@ -341,28 +494,47 @@ void RESTServer::setup_pre_routing_handler() {
       }
     }
 
-    // 3. Rate limiting check. If rejected, return Handled (CORS headers already set)
-    if (rate_limiter_ && rate_limiter_->is_enabled() && req.method != "OPTIONS") {
-      auto rl_result = rate_limiter_->check(req.remote_addr, req.path);
-      RateLimiter::apply_headers(rl_result, res);
-      if (!rl_result.allowed) {
-        RateLimiter::apply_rejection(rl_result, res);
-        return handled(req, res);
+    // 3. Meter every request that is not a preflight. Limiter state is written in step 5,
+    // once the caller is known.
+    bool rate_limited = false;
+    bool rate_metered = false;
+    RateLimitResult rl_result;
+    if (rate_limiter_ && rate_limiter_->is_enabled()) {
+      rl_result = rate_limiter_->check(req.remote_addr, req.path);
+      rate_limited = !rl_result.allowed;
+      rate_metered = true;
+    }
+
+    // 4. Authentication
+    if (auth_middleware_ && auth_middleware_->is_enabled() && !uses_oauth_client_credentials(req)) {
+      auto auth_request = AuthMiddleware::from_httplib_request(req);
+
+      // A throttled public request can skip optional identity verification. Protected
+      // routes retain their existing 401/429 ordering.
+      if (!rate_limited || auth_middleware_->requires_authentication(auth_request)) {
+        if (AuthMiddleware::rate_limit_precedes_validation(rate_limited, auth_request.authorization_header.has_value(),
+                                                           true)) {
+          RateLimiter::apply_bare_rejection(res);
+          return handled(req, res);
+        }
+
+        auto result = auth_middleware_->process(auth_request);
+        context.caller = std::move(result.caller);
+
+        if (!result.allowed) {
+          AuthMiddleware::apply_to_response(result, res);
+          return handled(req, res);
+        }
       }
     }
 
-    // 1. Handle CORS (existing logic)
-
-    // Handle Authentication if enabled
-    if (auth_middleware_ && auth_middleware_->is_enabled()) {
-      // Use AuthMiddleware to process the request
-      auto auth_request = AuthMiddleware::from_httplib_request(req);
-      auto result = auth_middleware_->process(auth_request);
-
-      if (!result.allowed) {
-        AuthMiddleware::apply_to_response(result, res);
-        return handled(req, res);
-      }
+    // 5. The caller passed authentication or the route needs none: the limiter may speak.
+    if (rate_metered) {
+      RateLimiter::apply_headers(rl_result, res);
+    }
+    if (rate_limited) {
+      RateLimiter::apply_rejection(rl_result, res);
+      return handled(req, res);
     }
 
     return httplib::Server::HandlerResponse::Unhandled;
@@ -391,9 +563,11 @@ void RESTServer::setup_global_error_handlers() {
       return;
     }
 
+    // A body-less error is written by cpp-httplib before or instead of a handler: 400, 404 (no route), 413, 414
+    // and 416. The code and the message name that status.
     nlohmann::json error;
-    error["error_code"] = ERR_RESOURCE_NOT_FOUND;
-    error["message"] = "Resource not found";
+    error["error_code"] = error_code_for_status(res.status);
+    error["message"] = httplib::status_message(res.status);
     error["parameters"] = nlohmann::json::object();
     error["parameters"]["status"] = res.status;
 
@@ -423,6 +597,21 @@ void RESTServer::set_aggregation_manager(AggregationManager * mgr) {
 
 RESTServer::~RESTServer() {
   stop();
+  if (request_audit_) {
+    request_audit_->drain();
+    if (audit_dropped_writes() > 0) {
+      MEDKIT_LOG_WARN(log::Logger("rest_server"), "Request audit dropped %zu entries (sink healthy: %s)",
+                      audit_dropped_writes(), audit_healthy() ? "true" : "false");
+    }
+  }
+}
+
+std::size_t RESTServer::audit_dropped_writes() const {
+  return request_audit_ ? request_audit_->audit_dropped_writes() : 0;
+}
+
+bool RESTServer::audit_healthy() const {
+  return !request_audit_ || request_audit_->audit_healthy();
 }
 
 void RESTServer::setup_routes() {
@@ -538,48 +727,35 @@ void RESTServer::setup_routes() {
 #endif
 
   // === Config-less fault-trigger (threshold-rule) routes (issue #235) ===
-  // Registered through RouteRegistry's raw() escape hatch (no typed DTO), so
-  // the CRUD is part of the generated OpenAPI spec / Swagger UI / endpoint
-  // list instead of being invisible to /api/v1/docs. Mounted at
-  // .../fault-triggers - a sibling of the SOVD notification `/triggers`
-  // collection, never overloading it. GET is public; POST/DELETE follow the
-  // gateway's write-auth policy (global pre-routing middleware).
   {
-    auto ft_json_error = [](httplib::Response & res, int status, const std::string & message,
-                            const char * error_code = nullptr) {
-      nlohmann::json err;
-      err["error_code"] = error_code ? error_code : (status == 404 ? ERR_RESOURCE_NOT_FOUND : ERR_INVALID_PARAMETER);
-      err["message"] = message;
-      res.status = status;
-      res.set_content(err.dump(2), "application/json");
+    constexpr unsigned int retry_after_seconds = 1;
+    const ErrorInfo engine_starting{ERR_SERVICE_UNAVAILABLE,
+                                    "The fault-trigger engine is still starting; retry shortly", 503,
+                                    nlohmann::json{{"resource", "fault-triggers"}}};
+    // Disabled resources are replaced by turn_off_resources before routing.
+    // For an enabled resource, the engine can appear after the REST server starts.
+    const auto engine_ready = [this] {
+      return services_.fault_trigger_engine() != nullptr;
     };
-
-    // The engine only exists when the feature is on and at least one plugin is
-    // loaded. That is the same "route mounted, backend absent" shape as the
-    // `/updates` and `/triggers` gates, so it answers the same way they do:
-    // 501 not-implemented. The 404 it used to answer said the *rule collection*
-    // did not exist, which is indistinguishable from an unknown app and told a
-    // client to go looking for an id instead of enabling a feature.
-    auto ft_engine_absent = [ft_json_error](httplib::Response & res) {
-      ft_json_error(res, 501, "fault-trigger engine is not enabled", ERR_NOT_IMPLEMENTED);
+    const auto to_dto = [](const FaultTriggerRule & rule) {
+      return dto::FaultTriggerRule{rule.id,         rule.data_name, rule.op,    rule.threshold,
+                                   rule.fault_code, rule.severity,  rule.active};
     };
 
     route_registry_
-        ->raw("get", "/apps/{app_id}/fault-triggers",
-              [this, ft_engine_absent](const httplib::Request & req, httplib::Response & res) {
-                auto * engine = services_.fault_trigger_engine();
-                if (!engine) {
-                  ft_engine_absent(res);
-                  return;
-                }
-                const std::string app_id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
-                nlohmann::json items = nlohmann::json::array();
-                for (const auto & r : engine->list(app_id)) {
-                  items.push_back(FaultTriggerEngine::rule_to_json(r));
-                }
-                res.status = 200;
-                res.set_content(nlohmann::json{{"items", items}}.dump(2), "application/json");
-              })
+        ->get<dto::FaultTriggerRuleList>(
+            "/apps/{app_id}/fault-triggers",
+            [this, to_dto](http::TypedRequest req) -> http::Result<dto::FaultTriggerRuleList> {
+              const auto app_id = req.path_param("1");
+              if (!app_id) {
+                return tl::make_unexpected(app_id.error());
+              }
+              dto::FaultTriggerRuleList result;
+              for (const auto & rule : services_.fault_trigger_engine()->list(*app_id)) {
+                result.items.push_back(to_dto(rule));
+              }
+              return result;
+            })
         .tag("FaultTriggers")
         .requires_role(UserRole::VIEWER)
         .summary("List fault-trigger rules")
@@ -588,58 +764,46 @@ void RESTServer::setup_routes() {
             "and auto-clears on recovery.")
         .operation_id("listFaultTriggers")
         .path_param("app_id", "App (entity) the rules are scoped to")
-        // 501 when the engine is not running (feature off, or no plugin loaded).
-        .errors({501})
-        // `array of object` said nothing about a rule. The schema now comes
-        // from the same descriptor the engine's rule_to_json() field names are
-        // documented against.
-        .response<dto::FaultTriggerRuleList>(200, "Rule list");
+        .success_description("Rule list")
+        .gated_on(engine_ready, engine_starting, retry_after_seconds);
 
+    // Keep POST's legacy JSON parser behind the typed response. The generic
+    // DTO reader uses invalid-request for field errors and rejects non-boolean
+    // active values; this endpoint uses invalid-parameter and defaults active.
+    using CreatedRule = http::Created<dto::FaultTriggerRule>;
     route_registry_
-        ->raw("post", "/apps/{app_id}/fault-triggers",
-              [this, ft_json_error, ft_engine_absent](const httplib::Request & req, httplib::Response & res) {
-                auto * engine = services_.fault_trigger_engine();
-                if (!engine) {
-                  ft_engine_absent(res);
-                  return;
+        ->post<CreatedRule>(
+            "/apps/{app_id}/fault-triggers",
+            [this, to_dto](http::TypedRequest req) -> http::Result<std::pair<CreatedRule, http::ResponseAttachments>> {
+              const auto app_id = req.path_param("1");
+              if (!app_id) {
+                return tl::make_unexpected(app_id.error());
+              }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+              const std::string & raw_body = req.raw_for_framework().body;
+#pragma GCC diagnostic pop
+              nlohmann::json body;
+              try {
+                body = nlohmann::json::parse(raw_body);
+              } catch (const nlohmann::json::exception &) {
+                return tl::make_unexpected(ErrorInfo{ERR_INVALID_REQUEST, "request body is not valid JSON", 400});
+              }
+              auto created = services_.fault_trigger_engine()->create(*app_id, body);
+              if (!created) {
+                const auto & [status, message] = created.error();
+                const char * code = ERR_INVALID_PARAMETER;
+                if (status == 404) {
+                  code = ERR_ENTITY_NOT_FOUND;
+                } else if (status == 409) {
+                  code = ERR_PRECONDITION_NOT_FULFILLED;
                 }
-                const std::string app_id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
-                nlohmann::json body;
-                try {
-                  body = nlohmann::json::parse(req.body);
-                } catch (const nlohmann::json::exception &) {
-                  // Malformed request, not semantic validation - ERR_INVALID_REQUEST.
-                  ft_json_error(res, 400, "request body is not valid JSON", ERR_INVALID_REQUEST);
-                  return;
-                }
-                auto created = engine->create(app_id, body);
-                if (!created) {
-                  // The engine reports three statuses and they are three
-                  // different failures. Letting them all fall through to the
-                  // status-shaped default told a client that an unknown app was
-                  // a missing sub-resource and that a duplicate fault_code was a
-                  // malformed parameter it could fix by editing the body.
-                  const int status = created.error().first;
-                  const char * code = ERR_INVALID_PARAMETER;
-                  if (status == 404) {
-                    // The rule names an app the entity registry does not know.
-                    code = ERR_ENTITY_NOT_FOUND;
-                  } else if (status == 409) {
-                    // fault_code is the fault store's primary key, so uniqueness
-                    // is a precondition on the request, not a field format.
-                    code = ERR_PRECONDITION_NOT_FULFILLED;
-                  }
-                  ft_json_error(res, status, created.error().second, code);
-                  return;
-                }
-                // Raw route: the typed registry's automatic 201 `Location`
-                // declaration cannot reach here, so the header is set - and
-                // declared below - by hand. `req.path` already carries the API
-                // prefix, matching the form every other 201 uses.
-                res.set_header("Location", child_resource_path(req.path, created->id));
-                res.status = 201;
-                res.set_content(FaultTriggerEngine::rule_to_json(*created).dump(2), "application/json");
-              })
+                return tl::make_unexpected(ErrorInfo{code, message, status});
+              }
+              http::ResponseAttachments attachments;
+              attachments.with_location(child_resource_path(req.path(), created->id));
+              return std::make_pair(CreatedRule{to_dto(*created)}, std::move(attachments));
+            })
         .tag("FaultTriggers")
         .requires_role(UserRole::OPERATOR)
         .summary("Create a fault-trigger rule")
@@ -654,34 +818,34 @@ void RESTServer::setup_routes() {
         .operation_id("createFaultTrigger")
         .path_param("app_id", "App (entity) to scope the rule to")
         .request_body<dto::FaultTriggerRuleCreateRequest>("Fault-trigger rule definition")
-        // 501 when the engine is not running (feature off, or no plugin loaded).
-        .errors({501})
-        .response<dto::FaultTriggerRule>(201, "Created rule")
-        .response_header(
-            201, openapi::ResponseHeader{"Location",
-                                         "Absolute path of the created rule, API prefix included (`/api/v1/...`).",
-                                         nlohmann::json{{"type", "string"}, {"format", "uri-reference"}}})
-        // 400/404 come from the registry's automatic response-level
-        // GenericError $ref; only 409 needs a manual declaration.
+        .success_description("Created rule")
         .response(409, "fault_code already used by another rule",
-                  nlohmann::json{{"$ref", "#/components/schemas/GenericError"}});
+                  nlohmann::json{{"$ref", "#/components/schemas/GenericError"}})
+        .gated_on(engine_ready, engine_starting, retry_after_seconds);
 
     route_registry_
-        ->raw("delete", "/apps/{app_id}/fault-triggers/{trigger_id}",
-              [this, ft_json_error, ft_engine_absent](const httplib::Request & req, httplib::Response & res) {
-                auto * engine = services_.fault_trigger_engine();
-                if (!engine) {
-                  ft_engine_absent(res);
-                  return;
-                }
-                const std::string app_id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
-                const std::string id = req.matches.size() > 2 ? req.matches[2].str() : std::string{};
-                if (!engine->remove(app_id, id)) {
-                  ft_json_error(res, 404, "no such fault-trigger '" + id + "'");
-                  return;
-                }
-                res.status = 204;
-              })
+        ->del<http::NoContent>(
+            "/apps/{app_id}/fault-triggers/{trigger_id}",
+            [this](http::TypedRequest req) -> http::Result<http::NoContent> {
+              const auto app_id = req.path_param("1");
+              if (!app_id) {
+                return tl::make_unexpected(app_id.error());
+              }
+              const auto id = req.path_param("2");
+              if (!id) {
+                return tl::make_unexpected(id.error());
+              }
+              std::optional<FaultTriggerEngine::ClearedFault> cleared_fault;
+              auto * engine = services_.fault_trigger_engine();
+              if (!engine->remove(*app_id, *id, req.fault_audit_active() ? &cleared_fault : nullptr)) {
+                return tl::make_unexpected(
+                    ErrorInfo{ERR_RESOURCE_NOT_FOUND, "no such fault-trigger '" + *id + "'", 404});
+              }
+              if (cleared_fault) {
+                req.record_fault_clear(cleared_fault->code, cleared_fault->data);
+              }
+              return http::NoContent{};
+            })
         .tag("FaultTriggers")
         .requires_role(UserRole::OPERATOR)
         .summary("Delete a fault-trigger rule")
@@ -691,9 +855,8 @@ void RESTServer::setup_routes() {
         .operation_id("deleteFaultTrigger")
         .path_param("app_id", "App (entity) the rule is scoped to")
         .path_param("trigger_id", "Rule id as returned on create")
-        // 501 when the engine is not running (feature off, or no plugin loaded).
-        .errors({501})
-        .response(204, "Deleted");
+        .success_description("Deleted")
+        .gated_on(engine_ready, engine_starting, retry_after_seconds);
   }
 
   auto & reg = *route_registry_;
@@ -992,14 +1155,26 @@ void RESTServer::setup_routes() {
                   nlohmann::json{{"$ref", "#/components/schemas/GenericError"}})
         .response(504,
                   "The backing ROS 2 endpoint did not answer inside service_call_timeout_sec "
-                  "(not-responding). The work may still be running.",
+                  "(not-responding). The work may still be running. Through a grouping, also a bare "
+                  "operation id the cache does not hold whose lookup a contributing peer did not answer; "
+                  "nothing was started.",
                   nlohmann::json{{"$ref", "#/components/schemas/GenericError"}})
         // `parameters` is what the handler reads first for both branches (the
         // `goal` / `request` aliases are the fallbacks), and its contents are
         // the ROS service request or action goal, whose shape comes from the
-        // operation - read it from GET .../operations/{operation_id}. The
-        // example shows the envelope, which is what every operation shares.
-        .body_example(nlohmann::json{{"parameters", nlohmann::json{{"target_temperature", 85.0}}}})
+        // operation - read it from GET .../operations/{operation_id}
+        // (`x-medkit.type_info.request`, `.goal` for an action). The example is
+        // the envelope with no fields, which every operation takes (each field
+        // keeps its default): a field the request type does not have answers
+        // 400, so an example field would fail on every other operation.
+        .body_example(nlohmann::json{{"parameters", nlohmann::json::object()}})
+        // OperationHandlers::create_execution -> live_peer_operations, the one
+        // fan-out this route makes. A start dispatched to its member is not one.
+        .header_param("X-Medkit-No-Fan-Out",
+                      "Present at any value: a bare operation id a grouping's cache does not hold is not "
+                      "looked up on the aggregated peers, and is answered 404 here. It does not change a "
+                      "start the cache resolves or one with a qualified id.",
+                      false, nlohmann::json{{"type", "string"}})
         // OperationHandlers::create_execution -> validate_lock_access("operations").
         .lock_guarded()
         .operation_id(std::string("execute") + capitalize(et.singular) + "Operation");
@@ -1203,8 +1378,8 @@ void RESTServer::setup_routes() {
     // path while the typed router still owns wire framing. The single-fault
     // DELETE uses `del_alternates<NoContent, FaultClearResult>` so the ROS
     // path returns 204 while the plugin path keeps its 200 + ack-body shape.
-    // The bulk-clear DELETE returns NoContent unconditionally - the legacy
-    // plugin branch also emitted 204 after iterating the per-fault clears.
+    // The bulk-clear DELETE returns NoContent, or 500 with `failed_codes` when
+    // the clear of a record fails.
     reg.get<dto::FaultListResult>(entity_path + "/faults",
                                   [this](http::TypedRequest req) -> http::Result<dto::FaultListResult> {
                                     return fault_handlers_->list_faults(req);
@@ -1247,8 +1422,8 @@ void RESTServer::setup_routes() {
         .description(std::string("Clears a specific fault for this ") + et.singular + ".")
         // FaultHandlers::clear_fault -> validate_lock_access("faults").
         .lock_guarded()
-        // 503 when the fault store cannot be read - clear_fault reads the fault
-        // before clearing it, so it answers the same status the read does.
+        // 503 when the fault store cannot be read - clear_fault reads the
+        // records before clearing them, so it answers the status the read does.
         .errors({503})
         .operation_id(std::string("clear") + capitalize(et.singular) + "Fault");
 
@@ -1265,7 +1440,8 @@ void RESTServer::setup_routes() {
         // 503 when the fault store cannot be read - same unreachable-in-test
         // branch as the list route above.
         .errors({503})
-        .operation_id(std::string("clearAll") + capitalize(et.singular) + "Faults");
+        .operation_id(std::string("clearAll") + capitalize(et.singular) + "Faults")
+        .query<dto::FaultClearQuery>();
 
     // --- Logs ---
     // PR-403 commit 23: 3 log routes migrated to typed RouteRegistry API.
@@ -1347,11 +1523,10 @@ void RESTServer::setup_routes() {
         .description(std::string("Lists bulk-data categories (e.g., rosbag snapshots) for this ") + et.singular + ".")
         .operation_id(std::string("list") + capitalize(et.singular) + "BulkDataCategories");
 
-    reg.get<dto::Collection<dto::BulkDataDescriptor>>(
-           entity_path + "/bulk-data/{category_id}",
-           [this](http::TypedRequest req) -> http::Result<dto::Collection<dto::BulkDataDescriptor>> {
-             return bulkdata_handlers_->list_descriptors(req);
-           })
+    reg.get<dto::BulkDataDescriptorList>(entity_path + "/bulk-data/{category_id}",
+                                         [this](http::TypedRequest req) -> http::Result<dto::BulkDataDescriptorList> {
+                                           return bulkdata_handlers_->list_descriptors(req);
+                                         })
         .tag("Bulk Data")
         .requires_role(UserRole::VIEWER)
         .summary(std::string("List bulk-data descriptors for ") + et.singular)
@@ -1370,6 +1545,8 @@ void RESTServer::setup_routes() {
         .requires_role(UserRole::VIEWER)
         .summary(std::string("Download bulk-data file for ") + et.singular)
         .description("Downloads a bulk-data file (binary content).")
+        // 503: a rosbag when the fault manager does not answer the ownership check.
+        .errors({503})
         .operation_id(std::string("download") + capitalize(et.singular) + "BulkData");
 
     register_recording_routes(entity_path, et.singular);
@@ -1416,9 +1593,16 @@ void RESTServer::setup_routes() {
           .tag("Bulk Data")
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Delete bulk-data file for ") + et.singular)
-          .description(std::string("Deletes a bulk-data file for this ") + et.singular + ".")
+          .description(std::string("Deletes a bulk-data file for this ") + et.singular +
+                       ". In the `rosbags` category it deletes one recording, every file of it, once every "
+                       "fault linked to it is CLEARED or HEALED: 409 `precondition-not-fulfilled` with the "
+                       "active codes in `parameters.fault_codes` otherwise, 503 when the fault manager cannot "
+                       "answer.")
           // BulkDataHandlers::remove -> validate_lock_access("bulk-data").
           .lock_guarded()
+          // 409: a linked fault is not CLEARED or HEALED; declared here too, since the registry drops the
+          // lock 409 when locking is off. 503: the fault manager or its store did not answer a rosbag delete.
+          .errors({409, 503})
           .operation_id(std::string("delete") + capitalize(et.singular) + "BulkData");
     } else {
       // 405 stub routes for entity types that cannot host uploaded bulk-data
@@ -1466,19 +1650,10 @@ void RESTServer::setup_routes() {
     // attachments variant to emit 201 without re-introducing httplib::Response.
     // The SSE event-stream uses the `reg.sse<>` escape hatch.
     //
-    // Triggers can be optional: if the manager is absent, `.gated_on(...)`
-    // short-circuits the route with the "Triggers not available" SOVD
-    // GenericError. Expressing the gate on the registration instead of inside
-    // each lambda is what puts the 501 into the generated document.
+    // Without a trigger manager the resource is not supported:
+    // `RouteRegistry::turn_off_resources` answers these routes with 404 and
+    // leaves them out of the documents, so no handler here runs without one.
     {
-      auto triggers_available = [this] {
-        return trigger_handlers_ != nullptr;
-      };
-      ErrorInfo triggers_unavailable;
-      triggers_unavailable.code = ERR_NOT_IMPLEMENTED;
-      triggers_unavailable.message = "Triggers not available";
-      triggers_unavailable.http_status = 501;
-
       // SSE events stream - registered before CRUD routes so the more specific
       // path takes precedence in cpp-httplib's first-match routing.
       reg.sse(entity_path + "/triggers/{trigger_id}/events",
@@ -1490,11 +1665,20 @@ void RESTServer::setup_routes() {
           .summary(std::string("SSE events stream for trigger on ") + et.singular)
           .description(std::string("Server-Sent Events stream for trigger notifications on this ") + et.singular +
                        ". Each frame's `data:` field is a TriggerEventFrame. An idle stream sends "
-                       "`:keepalive` comment lines every 15s, which carry no JSON.")
-          // The frame TriggerManager builds - {timestamp, payload}, no error
-          // branch, unlike the subscription stream beside it.
+                       "`:keepalive` comment lines every 15s, which carry no JSON. The `id:` is the "
+                       "trigger's own sequence from a random start, and every open stream gets every event; "
+                       "a stream opened without `Last-Event-ID` starts with an id-only block. Lost events (more "
+                       "than the 100 the trigger holds fired before the stream read them, or a `Last-Event-ID` "
+                       "the trigger no longer holds the events after) are reported by a frame whose `error` has "
+                       "vendor_code `x-medkit-events-lost`.")
+          // {timestamp, payload | error}: TriggerManager builds both frames
+          // (events_lost_frame for the error one); TriggerHandlers sends them.
           .success_schema<dto::TriggerEventFrame>()
-          .gated_on(triggers_available, triggers_unavailable)
+          .header_param("Last-Event-ID",
+                        "Id of the last frame the client received. The stream replays the events after it "
+                        "while the trigger still holds them; any other id gets an `x-medkit-events-lost` frame "
+                        "first. Omit to start with an id-only block that gives the client its cursor.",
+                        /*required=*/false)
           // TriggerHandlers::sse_trigger_events answers 503 once the SSE
           // client limit is reached. The recorder cannot reach it: the fixture
           // never opens enough concurrent streams.
@@ -1519,11 +1703,11 @@ void RESTServer::setup_routes() {
               {"multishot", true},
               {"lifetime", 3600}})
           .success_description("Trigger created")
-          .gated_on(triggers_available, triggers_unavailable)
           // TriggerHandlers::post_trigger answers 503 when the trigger engine
           // refuses the rule or the resource subscription fails. The recorder
           // cannot reach it: the fixture's engine accepts every rule.
-          .errors({503})
+          // 501: the resource the trigger watches is not supported here.
+          .errors({501, 503})
           .operation_id(std::string("create") + capitalize(et.singular) + "Trigger");
 
       reg.get<dto::Collection<dto::Trigger>>(
@@ -1535,7 +1719,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::VIEWER)
           .summary(std::string("List triggers for ") + et.singular)
           .description(std::string("Lists all triggers configured for this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("list") + capitalize(et.singular) + "Triggers");
 
       reg.get<dto::Trigger>(entity_path + "/triggers/{trigger_id}",
@@ -1546,7 +1729,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::VIEWER)
           .summary(std::string("Get trigger for ") + et.singular)
           .description(std::string("Returns details of a specific trigger on this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("get") + capitalize(et.singular) + "Trigger");
 
       reg.put<dto::TriggerUpdateRequest, dto::Trigger>(
@@ -1558,7 +1740,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Update trigger for ") + et.singular)
           .description(std::string("Updates a trigger configuration on this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("update") + capitalize(et.singular) + "Trigger");
 
       reg.del<http::NoContent>(entity_path + "/triggers/{trigger_id}",
@@ -1569,7 +1750,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Delete trigger for ") + et.singular)
           .description(std::string("Deletes a trigger from this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("delete") + capitalize(et.singular) + "Trigger");
     }
 
@@ -1618,7 +1798,8 @@ void RESTServer::setup_routes() {
           // CyclicSubscriptionHandlers::post_subscription answers 503 when the
           // subscription manager or the event source refuses. The recorder
           // cannot reach it: both accept in the fixture.
-          .errors({503})
+          // 501: the resource subscribed to is not supported here.
+          .errors({501, 503})
           .operation_id(std::string("create") + capitalize(et.singular) + "Subscription");
 
       reg.get<dto::Collection<dto::CyclicSubscription>>(
@@ -1700,7 +1881,7 @@ void RESTServer::setup_routes() {
           // `break_lock` was not requested, `lock-not-breakable` when it was
           // but the existing lock forbids it. Acquire is the only lock verb
           // that can 409 - extend and release answer 400/403/404.
-          .errors({409, 501})  // 501: locking disabled, LockHandlers::check_locking_enabled
+          .errors({409})
           .operation_id(std::string("acquire") + capitalize(et.singular) + "Lock");
 
       reg.get<dto::Collection<dto::Lock>>(entity_path + "/locks",
@@ -1710,10 +1891,10 @@ void RESTServer::setup_routes() {
           .tag("Locking")
           .requires_role(UserRole::VIEWER)
           .summary(std::string("List locks on ") + et.singular)
-          .description(std::string("Lists all active locks on this ") + et.singular + ".")
+          .description(std::string("Lists the active lock on this ") + et.singular +
+                       ", and a lock on its id held on an entity of another type that has left discovery.")
           .header_param("X-Client-Id", "When provided, the 'owned' field indicates whether this client owns the lock",
                         false, client_id_schema)
-          .errors({501})  // Locking disabled: LockHandlers::check_locking_enabled
           .operation_id(std::string("list") + capitalize(et.singular) + "Locks");
 
       reg.get<dto::Lock>(entity_path + "/locks/{lock_id}",
@@ -1726,7 +1907,6 @@ void RESTServer::setup_routes() {
           .description(std::string("Returns details of a specific lock on this ") + et.singular + ".")
           .header_param("X-Client-Id", "When provided, the 'owned' field indicates whether this client owns the lock",
                         false, client_id_schema)
-          .errors({501})  // Locking disabled: LockHandlers::check_locking_enabled
           .operation_id(std::string("get") + capitalize(et.singular) + "Lock");
 
       reg.put<dto::ExtendLockRequest, http::NoContent>(
@@ -1745,7 +1925,7 @@ void RESTServer::setup_routes() {
           // whether or not authentication is on. 400 and 404 (invalid
           // expiration, no such lock) are in the blanket set already, and 409
           // is deliberately absent - acquire is the only verb that conflicts.
-          .errors({403, 501})  // 501: locking disabled, LockHandlers::check_locking_enabled
+          .errors({403})
           .operation_id(std::string("extend") + capitalize(et.singular) + "Lock");
 
       reg.del<http::NoContent>(entity_path + "/locks/{lock_id}",
@@ -1763,7 +1943,7 @@ void RESTServer::setup_routes() {
           // whether or not authentication is on. 400 and 404 (invalid
           // expiration, no such lock) are in the blanket set already, and 409
           // is deliberately absent - acquire is the only verb that conflicts.
-          .errors({403, 501})  // 501: locking disabled, LockHandlers::check_locking_enabled
+          .errors({403})
           .operation_id(std::string("release") + capitalize(et.singular) + "Lock");
     }
 
@@ -1833,7 +2013,7 @@ void RESTServer::setup_routes() {
                                                   false, "application/json"}})
           .success_description("Script uploaded")
           // DefaultScriptProvider::upload_script -> FileTooLarge
-          .errors({413, 501})
+          .errors({413})
           .operation_id(std::string("upload") + capitalize(et.singular) + "Script");
 
       reg.get<dto::ScriptList>(entity_path + "/scripts",
@@ -1845,7 +2025,6 @@ void RESTServer::setup_routes() {
           .summary(std::string("List scripts for ") + et.singular)
           .description(std::string("Lists all diagnostic scripts for this ") + et.singular + ".")
           // DefaultScriptProvider::list_scripts returns no backend error
-          .errors({501})
           .operation_id(std::string("list") + capitalize(et.singular) + "Scripts");
 
       reg.get<dto::ScriptMetadata>(entity_path + "/scripts/{script_id}",
@@ -1857,7 +2036,6 @@ void RESTServer::setup_routes() {
           .summary(std::string("Get script metadata for ") + et.singular)
           .description(std::string("Returns metadata of a specific script for this ") + et.singular + ".")
           // DefaultScriptProvider::get_script -> NotFound / Internal only
-          .errors({501})
           .operation_id(std::string("get") + capitalize(et.singular) + "Script");
 
       reg.del<http::NoContent>(entity_path + "/scripts/{script_id}",
@@ -1869,7 +2047,7 @@ void RESTServer::setup_routes() {
           .summary(std::string("Delete script for ") + et.singular)
           .description(std::string("Deletes a diagnostic script from this ") + et.singular + ".")
           // DefaultScriptProvider::delete_script -> ManagedScript / AlreadyRunning
-          .errors({409, 501})
+          .errors({409})
           .operation_id(std::string("delete") + capitalize(et.singular) + "Script");
 
       reg.post<http::Accepted<dto::ScriptExecution>>(
@@ -1895,7 +2073,7 @@ void RESTServer::setup_routes() {
           .body_example(nlohmann::json{{"execution_type", "now"}, {"parameters", nlohmann::json{{"iterations", 3}}}})
           .success_description("Execution started")
           // DefaultScriptProvider::start_execution -> ConcurrencyLimit
-          .errors({429, 501})
+          .errors({429})
           .operation_id(std::string("start") + capitalize(et.singular) + "ScriptExecution");
 
       reg.get<dto::ScriptExecution>(entity_path + "/scripts/{script_id}/executions/{execution_id}",
@@ -1907,7 +2085,6 @@ void RESTServer::setup_routes() {
           .summary(std::string("Get execution status for ") + et.singular)
           .description("Returns the current status of a script execution.")
           // DefaultScriptProvider::get_script -> NotFound / Internal only
-          .errors({501})
           .operation_id(std::string("get") + capitalize(et.singular) + "ScriptExecution");
 
       reg.put<dto::ScriptControlRequest, dto::ScriptExecution>(
@@ -1921,7 +2098,7 @@ void RESTServer::setup_routes() {
           .summary(std::string("Terminate script execution for ") + et.singular)
           .description("Sends a control command (e.g., terminate) to a running script execution.")
           // DefaultScriptProvider::control_execution -> NotRunning
-          .errors({409, 501})
+          .errors({409})
           .operation_id(std::string("control") + capitalize(et.singular) + "ScriptExecution");
 
       reg.del<http::NoContent>(entity_path + "/scripts/{script_id}/executions/{execution_id}",
@@ -1933,7 +2110,7 @@ void RESTServer::setup_routes() {
           .summary(std::string("Remove completed execution for ") + et.singular)
           .description("Removes a completed script execution record.")
           // DefaultScriptProvider::delete_execution -> AlreadyRunning
-          .errors({409, 501})
+          .errors({409})
           .operation_id(std::string("remove") + capitalize(et.singular) + "ScriptExecution");
     }
 
@@ -2137,11 +2314,10 @@ void RESTServer::setup_routes() {
       .description("Lists bulk-data categories for a subarea.")
       .operation_id("listSubareaBulkDataCategories");
 
-  reg.get<dto::Collection<dto::BulkDataDescriptor>>(
-         "/areas/{area_id}/subareas/{subarea_id}/bulk-data/{category_id}",
-         [this](http::TypedRequest req) -> http::Result<dto::Collection<dto::BulkDataDescriptor>> {
-           return bulkdata_handlers_->list_descriptors(req);
-         })
+  reg.get<dto::BulkDataDescriptorList>("/areas/{area_id}/subareas/{subarea_id}/bulk-data/{category_id}",
+                                       [this](http::TypedRequest req) -> http::Result<dto::BulkDataDescriptorList> {
+                                         return bulkdata_handlers_->list_descriptors(req);
+                                       })
       .tag("Bulk Data")
       .requires_role(UserRole::VIEWER)
       .summary("List bulk-data descriptors for subarea")
@@ -2159,6 +2335,8 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("Download bulk-data file for subarea")
       .description("Downloads a bulk-data file for a subarea.")
+      // 503, as on the four top-level download routes.
+      .errors({503})
       .operation_id("downloadSubareaBulkData");
 
   register_recording_routes("/areas/{area_id}/subareas/{subarea_id}", "subarea");
@@ -2174,9 +2352,9 @@ void RESTServer::setup_routes() {
       .description("Lists bulk-data categories for a subcomponent.")
       .operation_id("listSubcomponentBulkDataCategories");
 
-  reg.get<dto::Collection<dto::BulkDataDescriptor>>(
+  reg.get<dto::BulkDataDescriptorList>(
          "/components/{component_id}/subcomponents/{subcomponent_id}/bulk-data/{category_id}",
-         [this](http::TypedRequest req) -> http::Result<dto::Collection<dto::BulkDataDescriptor>> {
+         [this](http::TypedRequest req) -> http::Result<dto::BulkDataDescriptorList> {
            return bulkdata_handlers_->list_descriptors(req);
          })
       .tag("Bulk Data")
@@ -2196,6 +2374,8 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("Download bulk-data file for subcomponent")
       .description("Downloads a bulk-data file for a subcomponent.")
+      // 503, as on the four top-level download routes.
+      .errors({503})
       .operation_id("downloadSubcomponentBulkData");
 
   register_recording_routes("/components/{component_id}/subcomponents/{subcomponent_id}", "subcomponent");
@@ -2223,7 +2403,12 @@ void RESTServer::setup_routes() {
       .description(
           "Server-Sent Events stream for real-time fault notifications. Each frame's `data:` field is a "
           "FaultStreamEvent, and the frame also carries `id:` (a monotonic event id) and `event:` (the "
-          "event type), so a client can resume after a drop rather than restart.")
+          "event type), so a client can resume after a drop rather than restart. Each gateway run starts "
+          "its ids at a random point, so it does not know an id from an earlier run. When the stream "
+          "cannot resume from `Last-Event-ID` (a restart, or the events after it were evicted), the first "
+          "frame is `stream_reset`: events were lost, so re-read `GET /faults`. What is still buffered "
+          "after the loss is replayed after it. A stream opened without `Last-Event-ID` starts with an "
+          "id-only block (`id:` and a blank line, no event), so the client has a cursor from the start.")
       // SSEFaultHandler::format_sse_event's shape - a third one, with no
       // `payload` key at all.
       .success_schema<dto::FaultStreamEvent>()
@@ -2233,7 +2418,8 @@ void RESTServer::setup_routes() {
       // gaps or duplicates - it is the only reason the `id:` field is there.
       .header_param("Last-Event-ID",
                     "Id of the last frame the client received. The stream resumes after it, replaying "
-                    "whatever is still buffered. Omit to start from the next new event.",
+                    "whatever is still buffered. Omit to replay the whole buffer. An id the stream cannot "
+                    "resume from gets a `stream_reset` frame, then what is still buffered after the loss.",
                     /*required=*/false)
       .operation_id("streamFaults");
 
@@ -2318,9 +2504,9 @@ void RESTServer::setup_routes() {
   // === Software Updates ===
   //
   // PR-403 commit 22: 8 update routes migrated to typed RouteRegistry API.
-  // The handler instance may be null when no backend plugin is loaded;
-  // `.gated_on(...)` short-circuits every route with a 501 in that case, so the
-  // routes stay in the OpenAPI spec AND the spec declares the 501.
+  // Without updates.enabled and an UpdateProvider plugin the resource is not
+  // supported: `RouteRegistry::turn_off_resources` answers these routes with
+  // 404 and leaves them out of the documents.
   //
   // - GET    /updates                          -> Result<UpdateList>
   // - POST   /updates                          -> attachments (201 + Location)
@@ -2330,16 +2516,6 @@ void RESTServer::setup_routes() {
   // - PUT    /updates/{update_id}/execute      -> attachments (202 + Location)
   // - PUT    /updates/{update_id}/automated    -> attachments (202 + Location)
   // - GET    /updates/{update_id}/status       -> Result<UpdateStatus>
-  static const ErrorInfo kUpdate501 = [] {
-    ErrorInfo err;
-    err.code = ERR_NOT_IMPLEMENTED;
-    err.message = "Software updates not available";
-    err.http_status = 501;
-    return err;
-  }();
-  auto updates_available = [this] {
-    return update_handlers_ != nullptr;
-  };
 
   reg.get<dto::UpdateList>("/updates",
                            [this](http::TypedRequest req) -> http::Result<dto::UpdateList> {
@@ -2349,7 +2525,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("List software updates")
       .description("Lists all registered software updates.")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("listUpdates")
       .query<dto::UpdateListQuery>();
 
@@ -2364,7 +2539,6 @@ void RESTServer::setup_routes() {
       .summary("Register a software update")
       .description("Registers a new software update descriptor.")
       .success_description("Update registered")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("registerUpdate");
 
   reg.get<dto::UpdateStatus>("/updates/{update_id}/status",
@@ -2375,7 +2549,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("Get update status")
       .description("Returns the current status and progress of an update.")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("getUpdateStatus");
 
   reg.put<http::Accepted<http::NoContent>>(
@@ -2389,7 +2562,6 @@ void RESTServer::setup_routes() {
       .summary("Prepare update for execution")
       .description("Prepares an update for execution (downloads, validates).")
       .success_description("Update preparation started")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2408,7 +2580,6 @@ void RESTServer::setup_routes() {
       .summary("Execute update")
       .description("Starts executing a prepared update.")
       .success_description("Update execution started")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2427,7 +2598,6 @@ void RESTServer::setup_routes() {
       .summary("Run automated update")
       .description("Runs a fully automated update (prepare + execute).")
       .success_description("Automated update started")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2443,7 +2613,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("Get update details")
       .description("Returns details of a specific update.")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("getUpdate");
 
   reg.del<http::NoContent>("/updates/{update_id}",
@@ -2454,7 +2623,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::CONFIGURATOR)
       .summary("Delete update")
       .description("Removes an update registration.")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2469,56 +2637,82 @@ void RESTServer::setup_routes() {
   // returned by the typed handler becomes `{"error","error_description"}`.
   // The bodies are parsed manually by the handlers because the auth endpoints
   // accept both `application/json` and `application/x-www-form-urlencoded`
-  // (RFC 6749 §4.1.3); the body-less typed POST overload is used here.
-  reg.post<dto::AuthTokenResponse>("/auth/authorize",
-                                   [this](http::TypedRequest req) -> http::Result<dto::AuthTokenResponse> {
-                                     return auth_handlers_->post_authorize(req);
-                                   })
+  // (RFC 6749 §4.1.3, RFC 7009 §2.1); the body-less typed POST overload is used here.
+  //
+  // With `auth.enabled` on, all three authenticate the client (RFC 6749 §2.3.1)
+  // and answer 401 `invalid_client` from the handler, whatever the policy says;
+  // with it off they answer 404 first. The middleware's own 401 is gated on the
+  // auth flag, so it is declared here. The `Authorization` header carries Basic client credentials, not a
+  // bearer token: the routes stay `public_route()` and name the Basic scheme.
+  // cpp-httplib can answer 413 for an over-large body before the handler runs, and the global error handler fills
+  // the body-less answer with a GenericError.
+  const std::string form_too_large = "Body too large, refused by the HTTP server before the handler.";
+  const nlohmann::json generic_error = {{"$ref", "#/components/schemas/GenericError"}};
+
+  reg.post<dto::AuthTokenResponse>(
+         kAuthorizePath,
+         [this](http::TypedRequest req) -> http::Result<std::pair<dto::AuthTokenResponse, http::ResponseAttachments>> {
+           return auth_handlers_->post_authorize(req);
+         })
       .tag("Authentication")
       .public_route()
       .summary("Authorize client")
-      .description("Authenticate and obtain authorization tokens.")
+      .description(
+          "Authenticate a client with the client_credentials grant and obtain an access token and a refresh token.")
       .request_body("Client credentials", SB::ref("AuthCredentials"))
-      // AuthorizeRequest::parse_request accepts either encoding of the same
-      // payload; declaring only JSON hid the one RFC 6749 clients default to.
       .accepts("application/x-www-form-urlencoded", SB::ref("AuthCredentials"))
+      .basic_client_authentication()
       .operation_id("authorize")
-      // Bad client credentials answer 401 independently of `auth.enabled`
-      // (auth_handlers.cpp: authenticate() failure). The middleware's own 401 is
-      // gated on the auth flag, so without this the document declares no 401 at
-      // all on the one route whose whole purpose is to reject bad credentials.
-      .errors({401})
+      .response(413, form_too_large, generic_error)
+      // 401: wrong, missing or unknown client credentials.
+      // 429 with `Retry-After`: revoked refresh tokens fill the client's
+      // auth.max_refresh_tokens_per_client.
+      .errors({401, 429})
       .error_renderer(openapi::ErrorRenderer::kOAuth2Error);
 
-  reg.post<dto::AuthTokenResponse>("/auth/token",
-                                   [this](http::TypedRequest req) -> http::Result<dto::AuthTokenResponse> {
-                                     return auth_handlers_->post_token(req);
-                                   })
+  reg.post<dto::AuthTokenResponse>(
+         kTokenPath,
+         [this](http::TypedRequest req) -> http::Result<std::pair<dto::AuthTokenResponse, http::ResponseAttachments>> {
+           return auth_handlers_->post_token(req);
+         })
       .tag("Authentication")
       .public_route()
-      .summary("Obtain access token")
-      .description("Exchange credentials or refresh token for a JWT access token.")
-      .request_body("Token request credentials", SB::ref("AuthCredentials"))
+      .summary("Refresh access token")
+      .description(
+          "Exchange a refresh token for a new access token (grant_type refresh_token). The client authenticates, and "
+          "the refresh token must have been issued to it.")
+      .request_body("Refresh token request", SB::ref("AuthCredentials"))
       .accepts("application/x-www-form-urlencoded", SB::ref("AuthCredentials"))
+      .basic_client_authentication()
       .operation_id("getToken")
-      // A refresh token that is expired, revoked or unknown answers 401, again
-      // regardless of `auth.enabled`.
+      .response(413, form_too_large, generic_error)
+      // 401: wrong, missing or unknown client credentials. A refresh token
+      // that is unknown, expired, revoked or issued to another client is
+      // 400 `invalid_grant` (RFC 6749 §5.2), under the blanket 400.
       .errors({401})
       .error_renderer(openapi::ErrorRenderer::kOAuth2Error);
 
-  reg.post<dto::AuthRevokeResponse>("/auth/revoke",
-                                    [this](http::TypedRequest req) -> http::Result<dto::AuthRevokeResponse> {
-                                      return auth_handlers_->post_revoke(req);
-                                    })
+  reg.post<dto::AuthRevokeResponse>(
+         kRevokePath,
+         [this](http::TypedRequest req) -> http::Result<std::pair<dto::AuthRevokeResponse, http::ResponseAttachments>> {
+           return auth_handlers_->post_revoke(req);
+         })
       .tag("Authentication")
       .public_route()
       .summary("Revoke token")
-      .description("Revoke an access or refresh token.")
-      // No `.accepts(...)` and no `.errors({401})`, unlike the two above:
-      // post_revoke parses JSON only, and per RFC 7009 §2.2 it must not reveal
-      // whether the submitted token was valid, so it answers 200 either way.
+      .description(
+          "Revoke a refresh token of the authenticated client and the access tokens minted from it (RFC 7009). A "
+          "token that does not verify answers 200 and is not recorded. An access token answers 400 "
+          "`unsupported_token_type`; a refresh token issued to another client answers 400 `invalid_grant`.")
       .request_body("Token to revoke", SB::ref("AuthRevokeRequest"))
+      .accepts("application/x-www-form-urlencoded", SB::ref("AuthRevokeRequest"))
+      .basic_client_authentication()
       .operation_id("revokeToken")
+      .response(413, form_too_large, generic_error)
+      // 401: wrong, missing or unknown client credentials.
+      // 503 with `Retry-After` (RFC 7009 §2.2.1): the client's pool of
+      // revocations for tokens without a login record here is full.
+      .errors({401, 503})
       .error_renderer(openapi::ErrorRenderer::kOAuth2Error);
 
   // === Lifecycle (status) - apps and components only, outside the 4-type loop ===
@@ -2604,6 +2798,7 @@ void RESTServer::setup_routes() {
   }
 
   // Register all routes with cpp-httplib
+  route_registry_->turn_off_resources(handler_ctx_->resource_switches());
   route_registry_->register_all(*srv, API_BASE_PATH);
 
   // The RBAC table, derived from the registrations just made rather than
@@ -2669,8 +2864,31 @@ void RESTServer::report_route_metadata_issues() const {
   }
 }
 
+BindResult RESTServer::bind(std::string & error) {
+  const BindResult result = http_server_->bind(host_, port_, bind_wait_sec_, error);
+  bound_ = result == BindResult::kBound;
+  if (bound_) {
+    bound_port_ = http_server_->bound_port();
+    docs_handlers_->set_server_port(bound_port_);
+  }
+  return result;
+}
+
 void RESTServer::start() {
-  http_server_->listen(host_, port_);
+  if (!bound_) {
+    std::string error;
+    switch (bind(error)) {
+      case BindResult::kBound:
+        break;
+      case BindResult::kStopped:
+        return;
+      case BindResult::kFailed:
+        MEDKIT_LOG_ERROR(log::Logger("rest_server"), "REST server cannot bind %s:%d: %s", host_.c_str(), port_,
+                         error.c_str());
+        return;
+    }
+  }
+  http_server_->listen_bound();
 }
 
 void RESTServer::stop() {
