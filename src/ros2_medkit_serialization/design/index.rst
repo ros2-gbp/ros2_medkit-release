@@ -27,11 +27,16 @@ The following diagram shows the relationships between the main components.
 
    package "External Libraries" {
        class "dynmsg" {
-           +ros_message_init()
-           +ros_message_set_from_yaml()
-           +ros_message_to_yaml()
-           +ros_message_serialize()
-           +ros_message_deserialize()
+           +get_type_info()
+           +ros_message_with_typeinfo_init()
+           +yaml_and_typeinfo_to_rosmsg()
+           +message_to_yaml()
+           +ros_message_destroy_with_allocator()
+       }
+
+       class "rmw" {
+           +rmw_serialize()
+           +rmw_deserialize()
        }
 
        class "nlohmann::json" as JSON
@@ -49,6 +54,8 @@ The following diagram shows the relationships between the main components.
            + from_json(type_info, json): RosMessage_Cpp
            + from_json(type_string, json): RosMessage_Cpp
            + from_json_to_message(type_info, json, data): void
+           + validate(type_info, json): vector<FieldError>
+           + validate(type_string, json): vector<FieldError>
            + serialize(type_string, json): SerializedMessage
            + deserialize(type_string, msg): json
            + get_schema(type_string): json
@@ -87,6 +94,17 @@ The following diagram shows the relationships between the main components.
        class JsonConversionError <<exception>> {
            + what(): string
        }
+
+       class InvalidMessageError <<exception>> {
+           + type_name(): string
+           + errors(): vector<FieldError>
+           + what(): string
+       }
+
+       class FieldError {
+           + field: string
+           + message: string
+       }
    }
 
    ' Relationships
@@ -96,6 +114,7 @@ The following diagram shows the relationships between the main components.
 
    ' JsonSerializer uses dynmsg
    JsonSerializer --> "dynmsg" : uses
+   JsonSerializer --> "rmw" : CDR
 
    ' JsonSerializer converts between formats
    JsonSerializer ..> JSON : produces/consumes
@@ -108,11 +127,14 @@ The following diagram shows the relationships between the main components.
    ' Exception hierarchy
    TypeNotFoundError -up-|> SerializationError : extends
    JsonConversionError -up-|> SerializationError : extends
+   InvalidMessageError -up-|> SerializationError : extends
+   InvalidMessageError *-- FieldError : one per field
 
    ' JsonSerializer throws exceptions
    JsonSerializer ..> SerializationError : throws
    JsonSerializer ..> TypeNotFoundError : throws
    JsonSerializer ..> JsonConversionError : throws
+   JsonSerializer ..> InvalidMessageError : throws
 
    @enduml
 
@@ -124,6 +146,7 @@ Main Components
    - Provides ``serialize()`` / ``deserialize()`` for CDR format (used with GenericPublisher/GenericSubscription)
    - Provides ``to_json()`` / ``from_json()`` for in-memory message conversion
    - Uses dynmsg YAML bridge internally (JSON ↔ YAML ↔ ROS 2 message)
+   - Reads each value as the type of its field, taken from the type introspection (``TypeInfo_Cpp``), not from how the value looks in the YAML text
    - Generates JSON schemas and default values for any message type
    - Static utilities for YAML ↔ JSON conversion
 
@@ -142,6 +165,7 @@ Main Components
    - ``SerializationError`` - Base class for all serialization errors
    - ``TypeNotFoundError`` - Message type not found in ROS 2 type system
    - ``JsonConversionError`` - JSON/YAML conversion failed
+   - ``InvalidMessageError`` - The JSON of a write does not fit the type; ``errors()`` holds a ``FieldError`` (path of the field, what does not fit) per field, and ``what()`` names them all, with control characters escaped and cut at 512 bytes
 
 Data Flow
 ---------
@@ -151,21 +175,23 @@ Publishing (JSON → CDR)
 
 .. code-block:: text
 
-   JSON → json_to_yaml() → YAML::Node → dynmsg (set_from_yaml + serialize) → SerializedMessage → GenericPublisher
+   JSON → validate() → json_to_yaml() → YAML::Node → dynmsg yaml_and_typeinfo_to_rosmsg() → rmw_serialize() → SerializedMessage → GenericPublisher
+           └─ does not fit: InvalidMessageError, nothing converted
 
 Subscribing (CDR → JSON)
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: text
 
-   GenericSubscription → SerializedMessage → dynmsg (deserialize + to_yaml) → YAML::Node → yaml_to_json() → JSON
+   GenericSubscription → SerializedMessage → rmw_deserialize() → dynmsg message_to_yaml() → YAML::Node
+     → each value read as its field's type (TypeInfo_Cpp) → JSON
 
 Service Calls (JSON → CDR → JSON)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: text
 
-   Request:  JSON → serialize() → SerializedMessage → GenericClient
+   Request:  JSON → validate() → defaults merged → serialize() → SerializedMessage → GenericClient
    Response: GenericClient → SerializedMessage → deserialize() → JSON
 
 Design Decisions
@@ -177,12 +203,23 @@ YAML Bridge
 The package uses dynmsg's YAML interface rather than direct binary manipulation because:
 
 1. **Stability**: dynmsg's YAML API is well-tested and handles complex nested types
-2. **Type Safety**: YAML preserves type information during conversion
-3. **Debugging**: YAML is human-readable for troubleshooting
-4. **Performance**: Conversion overhead is negligible compared to network I/O
+2. **Debugging**: YAML is human-readable for troubleshooting
+3. **Performance**: Conversion overhead is negligible compared to network I/O
 
 The JSON ↔ YAML conversion layer adds minimal overhead since both formats
 have similar data models (objects, arrays, scalars).
+
+The YAML text does not keep the type of a value. dynmsg writes the string
+``"123"`` and the number ``123`` alike, and an empty sequence comes back as a
+node that ``yaml_to_json()`` turns into ``null``, so the JSON type of a value
+cannot be guessed from the text. A read
+takes it from the field instead: ``to_json()`` and ``deserialize()`` walk the
+YAML together with the ``TypeInfo_Cpp`` of the message and use each member's
+``type_id_`` (a ``string`` member gives a JSON string, a ``uint64`` an exact
+unsigned integer, a ``float64`` a number, and an array always a JSON array).
+NaN and infinity have no JSON number and stay the strings ``".nan"``,
+``".inf"`` and ``"-.inf"``. ``yaml_to_json()`` guesses from the text and is used
+only for a value that does not parse as its field's type.
 
 Singleton TypeCache
 ~~~~~~~~~~~~~~~~~~~

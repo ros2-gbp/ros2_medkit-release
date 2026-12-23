@@ -15,13 +15,16 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -94,6 +97,14 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   /// the goals in the array does not affect the result (any failing goal wins).
   static ActionState derive_state(const action_msgs::msg::GoalStatusArray & msg, bool canceled_is_fault);
 
+  /// The goals of `msg` in a terminal state (SUCCEEDED, ABORTED, CANCELED) whose id
+  /// is not in `seen_terminal`: the goals that finished since the last message.
+  /// An action server keeps finished goals in its status array for its
+  /// result_timeout (15 min by default), so judging every retained goal would let
+  /// an old abort outvote every later success until it expires.
+  static action_msgs::msg::GoalStatusArray new_terminal_goals(const action_msgs::msg::GoalStatusArray & msg,
+                                                              const std::unordered_set<std::string> & seen_terminal);
+
   /// Update the desired per-action state from a message and reconcile it,
   /// acting on the transition only. Returns the state that was reported on
   /// (kFailed on raise, kHealthy on heal) or kUnknown when nothing was reported
@@ -107,6 +118,13 @@ class ActionStatusBridgeNode : public rclcpp::Node {
 
  private:
   void rescan_actions();
+
+  /// Body of the graph watch thread: after every graph change, records the status
+  /// topics that gained a second publisher before their first report. The executor
+  /// can take a status message after the sending node has left the graph.
+  void watch_graph();
+  void note_shared_publishers();
+  bool has_subscription(const std::string & topic);
   void status_callback(const std::string & action_name, const action_msgs::msg::GoalStatusArray::ConstSharedPtr & msg);
 
   /// Store the net state of `msg` as the desired state of the action. Returns
@@ -148,9 +166,12 @@ class ActionStatusBridgeNode : public rclcpp::Node {
 
   /// Resolve the action server's node FQN from its status-topic publisher, for
   /// use as the fault source_id so faults associate with the gateway's SOVD
-  /// entity. Returns "" if no publisher with a discovery-resolved node name is
-  /// visible yet (the caller falls back and re-resolves later).
-  std::string server_fqn_for_action(const std::string & action_name);
+  /// entity. Returns "" unless the graph lists every matched publisher of the
+  /// status topic and all of them resolve to one node. A node name not yet
+  /// discovered leaves the server unknown (the caller waits and re-resolves
+  /// later). More than one publisher, not shown to be one node, sets `shared`:
+  /// a message received then can come from any of them.
+  std::string server_fqn_for_action(const std::string & action_name, bool & shared);
 
   /// Returns true if this (goal, status) pair was not logged before, marking it
   /// logged. Bounded to avoid unbounded growth. Suppresses duplicate LOG lines
@@ -174,7 +195,19 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   // keeping the FaultManager's freeze-frame snapshot as close to the event as the
   // discovery floor allows. See the delivery-latency note in the README.
   rclcpp::TimerBase::SharedPtr retry_timer_;
+  // Written by the executor thread only, under subs_mutex_. The graph watch thread reads it
+  // under the same mutex. subs_mutex_ is a leaf lock.
   std::map<std::string, rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr> subs_;
+  std::mutex subs_mutex_;
+  std::thread graph_watch_thread_;
+  std::atomic<bool> stop_graph_watch_{false};
+  // Held while the graph watch registers with rclcpp's graph listener, and by the pre-shutdown
+  // callback. rclcpp shuts the listener down only after pre-shutdown callbacks return, so the
+  // registration either finishes first or is skipped: a registration that failed against a shut
+  // down listener would make ~NodeGraph throw NodeNotFoundError and abort the process.
+  std::mutex graph_event_mutex_;
+  bool context_shutting_down_{false};
+  rclcpp::PreShutdownCallbackHandle pre_shutdown_handle_;
 
   // Per-action FaultReporter, created lazily on the first report. The source_id is
   // fixed at creation (server FQN if resolved, else the action-name fallback) and
@@ -183,6 +216,10 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   // First time source_pending() found the action's server unresolved. Guarded by
   // reporters_mutex_.
   std::map<std::string, std::chrono::steady_clock::time_point> source_wait_since_;
+  // Actions whose status topic had more than one publisher before their first report,
+  // seen by the graph watch thread or a status callback. Their source is the action
+  // name, even if one of the nodes leaves first. Guarded by reporters_mutex_.
+  std::set<std::string> shared_sources_;
   std::mutex reporters_mutex_;
 
   // Desired (latest observed) action-level state derived from status messages:
@@ -200,6 +237,12 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   // so reconcile_pending() retries it on the next rescan instead of dropping it.
   std::map<std::string, DesiredState> desired_state_;
   std::map<std::string, ActionState> last_reported_state_;
+
+  // Ids of the terminal goals in the action's last status message, per action.
+  // Replaced on each message, so it holds only goals the server still keeps (an
+  // id that left the array does not come back); dropped with the action.
+  // Guarded by state_mutex_.
+  std::map<std::string, std::unordered_set<std::string>> seen_terminal_;
   std::mutex state_mutex_;
 
   // Bounded dedup of logged (goal_id:status) keys (LOG suppression only).
@@ -246,6 +289,9 @@ class ActionStatusBridgeTestAccess {
   /// is failed while the last-reported state is not. This is the "pending retry"
   /// condition - the fault is remembered, not dropped.
   bool pending_failed(const std::string & action_name) const;
+
+  /// Number of goal ids remembered as already judged for an action.
+  size_t seen_terminal_count(const std::string & action_name) const;
 
   /// The FaultReporter for an action (created on first call). Lets a test drive
   /// the deferred-delivery path with a real reporter whose service is not ready.

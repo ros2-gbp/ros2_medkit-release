@@ -42,8 +42,8 @@ project = 'ros2_medkit'
 project_copyright = f'{datetime.now().year}, selfpatch'
 author = 'selfpatch Team'
 
-version = '0.7.2'
-release = '0.7.2'
+version = '0.8.0'
+release = '0.8.0'
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -177,4 +177,6 @@ linkcheck_ignore = [
     # canonical REP host is slow, not broken. Scope the skip to this exact URL
     # so other REP links stay checked.
     r'https://ros\.org/reps/rep-0149\.html',
+    # Added by the pull request that links it: 404 on main until that is merged.
+    r'https://github\.com/selfpatch/ros2_medkit/tree/main/examples/lerobot-so101',
 ]

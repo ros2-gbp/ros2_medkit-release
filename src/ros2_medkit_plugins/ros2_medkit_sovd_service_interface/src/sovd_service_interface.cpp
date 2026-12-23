@@ -14,6 +14,10 @@
 
 #include "sovd_service_interface.hpp"
 
+#include <optional>
+#include <string>
+#include <vector>
+
 #include <nlohmann/json.hpp>
 
 #include "ros2_medkit_gateway/core/discovery/models/app.hpp"
@@ -41,6 +45,49 @@ SovdEntityType entity_type_from_string(const std::string & type) {
   return SovdEntityType::UNKNOWN;
 }
 
+/// The name entity_type_from_string reads back ("app", "component", "area", "function").
+std::string entity_type_name(SovdEntityType type) {
+  switch (type) {
+    case SovdEntityType::APP:
+      return "app";
+    case SovdEntityType::COMPONENT:
+      return "component";
+    case SovdEntityType::AREA:
+      return "area";
+    case SovdEntityType::FUNCTION:
+      return "function";
+    case SovdEntityType::SERVER:
+    case SovdEntityType::UNKNOWN:
+    default:
+      return "unknown";
+  }
+}
+
+/// The entity a service request names. The request carries an id and no type, so the id names the one entity that
+/// holds it; an id more than one entity holds is refused with an error naming the types, as an id-only plugin call
+/// is. On refusal `error` says why.
+std::optional<PluginEntityInfo> resolve_request_entity(const PluginContext & context, const std::string & id,
+                                                       std::string & error) {
+  // The holders are read in one call: read type by type, a refresh between two
+  // reads can show one holder of an id two entities hold.
+  const auto holders = context.entity_types_of(id);
+  if (holders.size() == 1u) {
+    if (auto entity = context.get_entity(holders.front(), id)) {
+      return entity;
+    }
+  }
+  if (holders.size() <= 1u) {
+    error = "Entity not found: " + id;
+    return std::nullopt;
+  }
+  std::string types;
+  for (auto holder : holders) {
+    types += types.empty() ? entity_type_name(holder) : ", " + entity_type_name(holder);
+  }
+  error = "Entity id '" + id + "' is held by " + types + "; the request names no entity type";
+  return std::nullopt;
+}
+
 }  // namespace
 
 std::string SovdServiceInterface::name() const {
@@ -65,29 +112,29 @@ void SovdServiceInterface::set_context(PluginContext & context) {
 
   list_entities_srv_ = node->create_service<ros2_medkit_msgs::srv::ListEntities>(
       service_prefix_ + "/list_entities",
-      [this](const std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Request> req,
-             std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Response> res) {
+      [this](const std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Request> & req,
+             const std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Response> & res) {
         handle_list_entities(req, res);
       });
 
   list_faults_srv_ = node->create_service<ros2_medkit_msgs::srv::ListFaultsForEntity>(
       service_prefix_ + "/list_entity_faults",
-      [this](const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Request> req,
-             std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Response> res) {
+      [this](const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Request> & req,
+             const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Response> & res) {
         handle_list_entity_faults(req, res);
       });
 
   get_data_srv_ = node->create_service<ros2_medkit_msgs::srv::GetEntityData>(
       service_prefix_ + "/get_entity_data",
-      [this](const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Request> req,
-             std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Response> res) {
+      [this](const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Request> & req,
+             const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Response> & res) {
         handle_get_entity_data(req, res);
       });
 
   get_capabilities_srv_ = node->create_service<ros2_medkit_msgs::srv::GetCapabilities>(
       service_prefix_ + "/get_capabilities",
-      [this](const std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Request> req,
-             std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Response> res) {
+      [this](const std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Request> & req,
+             const std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Response> & res) {
         handle_get_capabilities(req, res);
       });
 
@@ -110,8 +157,8 @@ void SovdServiceInterface::shutdown() {
 }
 
 void SovdServiceInterface::handle_list_entities(
-    const std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Request> request,
-    std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Response> response) {
+    const std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Request> & request,
+    const std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Response> & response) {
   if (shutdown_requested_.load()) {
     response->success = false;
     response->error_message = "Plugin shutting down";
@@ -137,7 +184,7 @@ void SovdServiceInterface::handle_list_entities(
       info.entity_type = entity_type;
       info.parent_id = parent_id;
       info.fqn = fqn;
-      info.capabilities = context_->get_entity_capabilities(id);
+      info.capabilities = context_->get_entity_capabilities(entity_type_from_string(entity_type), id);
       if (info.capabilities.empty()) {
         info.capabilities = context_->get_type_capabilities(entity_type_from_string(entity_type));
       }
@@ -167,22 +214,23 @@ void SovdServiceInterface::handle_list_entities(
 }
 
 void SovdServiceInterface::handle_list_entity_faults(
-    const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Request> request,
-    std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Response> response) {
+    const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Request> & request,
+    const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Response> & response) {
   if (shutdown_requested_.load()) {
     response->success = false;
     response->error_message = "Plugin shutting down";
     return;
   }
   try {
-    auto entity = context_->get_entity(request->entity_id);
+    std::string error;
+    auto entity = resolve_request_entity(*context_, request->entity_id, error);
     if (!entity) {
       response->success = false;
-      response->error_message = "Entity not found: " + request->entity_id;
+      response->error_message = error;
       return;
     }
 
-    auto faults_json = context_->list_entity_faults(request->entity_id);
+    auto faults_json = context_->list_entity_faults(entity->type, request->entity_id);
 
     // Convert JSON faults to Fault messages using value() for type safety
     if (faults_json.is_array()) {
@@ -218,7 +266,53 @@ void SovdServiceInterface::handle_list_entity_faults(
             }
           }
         }
-        response->faults.push_back(std::move(fault));
+        // The fault manager's owner of the record. A peer gateway's HTTP item names its records
+        // in x-medkit.records instead: one Fault per record, with the owner (source_id) of a
+        // per_source record, and `*` for a shared one. An item without either is one shared record.
+        if (fault_json.contains("owner") && fault_json["owner"].is_string()) {
+          fault.owner = fault_json["owner"].get<std::string>();
+          response->faults.push_back(std::move(fault));
+          continue;
+        }
+        nlohmann::json records = nlohmann::json::array();
+        if (const auto xm = fault_json.find("x-medkit"); xm != fault_json.end() && xm->is_object()) {
+          const auto found = xm->find("records");
+          if (found != xm->end() && found->is_array()) {
+            records = *found;
+          }
+        }
+        bool pushed = false;
+        for (const auto & record : records) {
+          if (!record.is_object()) {
+            continue;
+          }
+          ros2_medkit_msgs::msg::Fault one = fault;
+          const auto source = record.find("source_id");
+          if (source != record.end() && source->is_string()) {
+            one.owner = source->get<std::string>();
+            one.reporting_sources = {one.owner};
+          } else {
+            one.owner = "*";
+            const auto sources = record.find("reporting_sources");
+            if (sources != record.end() && sources->is_array()) {
+              one.reporting_sources.clear();
+              for (const auto & src : *sources) {
+                if (src.is_string()) {
+                  one.reporting_sources.push_back(src.get<std::string>());
+                }
+              }
+            }
+          }
+          if (record.contains("status") && record["status"].is_string()) {
+            one.status = record["status"].get<std::string>();
+          }
+          response->faults.push_back(std::move(one));
+          pushed = true;
+        }
+        if (!pushed) {
+          fault.owner = "*";
+          response->faults.push_back(std::move(fault));
+        }
       }
     }
 
@@ -231,18 +325,19 @@ void SovdServiceInterface::handle_list_entity_faults(
 }
 
 void SovdServiceInterface::handle_get_entity_data(
-    const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Request> request,
-    std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Response> response) {
+    const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Request> & request,
+    const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Response> & response) {
   if (shutdown_requested_.load()) {
     response->success = false;
     response->error_message = "Plugin shutting down";
     return;
   }
   try {
-    auto entity = context_->get_entity(request->entity_id);
+    std::string error;
+    auto entity = resolve_request_entity(*context_, request->entity_id, error);
     if (!entity) {
       response->success = false;
-      response->error_message = "Entity not found: " + request->entity_id;
+      response->error_message = error;
       return;
     }
 
@@ -259,8 +354,8 @@ void SovdServiceInterface::handle_get_entity_data(
 }
 
 void SovdServiceInterface::handle_get_capabilities(
-    const std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Request> request,
-    std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Response> response) {
+    const std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Request> & request,
+    const std::shared_ptr<ros2_medkit_msgs::srv::GetCapabilities::Response> & response) {
   if (shutdown_requested_.load()) {
     response->success = false;
     response->error_message = "Plugin shutting down";
@@ -275,15 +370,16 @@ void SovdServiceInterface::handle_get_capabilities(
       return;
     }
 
-    auto entity = context_->get_entity(request->entity_id);
+    std::string error;
+    auto entity = resolve_request_entity(*context_, request->entity_id, error);
     if (!entity) {
       response->success = false;
-      response->error_message = "Entity not found: " + request->entity_id;
+      response->error_message = error;
       return;
     }
 
     // Get entity-specific capabilities first, fall back to type-level
-    auto caps = context_->get_entity_capabilities(request->entity_id);
+    auto caps = context_->get_entity_capabilities(entity->type, request->entity_id);
     if (caps.empty()) {
       caps = context_->get_type_capabilities(entity->type);
     }
