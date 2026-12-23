@@ -23,6 +23,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace ros2_medkit_gateway {
 namespace discovery {
@@ -593,22 +594,39 @@ MergeResult MergePipeline::execute() {
 
   report.total_entities = result.areas.size() + result.components.size() + result.apps.size() + result.functions.size();
 
-  // Cross-type ID collision detection
-  std::unordered_map<std::string, std::string> global_ids;
+  // Ids held by entities of more than one type. They are legitimate: every
+  // route names the entity type, so each entity is served on its own. They are
+  // counted on every run, and each pair is logged once when it appears and
+  // again only after it went away and came back.
+  std::unordered_map<std::string, std::vector<std::string>> types_by_id;
+  std::set<std::string> cross_type_ids;
   auto check_ids = [&](const auto & entities, const std::string & type) {
     for (const auto & e : entities) {
-      auto [it, inserted] = global_ids.emplace(e.id, type);
-      if (!inserted && it->second != type) {
-        report.id_collision_count++;
-        RCLCPP_ERROR(logger_, "ID collision: '%s' used by both %s and %s", e.id.c_str(), it->second.c_str(),
-                     type.c_str());
+      auto & seen = types_by_id[e.id];
+      if (std::find(seen.begin(), seen.end(), type) != seen.end()) {
+        continue;
       }
+      if (!seen.empty()) {
+        report.id_collision_count++;
+      }
+      for (const auto & earlier : seen) {
+        auto key = e.id + ' ' + earlier + ' ' + type;
+        if (logged_cross_type_ids_.count(key) == 0) {
+          RCLCPP_INFO(logger_,
+                      "Entity id '%s' is held by two entity types, %s and %s; requests name the entity type, so "
+                      "both are served",
+                      e.id.c_str(), earlier.c_str(), type.c_str());
+        }
+        cross_type_ids.insert(std::move(key));
+      }
+      seen.push_back(type);
     }
   };
   check_ids(result.areas, "Area");
   check_ids(result.components, "Component");
   check_ids(result.apps, "App");
   check_ids(result.functions, "Function");
+  logged_cross_type_ids_ = std::move(cross_type_ids);
 
   // inherit_runtime_resources=false must mean the app exposes only what the
   // manifest declares. Gating RuntimeLinker::enrich_app is not enough to
@@ -697,8 +715,11 @@ MergeResult MergePipeline::execute() {
       }
     }
 
-    // Build set of orphan FQNs for policy-based filtering
+    // Build set of orphan FQNs for policy-based filtering. The gateway's own
+    // unlinked node is not reported as an orphan, but under the ignore policy
+    // its namespace is hidden like any other unlinked node's.
     std::set<std::string> orphan_fqns(linking.orphan_nodes.begin(), linking.orphan_nodes.end());
+    orphan_fqns.insert(linking.own_unlinked_nodes.begin(), linking.own_unlinked_nodes.end());
 
     // Remove heuristic apps based on unmanifested_nodes policy and linking results.
     std::set<std::string> manifest_app_ids;
