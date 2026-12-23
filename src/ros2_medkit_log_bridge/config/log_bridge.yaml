@@ -6,8 +6,13 @@ log_bridge:
     # 10=DEBUG 20=INFO 30=WARN 40=ERROR 50=FATAL. Default WARN.
     # Raise to 40 (ERROR) on chatty / resource-constrained targets.
     severity_floor: 30
-    # Prefix for auto-generated fault codes (<PREFIX>_<NODE>_<HASH>).
+    # Prefix for auto-generated fault codes (<PREFIX>_<NODE>_<WORDS>_<HASH>).
     code_prefix: "LOG"
+    # Put the leading words of the message in the fault code, e.g.
+    # LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_<HASH>. Set false for the
+    # <PREFIX>_<NODE>_<HASH> code of earlier releases (ASCII messages only; a
+    # namespaced node also needs resolve_namespaced_nodes: false).
+    readable_codes: true
     # Originating-node FQN substrings to skip (e.g. noisy debug nodes).
     # Defaults to empty; uncomment with a non-empty list to enable, e.g.:
     # exclude_nodes: ["/debug_node"]
@@ -21,7 +26,23 @@ log_bridge:
     # forwarded immediately; the same code within the window is suppressed.
     # 0.0 disables. Tames ERROR/FATAL floods, which bypass the per-node filter.
     report_cooldown_sec: 5.0
+    # Report one PASSED for a code in heal_codes once its line has not been
+    # logged for this many seconds, so a log fault can heal (needs fault_manager
+    # healing_enabled, confirmation_threshold -1 and healing_threshold 0).
+    # Longer than the gap between two repeats of a problem that is still there.
+    # 0.0 (default) is off.
+    heal_after_sec: 0.0
+    # Codes, or '*' patterns, that may heal. Only lines that repeat while their
+    # problem lasts: an ERROR logged once, or a crashed node, also goes quiet.
+    # Defaults to empty (nothing heals); uncomment with a non-empty list, e.g.:
+    # heal_codes: ["LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_*"]
+    # (one line; "LOG_CONTROLLER_SERVER_*" would heal every line of that node)
     # Skip the medkit stack's own infrastructure nodes (fault_manager, gateway,
     # the other bridges). Their /rosout lines would otherwise feed back as
     # faults about medkit itself. Set false only to debug medkit's own logs.
     exclude_medkit_stack: true
+    # Find the node of a log line in the ROS graph, so a namespaced node is
+    # reported as itself (/robot1/planner_server) and not as its namespace
+    # (/robot1). Set false for the old first-segment rule (and the old fault
+    # codes of namespaced nodes).
+    resolve_namespaced_nodes: true

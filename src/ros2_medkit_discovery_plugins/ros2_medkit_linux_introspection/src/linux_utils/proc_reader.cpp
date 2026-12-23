@@ -15,12 +15,15 @@
 #include "ros2_medkit_linux_introspection/proc_reader.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -120,6 +123,84 @@ static bool parse_ros_args(const std::string & cmdline_path, std::string & node_
   return !node_name.empty();
 }
 
+// FQN as the PID cache keys it: "/ns/name", or "/name" in the root namespace.
+static std::string make_fqn(const std::string & node_name, const std::string & node_ns) {
+  std::string fqn;
+  if (node_ns != "/" && !node_ns.empty()) {
+    fqn = node_ns;
+  }
+  fqn += "/";
+  fqn += node_name;
+  return fqn;
+}
+
+namespace {
+
+enum class DomainMatch { kSame, kOther, kUnreadable };
+
+struct DomainCheck {
+  DomainMatch match;
+  /// The domain the process's environ names; nullopt when unreadable or not a domain ID.
+  std::optional<size_t> process_domain;
+};
+
+DomainCheck match_domain(pid_t pid, const std::string & root, size_t domain_id) {
+  auto env_block = read_environ(pid, root);
+  if (!env_block) {
+    return {DomainMatch::kUnreadable, std::nullopt};
+  }
+  auto process_domain = ros_domain_id_from_environ(*env_block);
+  auto match = process_domain && *process_domain == domain_id ? DomainMatch::kSame : DomainMatch::kOther;
+  return {match, process_domain};
+}
+
+}  // namespace
+
+tl::expected<std::string, std::string> read_environ(pid_t pid, const std::string & root) {
+  auto path = root + "/proc/" + std::to_string(pid) + "/environ";
+  std::ifstream f(path, std::ios::binary);
+  if (!f.is_open()) {
+    return tl::make_unexpected("Cannot read " + path);
+  }
+  std::ostringstream contents;
+  contents << f.rdbuf();
+  return contents.str();
+}
+
+std::optional<size_t> ros_domain_id_from_environ(const std::string & env_block) {
+  static const std::string kPrefix = "ROS_DOMAIN_ID=";
+  std::string value;
+  size_t start = 0;
+  while (start < env_block.size()) {
+    auto end = env_block.find('\0', start);
+    if (end == std::string::npos) {
+      end = env_block.size();
+    }
+    // The first entry wins, as for getenv().
+    if (env_block.compare(start, kPrefix.size(), kPrefix) == 0) {
+      value = env_block.substr(start + kPrefix.size(), end - start - kPrefix.size());
+      break;
+    }
+    start = end + 1;
+  }
+  if (value.empty()) {
+    return 0;
+  }
+  // The checks of rcl_get_default_domain_id(): strtoul with base 0, so "0x1A" is 26 and
+  // trailing text after a non-zero number is accepted.
+  static_assert(sizeof(unsigned long) <= sizeof(size_t), "a domain ID must fit size_t");  // NOLINT(runtime/int)
+  errno = 0;
+  char * end = nullptr;
+  unsigned long number = std::strtoul(value.c_str(), &end, 0);  // NOLINT(runtime/int)
+  if (number == 0UL && *end != '\0') {
+    return std::nullopt;
+  }
+  if (number == ULONG_MAX && errno == ERANGE) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(number);
+}
+
 tl::expected<ProcessInfo, std::string> read_process_info(pid_t pid, const std::string & root) {
   auto proc_dir = root + "/proc/" + std::to_string(pid);
 
@@ -216,13 +297,14 @@ tl::expected<ProcessInfo, std::string> read_process_info(pid_t pid, const std::s
 }
 
 tl::expected<pid_t, std::string> find_pid_for_node(const std::string & node_name, const std::string & node_namespace,
-                                                   const std::string & root) {
+                                                   const std::string & root, std::optional<size_t> domain_id) {
   auto proc_dir = root + "/proc";
   UniqueDir dir(opendir(proc_dir.c_str()));
   if (!dir) {
     return tl::make_unexpected("Cannot open " + proc_dir);
   }
 
+  std::optional<pid_t> unverified;
   struct dirent * entry = nullptr;
   while ((entry = readdir(dir.get())) != nullptr) {
     if (entry->d_type != DT_DIR && entry->d_type != DT_UNKNOWN) {
@@ -256,11 +338,28 @@ tl::expected<pid_t, std::string> find_pid_for_node(const std::string & node_name
         if (end == entry->d_name || *end != '\0' || pid_val <= 0) {
           continue;
         }
-        return static_cast<pid_t>(pid_val);
+        auto pid = static_cast<pid_t>(pid_val);
+        if (domain_id) {
+          auto match = match_domain(pid, root, *domain_id).match;
+          if (match == DomainMatch::kOther) {
+            continue;
+          }
+          if (match == DomainMatch::kUnreadable) {
+            // A process of the domain found later still wins.
+            if (!unverified) {
+              unverified = pid;
+            }
+            continue;
+          }
+        }
+        return pid;
       }
     }
   }
 
+  if (unverified) {
+    return *unverified;
+  }
   return tl::make_unexpected("No process found for node " + node_namespace + "/" + node_name);
 }
 
@@ -282,43 +381,101 @@ tl::expected<double, std::string> read_system_uptime(const std::string & root) {
 PidCache::PidCache(std::chrono::steady_clock::duration ttl) : ttl_(ttl) {
 }
 
+void PidCache::set_domain_filter(size_t domain_id, UnverifiedCallback on_unverified,
+                                 OtherDomainCallback on_other_domain) {
+  std::unique_lock lock(mutex_);
+  domain_id_ = domain_id;
+  on_unverified_ = std::move(on_unverified);
+  on_other_domain_ = std::move(on_other_domain);
+  stale_ = true;
+}
+
+void PidCache::invalidate() {
+  std::unique_lock lock(mutex_);
+  stale_ = true;
+}
+
+bool PidCache::runs_as(pid_t pid, const std::string & fqn, const std::string & root) {
+  std::string node_name;
+  std::string node_ns;
+  return parse_ros_args(root + "/proc/" + std::to_string(pid) + "/cmdline", node_name, node_ns) &&
+         make_fqn(node_name, node_ns) == fqn;
+}
+
+std::pair<std::optional<pid_t>, bool> PidCache::cached(const std::string & node_fqn) const {
+  auto it = node_to_pid_.find(node_fqn);
+  if (it == node_to_pid_.end()) {
+    return {std::nullopt, false};
+  }
+  bool to_report = on_unverified_ && unverified_.count(it->second) != 0 && unverified_reported_.count(it->second) == 0;
+  return {it->second, to_report};
+}
+
+void PidCache::report_unverified(pid_t pid, const std::string & node_fqn) {
+  UnverifiedCallback on_unverified;
+  {
+    std::unique_lock lock(mutex_);
+    // A scan or another lookup may have run since the PID was read.
+    if (unverified_.count(pid) == 0 || !unverified_reported_.insert(pid).second) {
+      return;
+    }
+    on_unverified = on_unverified_;
+  }
+  if (on_unverified) {
+    on_unverified(pid, node_fqn);
+  }
+}
+
 std::optional<pid_t> PidCache::lookup(const std::string & node_fqn, const std::string & root) {
+  std::pair<std::optional<pid_t>, bool> found;
+  bool fresh = false;
   {
     std::shared_lock lock(mutex_);
-    auto now = std::chrono::steady_clock::now();
-    if (now - last_refresh_ < ttl_) {
-      auto it = node_to_pid_.find(node_fqn);
-      if (it != node_to_pid_.end()) {
-        return it->second;
-      }
-      return std::nullopt;
+    fresh = !stale_ && std::chrono::steady_clock::now() - last_refresh_ < ttl_;
+    if (fresh) {
+      found = cached(node_fqn);
     }
   }
-  // TTL expired - refresh
-  refresh(root);
-
-  std::shared_lock lock(mutex_);
-  auto it = node_to_pid_.find(node_fqn);
-  if (it != node_to_pid_.end()) {
-    return it->second;
+  if (!fresh) {
+    refresh(root);
+    std::shared_lock lock(mutex_);
+    found = cached(node_fqn);
   }
-  return std::nullopt;
+  if (found.second) {
+    report_unverified(*found.first, node_fqn);
+  }
+  return found.first;
 }
 
 void PidCache::refresh(const std::string & root) {
-  std::unique_lock lock(mutex_);
-
-  // Double-check TTL under exclusive lock to avoid redundant scans
-  auto now = std::chrono::steady_clock::now();
-  if (now - last_refresh_ < ttl_) {
-    return;
+  std::vector<OtherDomainProcess> other_domain;
+  OtherDomainCallback on_other_domain;
+  {
+    std::unique_lock lock(mutex_);
+    // Double-check under exclusive lock to avoid redundant scans
+    auto now = std::chrono::steady_clock::now();
+    if (!stale_ && now - last_refresh_ < ttl_) {
+      return;
+    }
+    stale_ = false;
+    scan(root, other_domain);
+    last_refresh_ = std::chrono::steady_clock::now();
+    on_other_domain = on_other_domain_;
   }
+  if (on_other_domain) {
+    for (const auto & process : other_domain) {
+      on_other_domain(process.pid, process.fqn, process.process_domain);
+    }
+  }
+}
 
+void PidCache::scan(const std::string & root, std::vector<OtherDomainProcess> & other_domain) {
   node_to_pid_.clear();
+  unverified_.clear();
   auto proc_dir = root + "/proc";
   UniqueDir dir(opendir(proc_dir.c_str()));
   if (!dir) {
-    last_refresh_ = std::chrono::steady_clock::now();
+    unverified_reported_.clear();
     return;
   }
 
@@ -349,20 +506,40 @@ void PidCache::refresh(const std::string & root) {
     std::string node_name;
     std::string node_ns;
     if (parse_ros_args(cmdline_path, node_name, node_ns)) {
-      std::string fqn;
-      if (node_ns != "/" && !node_ns.empty()) {
-        fqn = node_ns;
-      }
-      fqn += "/";
-      fqn += node_name;
+      auto fqn = make_fqn(node_name, node_ns);
       char * end = nullptr;
       long pid_val = std::strtol(entry->d_name, &end, 10);
-      if (end != entry->d_name && *end == '\0' && pid_val > 0) {
-        node_to_pid_[fqn] = static_cast<pid_t>(pid_val);
+      if (end == entry->d_name || *end != '\0' || pid_val <= 0) {
+        continue;
+      }
+      auto pid = static_cast<pid_t>(pid_val);
+      bool verified = true;
+      if (domain_id_) {
+        auto check = match_domain(pid, root, *domain_id_);
+        if (check.match == DomainMatch::kOther) {
+          other_domain.push_back({pid, fqn, check.process_domain});
+          continue;
+        }
+        verified = check.match == DomainMatch::kSame;
+      }
+      auto [it, inserted] = node_to_pid_.try_emplace(fqn, pid);
+      if (!inserted) {
+        // The last match wins, but a name-only match never replaces a verified one.
+        if (!verified && unverified_.count(it->second) == 0) {
+          continue;
+        }
+        unverified_.erase(it->second);
+        it->second = pid;
+      }
+      if (!verified) {
+        unverified_.insert(pid);
       }
     }
   }
-  last_refresh_ = std::chrono::steady_clock::now();
+  // Only PIDs still served unverified stay reported, so the set does not grow.
+  for (auto it = unverified_reported_.begin(); it != unverified_reported_.end();) {
+    it = unverified_.count(*it) != 0 ? std::next(it) : unverified_reported_.erase(it);
+  }
 }
 
 size_t PidCache::size() const {

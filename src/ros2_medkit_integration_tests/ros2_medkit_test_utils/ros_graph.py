@@ -15,13 +15,138 @@
 """Read node identity from the ROS graph, as an operator's tools see it."""
 
 import collections
-import os
+import contextlib
 import subprocess
+import threading
 import time
 
 from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
 import rclpy
+from rclpy.executors import SingleThreadedExecutor
+
+from ros2_medkit_test_utils.constants import get_time_scale
+
+
+@contextlib.contextmanager
+def spinning_node(name):
+    """Yield a node of the test process that spins in the background.
+
+    The node has its own context, so a test can use one next to the gateway
+    under test without touching any other test's rclpy state.
+    """
+    context = rclpy.Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node(name, context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    spinner = threading.Thread(target=executor.spin, daemon=True)
+    spinner.start()
+    try:
+        yield node
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown(context=context)
+        spinner.join(timeout=5)
+
+
+def wait_until(condition, *, timeout=30.0, interval=0.1, message=None, scale=True):
+    """Poll until ``condition()`` is truthy and return its value.
+
+    ``timeout`` is the budget at normal speed. It is multiplied by
+    ``get_time_scale()`` here, so callers pass plain seconds and never scale by
+    hand. A caller whose timeout is already scaled, such as a module constant
+    defined as ``30.0 * TIME_SCALE``, passes ``scale=False`` so it is not
+    scaled twice. ``condition`` runs at least once, and once more after the deadline is
+    seen, which can be up to ``interval`` past it.
+
+    At the deadline this returns None. With ``message`` it raises
+    AssertionError instead, naming the message, the budget and the last value
+    ``condition`` returned, so a failure says what it was still seeing.
+    """
+    budget = timeout * get_time_scale() if scale else timeout
+    deadline = time.monotonic() + budget
+    while True:
+        value = condition()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            break
+        # nosemgrep: medkit-test-sleep -- the interval of the shared poll
+        time.sleep(interval)
+    if message is None:
+        return None
+    raise AssertionError(f'{message}: last value {value!r} after {budget:.1f} s')
+
+
+def _wait_for_count(counter, what, count, timeout):
+    seen = [0]
+
+    def enough():
+        seen[0] = counter()
+        return seen[0] >= count
+
+    if not wait_until(enough, timeout=timeout):
+        raise AssertionError(
+            f'wanted {count} {what}, saw {seen[0]} after {timeout * get_time_scale():.1f} s')
+
+
+def wait_for_publishers(node, topic, count=1, *, timeout=30.0):
+    """Wait until ``node`` sees at least ``count`` publishers on ``topic``; raise if not."""
+    _wait_for_count(lambda: node.count_publishers(topic), f'publisher(s) on {topic}',
+                    count, timeout)
+
+
+def probe_service(client, request, *, timeout=30.0, attempt_timeout=2.0, accept=None,
+                  interval=1.0):
+    """Send ``request`` until a response arrives and return the response.
+
+    A service that is listed can still drop the first request, before the
+    client and the server have matched. So the request is sent again after
+    ``attempt_timeout`` without an answer. Use it only for a request that is
+    safe to send twice.
+
+    ``accept(response)`` decides whether a response ends the wait. A rejected
+    response is sent again too, for a server that answers "not ready yet".
+    The client's node must be spun by another thread, for example by
+    ``spinning_node``. Both budgets are scaled like ``wait_until``'s.
+    ``interval`` is the pause between attempts: a server that logs every
+    rejected request (greenwave logs an ERROR) logs about once a second.
+    So the wait can overrun ``timeout``: the last attempt can start up to
+    ``interval`` after the deadline and wait ``attempt_timeout`` for the
+    service and the same again for the answer, so it can end up to
+    ``interval + 2 * attempt_timeout`` (both timeouts scaled) past ``timeout``,
+    plus up to 0.25 s with rclpy, whose ``wait_for_service`` sleeps in 0.25 s
+    steps.
+    The failure names the time really spent.
+    """
+    attempt_budget = attempt_timeout * get_time_scale()
+    start = time.monotonic()
+    last = []
+
+    def attempt():
+        if not client.wait_for_service(timeout_sec=attempt_budget):
+            return None
+        answered = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _: answered.set())
+        if not answered.wait(attempt_budget):
+            future.cancel()
+            return None
+        response = future.result()
+        last[:] = [response]
+        if accept is None or accept(response):
+            return response
+        return None
+
+    response = wait_until(attempt, timeout=timeout, interval=interval)
+    if response is None:
+        seen = repr(last[0]) if last else 'no response'
+        raise AssertionError(
+            f'service {client.srv_name}: {seen} after {time.monotonic() - start:.1f} s '
+            f'(budget {timeout * get_time_scale():.1f} s)')
+    return response
 
 
 def join_fqn(namespace, name):
@@ -52,6 +177,7 @@ def wait_for_graph(node, predicate, *, timeout=30.0, interval=0.2):
         fqns = node_fqns(node)
         if predicate(fqns):
             return fqns
+        # nosemgrep: medkit-test-sleep -- the interval of the shared graph poll
         time.sleep(interval)
     return fqns
 
@@ -98,19 +224,66 @@ def get_bool_parameter(node, fqn, name, *, timeout=10.0):
         node.destroy_client(client)
 
 
-def ros2_param_list(fqn, *, timeout=60.0):
-    """Run ``ros2 param list <fqn>`` and return (parameter names, raw stdout).
+# How long `ros2 param` may spend discovering a node.
+PARAM_DISCOVERY_TIMEOUT_SEC = 30
+# Discovery time a `ros2 param` call without `--timeout` spins before it looks for the node.
+PARAM_SPIN_TIME_SEC = 10
+_CLI_WAITS = {}
+
+
+def ros2_param_list(fqn, *, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
+    """Run ``ros2 param list <fqn>`` and return (parameter names, raw output).
 
     Uses ``--no-daemon`` so the answer comes from this process's own discovery
-    on the test domain, not from a daemon started earlier on another one.
+    on the test domain, not from a daemon started earlier on another one. Like
+    :func:`ros2_param`, it repeats while the CLI does not find the node.
     """
-    result = subprocess.run(
-        ['ros2', 'param', 'list', fqn, '--no-daemon', '--spin-time', '5'],
-        capture_output=True, text=True, timeout=timeout, env=os.environ.copy(),
-        check=False,
-    )
+    completed = _run_ros2_param('list', fqn, timeout=timeout)
     names = [
-        line.strip() for line in result.stdout.splitlines()
+        line.strip() for line in completed.stdout.splitlines()
         if line.strip() and not line.rstrip().endswith(':')
     ]
-    return names, result.stdout + result.stderr
+    return names, completed.stdout + completed.stderr
+
+
+def _cli_waits_for_node(verb):
+    """Return True when `ros2 param <verb>` takes `--timeout` to wait for the node."""
+    if verb not in _CLI_WAITS:
+        usage = subprocess.run(['ros2', 'param', verb, '--help'], capture_output=True,
+                               text=True, timeout=30, check=False).stdout
+        _CLI_WAITS[verb] = '--timeout' in usage
+    return _CLI_WAITS[verb]
+
+
+def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
+    """Run ``ros2 param <verb> --no-daemon <args>`` and return (returncode, output).
+
+    With discovery limited to localhost, a new CLI process can need several seconds to find
+    a node, longer than the CLI waits by default. A verb with ``--timeout`` waits for the
+    node in one discovery. A verb without it (``list``, and every verb on Humble) spins
+    ``--spin-time`` first. ``get`` and ``set`` then discover the node again in a new
+    participant and wait only 5 s for its parameter services. The call repeats while the
+    node or its parameter services are missing.
+    """
+    completed = _run_ros2_param(verb, *args, timeout=timeout)
+    return completed.returncode, completed.stdout + completed.stderr
+
+
+def _run_ros2_param(verb, *args, timeout):
+    """Run ``ros2 param <verb>`` as :func:`ros2_param` says; return the last CompletedProcess."""
+    if _cli_waits_for_node(verb):
+        wait = ['--timeout', str(int(timeout))]
+    else:
+        wait = ['--spin-time', str(min(PARAM_SPIN_TIME_SEC, timeout))]
+    deadline = time.monotonic() + timeout
+    while True:
+        completed = subprocess.run(
+            ['ros2', 'param', verb, '--no-daemon', *wait, *args],
+            capture_output=True, text=True, timeout=timeout + 30, check=False,
+        )
+        output = completed.stdout + completed.stderr
+        missing = 'Node not found' in output or 'Wait for service timed out' in output
+        if not missing or time.monotonic() >= deadline:
+            return completed
+        # nosemgrep: medkit-test-sleep -- retry pause until the node exists; deadline above
+        time.sleep(1)
