@@ -187,7 +187,8 @@ medkit_target_dependencies(ros2_medkit_opcua_plugin
 
 target_link_options(ros2_medkit_opcua_plugin PRIVATE
   # Allow unresolved symbols - they resolve from the host process at runtime.
-  -Wl,--unresolved-symbols=ignore-all
+  # GNU ld only; Apple ld rejects these, see the Darwin equivalents below.
+  "$<$<NOT:$<PLATFORM_ID:Darwin>>:-Wl$<COMMA>--unresolved-symbols=ignore-all>"
   # -fvisibility=hidden covers the sources compiled into this module, but not
   # the static archives it links. Without this, every global in the vendored
   # open62541 lands in the module's dynamic symbol table, so the read-only
@@ -196,11 +197,17 @@ target_link_options(ros2_medkit_opcua_plugin PRIVATE
   # the module happens to pull in. The plugin's extern "C" entry points come
   # from object files, not archives, and keep their GATEWAY_PLUGIN_EXPORT
   # visibility.
-  -Wl,--exclude-libs,ALL
+  "$<$<NOT:$<PLATFORM_ID:Darwin>>:-Wl$<COMMA>--exclude-libs$<COMMA>ALL>"
   # Then actually drop what nothing reaches. Retention starts from the dynamic
   # symbol table, so this only becomes effective once --exclude-libs has emptied
   # it of the library's globals - the two belong together.
-  -Wl,--gc-sections
+  "$<$<NOT:$<PLATFORM_ID:Darwin>>:-Wl$<COMMA>--gc-sections>"
+  # Apple ld equivalents. ld64 has no --exclude-libs but does export archive globals, so
+  # load the two vendored archives with -load_hidden instead.
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup>"
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-load_hidden$<COMMA>$<TARGET_FILE:open62541>>"
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-load_hidden$<COMMA>$<TARGET_FILE:open62541pp>>"
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-dead_strip>"
 )
 
 target_link_libraries(ros2_medkit_opcua_plugin
@@ -234,7 +241,7 @@ if(BUILD_TESTING)
   # avoids hard-failing when the package is not installed.
   find_package(ament_cmake_clang_format QUIET)
   if(ament_cmake_clang_format_FOUND)
-    file(GLOB_RECURSE _format_files
+    file(GLOB_RECURSE _format_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
       "include/*.hpp" "src/*.cpp" "test/*.cpp"
     )
     medkit_lint_config(.clang-format _clang_format_config)
@@ -339,6 +346,15 @@ if(BUILD_TESTING)
     yaml-cpp::yaml-cpp
     OpenSSL::SSL OpenSSL::Crypto
   )
+
+  medkit_add_gtest(test_fault_code_lanes
+    test/test_fault_code_lanes.cpp
+  )
+  target_include_directories(test_fault_code_lanes PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  # Plain C++, no ROS node in it.
+  medkit_test_needs_no_domain(test_fault_code_lanes)
 
   medkit_add_gtest(test_node_map
     test/test_node_map.cpp
@@ -495,6 +511,26 @@ if(BUILD_TESTING)
     yaml-cpp::yaml-cpp
   )
 
+  medkit_add_gtest(test_browse_path
+    test/test_browse_path.cpp
+    src/address_space_browser.cpp
+    src/node_map.cpp
+    src/opcua_client.cpp
+  )
+  target_include_directories(test_browse_path PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  medkit_target_dependencies(test_browse_path
+    ros2_medkit_gateway
+    ros2_medkit_fault_detection
+    rclcpp
+  )
+  target_link_libraries(test_browse_path
+    open62541pp::open62541pp
+    nlohmann_json::nlohmann_json
+    yaml-cpp::yaml-cpp
+  )
+
   # ---- test_alarm_server fixture ------------------------------------------
   # Standalone OPC-UA server emitting AlarmConditionType events for
   # integration testing of native alarm subscriptions (issue #386).
@@ -576,7 +612,8 @@ if(BUILD_TESTING)
     )
     add_dependencies(test_opcua_client_reconnect test_alarm_server)
     target_compile_definitions(test_opcua_client_reconnect PRIVATE
-      TEST_ALARM_SERVER_BIN="$<TARGET_FILE:test_alarm_server>")
+      TEST_ALARM_SERVER_BIN="$<TARGET_FILE:test_alarm_server>"
+      GEN_TEST_CERTS_SH="${CMAKE_CURRENT_SOURCE_DIR}/test/integration/gen_test_certs.sh")
     target_include_directories(test_opcua_client_reconnect PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
@@ -644,6 +681,11 @@ if(BUILD_TESTING)
       test/integration/test_opcua_read_only.test.py
       test/integration/test_opcua_subscription_values.test.py
       test/integration/test_opcua_raise_qualifier.test.py
+      test/integration/test_opcua_state_gates.test.py
+      test/integration/test_opcua_fault_order.test.py
+      test/integration/fault_service_stub.py
+      test/integration/test_opcua_browse_path.test.py
+      test/fixtures/robot_server/robot_server.py
       test/integration/test_opcua_comms_lost.test.py
       test/integration/test_opcua_startup_sweep_signal.test.py
       DESTINATION lib/${PROJECT_NAME})
@@ -677,12 +719,12 @@ if(BUILD_TESTING)
     # raise_after_samples / raise_after_ms through a real gateway and fault
     # manager: a poll leg, a subscription leg and a subscription leg with a
     # 60 s poll. Worst case of the subscription leg: fault manager 30 s, ready
-    # 90 s, checks and sleeps 40 s, 38 fixture writes at 2 s each 76 s, process
-    # stops 32 s, so about 268 s. The poll leg adds the frozen server: the 1
-    # seen 5 s, 1.5 s, link down 15 s, reconnect 30 s, the raise 8 s and 2
-    # writes 4 s, so about 332 s. The third: 30 + 90 + 8 s of waits, 2 writes
-    # 4 s, stops 32 s, so about 164 s. With the server (25 s start, 8 s stop)
-    # that is about 797 s.
+    # 90 s, checks 29 s, the two blip runs 22 s, 6 fixture writes at 2 s each
+    # 12 s, process stops 32 s, so about 215 s. The poll leg adds the frozen
+    # server: the 1 seen 5 s, the freeze 6.5 s, link down 15 s, reconnect 30 s,
+    # the raise 8 s and 2 writes 4 s, so about 284 s. The third: 30 + 90 + 8 s
+    # of waits, 2 writes 4 s, stops 32 s, so about 164 s. With the server (25 s
+    # start, 8 s stop) that is about 696 s.
     medkit_add_wrapped_test(test_opcua_raise_qualifier
       COMMAND "${Python3_EXECUTABLE}"
               "${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_opcua_raise_qualifier.test.py"
@@ -690,6 +732,45 @@ if(BUILD_TESTING)
     set_tests_properties(test_opcua_raise_qualifier PROPERTIES
       LABELS "integration"
       TIMEOUT 900)
+    # State-register gates (ok_values, inhibit_when, only_when): raise, hold
+    # and clear decisions reach a real fault manager over real HTTP, by polling
+    # and then by subscription. Waits: fixture 25 s, fault manager 30 s, two
+    # gateways 90 s each, 13 polled checks 10 s each, 5 subscribed checks 25 s
+    # each, stops 24 s, so about 515 s.
+    medkit_add_wrapped_test(test_opcua_state_gates
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_opcua_state_gates.test.py"
+              "${CMAKE_BINARY_DIR}/test_alarm_server")
+    set_tests_properties(test_opcua_state_gates PROPERTIES
+      LABELS "integration"
+      TIMEOUT 600)
+    # browse_path entries against an asyncua server with the DI and Robotics
+    # namespaces, through six server restarts: a failed first connect, the
+    # namespaces in another order, a lost link, and sessions without the
+    # paths, where nothing may be read from or written to a NodeId the live
+    # session did not resolve. Skips with CTest exit 77 when asyncua is not
+    # installed, unless ROS2_MEDKIT_OPCUA_SMOKE_REQUIRE is set. The waits add
+    # up to about 1050 s.
+    medkit_add_wrapped_test(test_opcua_browse_path
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_opcua_browse_path.test.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/robot_server/robot_server.py"
+              "${_medkit_opcua_variant}")
+    set_tests_properties(test_opcua_browse_path PROPERTIES
+      LABELS "integration"
+      SKIP_RETURN_CODE 77
+      TIMEOUT 1200)
+    # ReportFault and ClearFault of one code against a stub that answers a
+    # report late and never answers another: the clear must leave after the
+    # answer, or after the report went stale. Waits: fixture 25 s, stub 30 s,
+    # gateway 90 s, the late code 52 s, the unanswered code 60 s, stops 24 s.
+    medkit_add_wrapped_test(test_opcua_fault_order
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_opcua_fault_order.test.py"
+              "${CMAKE_BINARY_DIR}/test_alarm_server")
+    set_tests_properties(test_opcua_fault_order PROPERTIES
+      LABELS "integration"
+      TIMEOUT 300)
     # This one boots a real gateway and fault manager, so it needs a domain, and
     # it builds its own command line - hence the generic wrapper rather than an
     # ament test runner.
@@ -700,11 +781,14 @@ if(BUILD_TESTING)
               "${CMAKE_CURRENT_SOURCE_DIR}/test/integration/gen_test_certs.sh")
     # TIMEOUT must exceed the sum of the script's internal wait deadlines so a
     # slow failing run still reaches its own FAIL diagnostics instead of being
-    # killed by CTest.
+    # killed by CTest. The waits add up to 760 s (two server starts 40 s, the
+    # good gateway 240 s, the catch-all gateway 210 s, the wrong password 90 s,
+    # the three other refusals 60 s each), the fault manager start is about
+    # 22 s and seven process stops are at most 8 s each: about 840 s.
     set_tests_properties(test_opcua_secured PROPERTIES
       LABELS "integration"
       SKIP_RETURN_CODE 77
-      TIMEOUT 420)
+      TIMEOUT 900)
 
     # PLC_COMMS_LOST decisions against a real gateway and fault manager. The
     # timeout exceeds the sum of the script's wait deadlines. Discovery binds
