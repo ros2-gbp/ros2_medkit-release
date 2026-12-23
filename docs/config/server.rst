@@ -28,7 +28,9 @@ range and the gateway logs both values. This applies to the thread and pool knob
 (``server.executor_threads``, ``server.http_thread_pool_size``,
 ``server.keep_alive_timeout_sec``, ``sse.max_clients``,
 ``service_call_timeout_sec``, ``logs.buffer_size``, ``entity_cache.capacity``,
-``aggregation.max_discovered_peers``, ``fault_triggers.poll_interval_ms``) and to
+``aggregation.max_discovered_peers``, ``aggregation.max_discovered_peer_slots``,
+``aggregation.discovered_peer_expiry_ms``, ``fault_triggers.poll_interval_ms``,
+``triggers.topic_retry_interval_ms``, ``triggers.topic_resolve_timeout_sec``) and to
 the ``subscription_executor.*`` and ``data_provider.*`` knobs:
 
 .. code-block:: text
@@ -45,12 +47,12 @@ names the value that was refused. This applies to ``server.port``,
 
 .. code-block:: text
 
-   [ERROR] [ros2_medkit_gateway]: Invalid port 70000. Must be between 1024-65535. Using default 8080.
+   [ERROR] [ros2_medkit_gateway]: Invalid port 70000. Must be 0 (any free port) or between 1024-65535. Using default 8080.
 
-**Refused at startup.** ``parameter_service_timeout_sec`` and
-``parameter_service_negative_cache_sec`` are declared with a floating-point range
-descriptor, so rclcpp itself rejects an out-of-range value and the gateway does
-not start:
+**Refused at startup.** The parameters declared with a range descriptor
+(``parameter_service_timeout_sec`` and ``parameter_service_negative_cache_sec``,
+floating-point; ``server.bind_wait_sec``, integer) are rejected by rclcpp itself
+when the value is out of range, and the gateway does not start:
 
 .. code-block:: text
 
@@ -91,19 +93,83 @@ Network Settings
    * - ``server.host``
      - string
      - ``"127.0.0.1"``
-     - Host to bind the REST server. Use ``"0.0.0.0"`` for Docker or network access.
+     - Host to bind the REST server. Without authentication only a loopback host is
+       accepted (see :ref:`protected-mode`); use ``"0.0.0.0"`` for Docker or network access
+       together with authentication or ``server.allow_unauthenticated_remote``.
+   * - ``server.bind_wait_sec``
+     - int
+     - ``70``
+     - Longest wait (seconds) at start for closing connections of an earlier process to release
+       the bind address when no live listener holds it. TIME_WAIT normally ends 60 s after the
+       close, so the default covers it; a late packet from the old peer can extend it. Range 0
+       to 300; a value outside it stops the gateway at start. ``0`` means no wait. A stop (SIGINT or SIGTERM) during the wait ends
+       it at once. See :ref:`protected-mode`.
+   * - ``server.allow_unauthenticated_remote``
+     - bool
+     - ``false``
+     - Let a gateway without authentication bind a non-loopback host. ``MEDKIT_AUTH_DISABLED=1``
+       implies it. The gateway logs a warning at start. Launch argument:
+       ``allow_unauthenticated_remote``.
    * - ``server.port``
      - int
      - ``8080``
-     - Port for REST API. Valid range: 1024-65535.
+     - Port for REST API: ``0`` or 1024-65535. ``0`` lets the kernel pick a free port when the
+       gateway binds. The gateway names that port in its ready line
+       (``ROS 2 Medkit Gateway ready on HTTP://127.0.0.1:<port>``), and the mDNS announcement,
+       the server URL in ``/docs`` and the startup summary use it.
+
+.. _protected-mode:
+
+Protected mode
+^^^^^^^^^^^^^^
+
+A gateway that answers every request anonymously (authentication off, or
+``auth.require_auth_for`` ``none``) binds only the local machine. A loopback
+``server.host`` (``127.0.0.0/8``, ``::1``, ``localhost``) starts as before; ``localhost`` counts
+as loopback by its name, as RFC 6761 reserves it, and the gateway binds what the resolver
+returns for it. Any other value (``0.0.0.0``, ``::``, a concrete address, a host name) makes the
+gateway exit with status 1 and a message that names the address, unless authentication is in
+force. The check uses the authentication the gateway enforces after the environment is
+applied, so ``MEDKIT_JWT_SECRET`` counts as authentication on whatever ``auth.enabled`` says.
+``auth.require_auth_for`` ``write`` and ``all`` count, in any letter case; ``write`` binds the
+network and leaves reads anonymous. ``none`` does not count: authentication on with ``none`` is
+refused like authentication off. Three ways out:
+
+- Turn authentication on: ``MEDKIT_JWT_SECRET`` (with ``MEDKIT_CLIENTS``) or the ``auth``
+  parameters with ``auth.require_auth_for`` ``write`` or ``all``; see
+  :doc:`/tutorials/authentication`.
+- Bind a loopback address.
+- Opt out: ``server.allow_unauthenticated_remote: true``, the launch argument
+  ``allow_unauthenticated_remote:=true``, or ``MEDKIT_AUTH_DISABLED=1``. Anyone who can reach
+  the address then controls the robot; use it for demos and for networks you trust.
+
+A gateway that cannot bind ``server.host`` and ``server.port`` (the address:port is held by a
+live process, an address the machine does not own, a name that does not resolve, a bracketed form
+such as ``[::1]``) also exits with status 1. The message names the host, the port and the
+reason, and the gateway never logs its ready line. An address the machine does not own is
+refused unless the kernel allows non-local binds (``net.ipv4.ip_nonlocal_bind``,
+``net.ipv6.ip_nonlocal_bind``). A second gateway cannot bind an address:port a live process
+holds, and the gateway never binds with ``SO_REUSEPORT``: two gateways never serve one
+address:port. ``127.0.0.1:P`` and ``127.0.0.2:P`` are different addresses. A live listener on
+the same address:port ends the start at once. When the bind fails with no live listener (the
+first start after an upgrade from a release before this one, whose closed connections stay in
+TIME_WAIT, or a process that holds the port without listening), the gateway logs one line naming
+the address:port and the wait, retries the bind until it succeeds or ``server.bind_wait_sec``
+ends, and then exits 1 with the time waited in the message. TIME_WAIT normally ends 60 s after
+the close, which the default covers; a late packet from the old peer can extend it, and then the
+wait ends with exit 1 (a restart policy starts the gateway again). A restart of this version
+over its own TIME_WAIT needs no wait. A listener on ``::`` counts as holding the IPv4 addresses
+of the port too, also when it is IPv6-only: the gateway then exits at once rather than risk
+sharing the port.
 
 Example:
 
 .. code-block:: bash
 
-   # Expose on all interfaces (Docker/network)
+   # Expose on all interfaces (Docker/network), without authentication
    ros2 run ros2_medkit_gateway gateway_node --ros-args \
        -p server.host:=0.0.0.0 \
+       -p server.allow_unauthenticated_remote:=true \
        -p server.port:=8080
 
 TLS/HTTPS Configuration
@@ -132,11 +198,33 @@ TLS/HTTPS Configuration
    * - ``server.tls.ca_file``
      - string
      - ``""``
-     - Path to CA certificate file (reserved for mutual TLS).
+     - CA bundle. When set, the file must exist; it is checked against client certificates only when ``server.tls.require_client_cert`` is ``true``.
+   * - ``server.tls.require_client_cert``
+     - bool
+     - ``false``
+     - Require a client certificate signed by ``ca_file`` (mutual TLS). ``ca_file`` must then hold at least one CA certificate, and ``server.tls.enabled`` must be ``true``, or the gateway does not start.
    * - ``server.tls.min_version``
      - string
      - ``"1.2"``
-     - Minimum TLS version: ``"1.2"`` (compatible) or ``"1.3"`` (secure).
+     - Protocol floor of the server: ``"1.2"`` or ``"1.3"``. With TLS on, any other value stops the start.
+
+``min_version`` is enforced: a client limited to a protocol below it fails the handshake.
+With ``require_client_cert: false`` the server does not ask for a client certificate, and
+``ca_file`` changes nothing for clients. With ``true``, a client without a certificate, or
+with one signed by another CA, fails the handshake. A certificate does not replace
+authentication: tokens are still required where ``auth.require_auth_for`` demands them.
+
+The ``server.tls.*`` keys are read at start. A runtime set is refused.
+
+When ``auth.require_auth_for`` is ``write`` or ``all`` (after the environment is applied),
+``server.host`` is not a loopback address and TLS is off, the
+gateway logs a warning at start: client secrets and tokens travel in clear text. Enable
+``server.tls`` or put a TLS proxy in front.
+
+.. note::
+
+   Breaking change: ``min_version: "1.3"`` is enforced, so a client limited to
+   TLS 1.2 is refused where it connected before.
 
 Example:
 
@@ -382,13 +470,42 @@ Configure how the gateway connects to the fault manager services and event topic
        by its plugin's DataProvider and merge them into the fault detail's
        ``environment_data.snapshots``. Faults already confirmed at gateway start
        are caught up at startup; those frames read the values at start time (not
-       confirm time) and are marked ``x-medkit.capture_origin: startup``. For an
-       entity that reports its link down these are the plugin's last known
-       values, marked ``connected: false`` in the snapshot's ``x-medkit`` block.
+       confirm time) and are marked ``x-medkit.capture_origin: startup``. A fault
+       whose frame of the same occurrence was reloaded from the freeze-frame
+       store (see ``entity_freeze_frame.storage.path`` below) is not read at
+       start. The reloaded frame is served as captured. For an entity that
+       reports its link down these are the plugin's last known values.
+       ``connected: false`` marks them in the snapshot's ``x-medkit``
+       block only when the plugin's payload carries a link flag; the OPC UA
+       plugin's ``DataProvider`` payload carries none.
        Explicit snapshot config in the fault manager always wins when present.
        Only active when plugins are loaded.
        A program that hosts the gateway core without ROS sets the same switch
        as ``FreezeFrameCaptureConfig::enabled`` (see the gateway README).
+   * - ``entity_freeze_frame.storage.path``
+     - string
+     - ``""``
+     - SQLite file of the captured entity frames. A restart serves the values
+       frozen when the fault confirmed. When empty, the frames go in
+       ``entity_freeze_frames.db`` in the directory of ``triggers.storage.path``.
+       With that empty too, or with ``triggers.storage.path`` set to
+       ``:memory:``, the frames stay in memory and a restart loses them (logged
+       at startup). A file that cannot be opened is logged as an error, and the
+       frames stay in memory. A row belongs to one fault record, the fault code
+       and its owner (the reporting source of a ``per_source`` record, ``*`` for
+       a shared one), and stores that record's ``occurrence_count`` and
+       ``first_occurred``. A file written before rows named their record keeps
+       its rows: at open each becomes a row of the shared record of its code,
+       and the gateway logs how many it moved. At startup one fault list judges the reloaded
+       frames, and none is served before that. While the fault manager does not
+       answer, the list is retried every 5 s, and the first failure is logged
+       as a warning. A frame of
+       another occurrence of its record, or of a record the fault manager does not hold, is
+       dropped with a warning. When the fault manager lists no fault, every
+       frame is kept. A kept frame is served as captured, with its
+       ``captured_at`` and ``capture_origin``. The bound of 256 records counts
+       reloaded and captured frames together. One file belongs to one gateway.
+       See :doc:`/tutorials/snapshots` for each case.
 
 When ``fault_manager.namespace`` is set, the gateway also subscribes to the matching
 fault event topic (for example ``/robot1/fault_manager/events`` instead of the default
@@ -480,12 +597,39 @@ Lower values shorten the worst-case recovery window if a graph event is missed
 but increase idle CPU. The default rarely fires on a stable graph because the
 graph-event poll handles node up/down events directly.
 
+.. _waiting-for-a-refresh:
+
+Waiting for a refresh
+^^^^^^^^^^^^^^^^^^^^^
+
+``GET /health`` reports ``discovery.refresh``: ``passes``, the number of refresh
+passes completed since start, and ``pending``, true while a graph change the gateway
+has seen waits for its pass: inside the debounce window, while the pass runs, and after
+it when another change came in during the pass.
+A client that changed the graph and wants the entity cache to include the change
+reads ``passes`` after the change, then waits until ``passes`` has grown by two
+and ``pending`` is false. Each pass counts, whatever started it: a graph event, the
+backstop timer, a plugin, a manifest reload. ``x-medkit-entity-cache.generation``
+moves only when a pass changes what the cache holds; ``passes`` grows on every pass, so
+a check that something does *not* appear can wait for a pass instead of a fixed time.
+
+``pending`` covers only changes the gateway has seen. A change that DDS discovery has
+not yet brought to the gateway, or that the 100 ms graph poll has not yet read, is not
+pending yet. The graph poll and the backstop timer share the node's default callback
+group, which runs one callback at a time, so while a backstop pass runs the poll waits
+for it: a change can come up to one pass duration plus 100 ms late. So "grown and not
+pending" means a pass ended after the read, not that the gateway's graph matches the
+client's. A pass that started before the read counts too, which is why the count must
+grow by two: then one pass surely started after the read. Passes that fail count too.
+
 How long a departed node keeps being listed
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Once a node has actually left the ROS graph, ``GET /apps`` stops listing it within
 roughly one refresh: at most ``discovery.refresh_debounce_ms`` plus the 100 ms graph
-poll, or ``refresh_interval_ms``, whichever comes first. Every refresh rebuilds the
+poll, or ``refresh_interval_ms``, whichever comes first. While a backstop pass runs the
+graph poll waits for it (both timers share the node's default callback group), so add
+up to one pass duration to the first bound. Every refresh rebuilds the
 entity set from a live read of the graph, so this is the whole of the gateway's share,
 and it is the only part of a departure the gateway can be held to. What the gateway
 remembers between reads - the names it saw running, described below - decides only
@@ -736,8 +880,9 @@ Example:
 .. note::
 
    The ``rosbags`` category is available through the Fault Manager and cannot be
-   used for uploads or deletes. It is included in the category list whenever the Fault
-   Manager serves rosbags, which is always the case on the ROS 2 node.
+   used for uploads. A delete removes one recording once its faults are cleared or
+   healed (see :ref:`rest-rosbag-delete`). It is included in the category list whenever
+   the Fault Manager serves rosbags, which is always the case on the ROS 2 node.
 
 .. note::
 
@@ -782,7 +927,7 @@ Configure limits for SSE-based streaming (fault events and cyclic subscriptions)
    * - ``sse.keepalive_interval_sec``
      - int
      - ``30``
-     - How often an idle stream writes a keepalive comment. This is also how long a client that has gone away stays counted against ``sse.max_clients``, because a closed connection is only noticed on the next write: a gateway whose clients come and go faster than this interval can refuse a stream for a slot nobody is using. Lower it where streams are short-lived, at the cost of more traffic on idle ones. Range: 1-3600, clamped with a warning.
+     - How often an idle fault stream writes a keepalive comment. Idle fault streams check socket writability every 250 ms without sending extra frames. Plain HTTP disconnects and, on Linux, TCP half-closes behind TLS can release their slots without waiting for a keepalive, even with unread encrypted data. A TLS close notification without a TCP half-close, or a silent network failure, may still go undetected until a later write fails. Shorten the keepalive interval behind a proxy that drops idle connections sooner than 30 s. Range: 1-3600, clamped with a warning.
 
 Example:
 
@@ -812,8 +957,8 @@ Configure condition-based push notifications for resource changes.
    * - ``triggers.enabled``
      - bool
      - ``true``
-     - Enable/disable the trigger subsystem. When disabled, trigger endpoints
-       return HTTP 501.
+     - Enable/disable the trigger subsystem. When disabled, triggers are not
+       supported: see :ref:`config-resources`.
    * - ``triggers.max_triggers``
      - int
      - ``1000``
@@ -826,12 +971,37 @@ Configure condition-based push notifications for resource changes.
      - ``"reset"``
      - Behavior on gateway restart for persistent triggers. ``"reset"`` clears
        all triggers on restart. ``"restore"`` reloads persistent triggers from
-       the storage database.
+       the storage database, oldest first, up to ``triggers.max_triggers``; the
+       rest are not restored, stay in the database and are named in a warning.
    * - ``triggers.storage.path``
      - string
      - ``""``
      - Path to SQLite database for persistent trigger storage. When empty
        (default), triggers are stored in-memory only and lost on restart.
+   * - ``triggers.topic_retry_interval_ms``
+     - int
+     - ``5000``
+     - Period of the retry that subscribes a data trigger whose topic could not
+       be resolved yet: its publisher is not up, or the trigger was restored
+       before its entity was discovered. Such a trigger fires its first event
+       up to one period after the topic appears. While triggers are waiting,
+       each period reads the ROS graph once and looks up the topic of each
+       trigger not resolved yet. Range 100-60000; a value outside it is clamped
+       with a warning.
+   * - ``triggers.topic_resolve_timeout_sec``
+     - int
+     - ``60``
+     - How long a data trigger keeps trying to resolve its topic before it
+       gives up with a warning or error in the log; the check runs on each
+       retry period, so the give-up can come up to one period later. The
+       trigger then stays active but
+       cannot fire. Two waits use it: finding the topic for the trigger's
+       ``resource_path`` counts from the moment discovery first reports the
+       entity and lasts at least twice ``refresh_interval_ms``; waiting for the
+       topic's message type counts from the subscription request. A trigger
+       whose entity is never discovered does not give up: it logs one warning
+       after this time and keeps waiting. Range 1-3600; a value outside it is
+       clamped with a warning.
 
 Example:
 
@@ -871,7 +1041,8 @@ plugin is loaded; with no plugins these parameters do nothing.
    * - ``fault_triggers.enabled``
      - bool
      - ``true``
-     - Master switch for the rule engine.
+     - Master switch for the rule engine. With it off, or with no plugin
+       loaded, ``fault-triggers`` is not supported: see :ref:`config-resources`.
    * - ``fault_triggers.poll_interval_ms``
      - int
      - ``1000``
@@ -917,7 +1088,7 @@ Token-bucket-based rate limiting for API requests. Disabled by default.
      - ``[]``
      - Per-endpoint overrides as ``"pattern:rpm"`` strings.
        Pattern uses ``*`` as single-segment wildcard
-       (e.g., ``"/api/v1/*/operations/*:10"``).
+       (e.g., ``"/api/v1/*/*/operations/*/executions:10"``).
    * - ``rate_limiting.client_cleanup_interval_seconds``
      - int
      - ``300``
@@ -937,9 +1108,87 @@ Example:
          enabled: true
          global_requests_per_minute: 600
          client_requests_per_minute: 60
-         endpoint_limits: ["/api/v1/*/operations/*:10"]
+         endpoint_limits: ["/api/v1/*/*/operations/*/executions:10"]
+
+Every request that reaches the gateway's handler spends allowance, ``OPTIONS``
+included, except a CORS preflight. A preflight is an ``OPTIONS`` request that
+carries ``Access-Control-Request-Method``, and the exemption applies only with
+CORS on. It is answered before rate limiting and authentication and is not
+metered. With CORS off, such a request is metered like any other. Any other
+``OPTIONS`` request is an ordinary request to its route: it is metered and
+authenticated like any other. Requests the HTTP layer refuses before the
+handler (``400`` for a request that does not parse, ``414``, ``416`` for a bad
+``Range``) are not metered. A ``413`` is not on that list: the body is read
+after the limiter has run, so an oversized body spends allowance and can get a
+``429`` or ``401`` first.
+
+A route needs no authentication when it is under ``/auth/*`` (always), when
+authentication is off or ``auth.require_auth_for`` is ``none`` (every route), or
+for reads when ``auth.require_auth_for`` is ``write``, or when it is listed in
+``auth.public_routes``. Under ``all`` every other route needs it, ``/health``
+included.
+
+Who hears the limiter depends on authentication. An ``Authorization`` header
+means one with a non-empty value; an empty one counts as absent.
+
+- No ``Authorization`` header on a route that needs authentication: the ``401``
+  of the authentication layer, over the limit or not. No limiter headers.
+- An ``Authorization`` header on a route that needs authentication, over the
+  limit: a ``429`` before the token is verified. It has no ``Retry-After``, no
+  ``X-RateLimit-*`` headers and no limiter values in the body. This holds for a
+  valid token too.
+- A caller that passed authentication and authorization, or a route that needs
+  none: ``X-RateLimit-*`` on the answer while under the limit. A verified caller
+  refused by RBAC gets the ``403`` with no limiter headers.
+- A route that needs no authentication, over the limit: the full ``429`` with
+  ``Retry-After``. A verified caller always sends ``Authorization``, so on a
+  protected route it gets the bare ``429`` above.
+
+.. note::
+
+   Breaking changes:
+
+   - An anonymous caller on a protected route gets ``401`` where it got ``429``.
+   - A request with a non-empty ``Authorization`` value on a protected route
+     over the limit, a valid token included, gets the bare ``429`` where it got
+     the full one.
+   - ``X-RateLimit-*`` headers no longer appear on a ``401`` or on a ``403``
+     from RBAC.
+   - With CORS on, a plain ``OPTIONS`` request gets the answer of its route
+     (``401``, ``404``) where it got ``204``; with no or a disallowed ``Origin``
+     it gets that answer where it got ``403``.
+   - ``OPTIONS`` requests spend allowance.
 
 See :doc:`/api/rest` for rate limiting response headers and 429 behavior.
+
+Request Auditing
+----------------
+
+Request auditing works independently of authentication. For log fields and
+audit health reporting, see :doc:`/tutorials/authentication`.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 10 25 30
+
+   * - Parameter
+     - Type
+     - Default
+     - Description
+   * - ``audit.enabled``
+     - bool
+     - ``false``
+     - Enable request auditing.
+   * - ``audit.record_for``
+     - string
+     - ``"write"``
+     - Select ``none``, ``write`` (POST, PUT, PATCH and DELETE), or ``all``.
+   * - ``audit.exclude_paths``
+     - string list
+     - ``[]``
+     - Omit matching paths, for example ``/api/v1/health``.
+       To omit documentation, use both ``/api/v1/docs`` and ``/api/v1/**/docs``.
+       Use ``*`` for one path segment and ``**`` across segments.
 
 Authentication
 --------------
@@ -958,15 +1207,15 @@ default for local development.
    * - ``auth.enabled``
      - bool
      - ``false``
-     - Enable/disable JWT authentication.
+     - Enable/disable JWT authentication. ``MEDKIT_JWT_SECRET`` turns it on and ``MEDKIT_AUTH_DISABLED=1`` turns it off, whatever this says. Reads back the value in force. With it off, or on with ``auth.require_auth_for`` ``none``, the gateway binds only a loopback host unless ``server.allow_unauthenticated_remote`` is set (:ref:`protected-mode`).
    * - ``auth.jwt_secret``
      - string
      - ``""``
-     - JWT signing secret. For HS256: the shared secret string. For RS256: path to the private key file (PEM format).
+     - JWT signing secret. For HS256: the shared secret string. For RS256: path to the private key file (PEM format), read once at startup, so a rotated key takes effect at the next restart. ``MEDKIT_JWT_SECRET`` overrides it; set but empty, that variable stops the gateway, and with RS256 it is refused. Read back as ``<from MEDKIT_JWT_SECRET>``, ``<set at start>`` or empty, never as the value.
    * - ``auth.jwt_public_key``
      - string
      - ``""``
-     - Path to public key file for RS256. Required for RS256, optional for HS256.
+     - Path to public key file for RS256. Required for RS256, optional for HS256. Read once at startup, so a rotated key takes effect at the next restart.
    * - ``auth.jwt_algorithm``
      - string
      - ``"HS256"``
@@ -974,23 +1223,68 @@ default for local development.
    * - ``auth.token_expiry_seconds``
      - int
      - ``3600``
-     - Access token validity period in seconds (1 hour).
+     - Access token validity period in seconds (1 hour). A refresh record is kept until its expiry plus this value, and a revoked one minted here until the later of the last access token ``exp`` reserved from it and ``min(expires_at, revoked_at)`` plus this value, so a revocation holds until every access token minted from it has expired. A revocation of a token minted elsewhere is kept until that token's ``exp`` plus this value. Under ``aggregation.forward_auth`` a peer's value must be at least the issuer's, or a revocation the peer records for the issuer's token lapses while that token still verifies.
    * - ``auth.refresh_token_expiry_seconds``
      - int
      - ``86400``
-     - Refresh token validity period in seconds (24 hours). Must be >= ``token_expiry_seconds``.
+     - Refresh token validity period in seconds (24 hours). Must be >= ``token_expiry_seconds``. It does not bound a revocation recorded here for a token another gateway issued: that record is kept to the token's own ``exp``.
+   * - ``auth.max_refresh_tokens_per_client``
+     - int
+     - ``100``
+     - Refresh records kept per client, revoked ones included, 1 to 100000; outside that range the gateway does not start. A login at the cap drops the client's oldest unrevoked refresh token, which then stops refreshing; access tokens minted from it stay valid until they expire. The cap never drops a revoked record; the sweep drops it after its horizon. When revoked records fill the cap, a login answers 429 with ``Retry-After`` until the oldest is swept; that blocks only this client. Revocations of tokens without a login record here (minted elsewhere, or dropped by this cap) have a count of their own, also capped at this value; they never block a login. When they fill it, ``POST /auth/revoke`` answers 503 with ``Retry-After`` and records nothing. A web UI or tool that shares one client id across many sessions needs a value above its session count.
    * - ``auth.require_auth_for``
      - string
      - ``"write"``
-     - When to require authentication: ``"none"`` (auth endpoints still available), ``"write"`` (POST/PUT/DELETE only), or ``"all"`` (every request).
+     - When to require authentication: ``"none"`` (auth endpoints still available), ``"write"`` (POST/PUT/DELETE only), or ``"all"`` (every request). ``MEDKIT_JWT_SECRET`` forces ``"all"``. Reads back the value in force, ``"none"`` while authentication is off.
    * - ``auth.issuer``
      - string
      - ``"ros2_medkit_gateway"``
      - JWT issuer claim (``iss`` field in tokens).
+   * - ``auth.public_routes``
+     - string[]
+     - ``[]``
+     - Routes answered without authentication, each written ``"METHOD /path"`` (for example ``"GET /api/v1/health"``). The method is case-insensitive (stored in upper case); the path is matched exactly: no wildcard, no pattern, no prefix. The list is laid over ``auth.require_auth_for`` and only removes the requirement. An entry that does not parse stops the gateway at start, with the entry's position (counted from 1, over the entries as written) in the message, whether authentication is on or off. Parsing needs a method (GET, HEAD, POST, PUT, DELETE or OPTIONS; PATCH is refused because no route serves it) and a path that starts with ``/``, holds only ASCII letters, digits and ``- . _ ~ / : @`` and does not end in ``/``. Surrounding whitespace is trimmed. Empty and ASCII-whitespace-only strings are stripped before the check, so the shipped ``gateway_params.yaml`` value of ``[""]`` lists nothing. On a listed ``GET /api/v1/health``, a caller without a valid token gets the reduced body (see :ref:`public-routes`). The rate limiter treats a listed route like ``/auth/*``. The OpenAPI document shows the empty security requirement on a listed route whose path has no parameters. A listed concrete path of a parameterized route, such as ``GET /api/v1/apps/foo``, is open, but the document keeps the template's requirement, because it cannot express an exemption for one value.
    * - ``auth.clients``
      - string[]
      - ``[]``
-     - Pre-configured clients as ``"client_id:client_secret:role"`` strings.
+     - Pre-configured clients as ``"client_id:client_secret:role"`` strings. ``MEDKIT_CLIENTS`` replaces the list when ``MEDKIT_JWT_SECRET`` is set. Read back as ``<id>:<sentinel>:<role>``. With authentication on, a secret equal to a placeholder (``<set at start>``, ``<from MEDKIT_CLIENTS>``, ``<from MEDKIT_JWT_SECRET>``) stops the gateway; with it off no client is registered.
+
+.. note::
+
+   The three variables ``MEDKIT_JWT_SECRET``, ``MEDKIT_CLIENTS`` and
+   ``MEDKIT_AUTH_DISABLED`` are read by the gateway node and override every
+   ``auth.*`` source; see :doc:`/tutorials/authentication`. All ``auth.*``
+   parameters and ``aggregation.peer_auth_header`` are read once at start: a
+   ``ros2 param set`` or ``ros2 param load`` of them is refused.
+
+.. _public-routes:
+
+Opening a route to callers without a token
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Under ``auth.require_auth_for`` ``all`` the health probe is refused like every
+other route. List it to open it:
+
+.. code-block:: yaml
+
+   ros2_medkit_gateway:
+     ros__parameters:
+       auth:
+         public_routes: ["GET /api/v1/health"]
+
+Each entry is ``METHOD /path`` and matches that method and that path only. The method is case-insensitive; the path is matched exactly, so ``GET /api/v1/health/`` is refused rather than opened as a second spelling.
+``GET /api/v1/health`` does not open ``POST /api/v1/health`` or any other route.
+A route open by ``auth.require_auth_for`` stays open. The list is read at start;
+a ``ros2 param set`` of it is refused. The default is empty, so an existing
+configuration does not change.
+
+On ``GET /api/v1/health`` a caller with no ``Authorization`` header, or one
+whose token does not validate, gets a reduced body: ``status``, ``timestamp``,
+``warning_schema_version``, an empty ``warnings`` and ``x-medkit-reduced: true``.
+A caller with a valid token gets the full body. With authentication off the full
+body goes to everyone. When ``/health`` is not listed the body is the full one
+for every caller the gateway lets through, for example anonymous reads under
+``auth.require_auth_for`` ``write``.
 
 .. note::
 
@@ -1004,7 +1298,7 @@ default for local development.
 .. danger::
 
    The example below uses **placeholder secrets for illustration only**.
-   In production, generate secrets with ``openssl rand -base64 32`` and
+   In production, generate secrets with ``openssl rand -hex 32`` and
    never commit them to configuration files. Use environment variable
    substitution or a secrets manager.
 
@@ -1021,6 +1315,82 @@ Example:
          require_auth_for: "write"
          token_expiry_seconds: 3600
          clients: ["admin:REPLACE_WITH_STRONG_SECRET:admin", "viewer:REPLACE_WITH_STRONG_SECRET:viewer"]
+
+What a token is checked against
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An access token is accepted when the signature verifies under the configured
+secret or public key, the issuer matches, the expiry is in the future, and the
+client named in ``sub`` exists in this gateway's ``auth.clients`` and is
+enabled. The role it grants is the one **this** gateway's ``auth.clients``
+gives that client. The ``role`` claim in the token is not read: any value, or
+none, is accepted.
+
+The gateway keeps a record of the refresh tokens it issues, in process memory;
+at ``auth.max_refresh_tokens_per_client`` a login drops the client's oldest
+unrevoked one. The records are a **denylist**: a record marked revoked refuses
+the access tokens minted from it, and a token with no record here is judged on
+the checks above. So a token issued before a restart, or by another gateway that shares
+this JWT configuration, is accepted.
+
+``POST /auth/revoke`` authenticates the client (HTTP Basic or body
+credentials) and revokes that client's refresh tokens only. An access token
+answers ``400 unsupported_token_type``, a refresh token issued to another
+client answers ``400 invalid_grant``, and a token that does not verify answers
+``200``; none of them records anything. It revokes a refresh token this gateway
+did not issue by writing a revoked record for it, when the signature and issuer
+verify here and ``sub`` is a client in ``auth.clients``; for any other subject
+it records nothing. A record this gateway holds is revoked only by a token
+whose ``sub`` is the record's client. Revocation ignores ``exp``, ``iat`` and
+``nbf``: a refresh token past its expiry can still have live access tokens,
+and an issuer whose clock runs ahead stamps times this gateway has not reached
+yet. ``POST /auth/token`` likewise authenticates the client and refreshes only
+a refresh token issued to it.
+
+Each record has a horizon, and a sweep drops it once the horizon has passed.
+Sweeps run at login, at refresh and every 5 minutes.
+
+- An unrevoked record: its expiry plus ``auth.token_expiry_seconds``.
+- A revoked record minted here: the later of the last access token ``exp``
+  reserved from it and ``min(expires_at, revoked_at)`` plus
+  ``auth.token_expiry_seconds``. After a revocation no refresh reserves a new
+  access token from the record; a refresh that reserved before it can still
+  return a token, and that token is refused. The reserved ``exp`` covers a
+  clock that stepped back between a mint and the revocation; the second term
+  covers a clock that jumped forward before the revocation and comes back.
+  Access-token expiry is wall-clock time, so a clock that jumps forward past a
+  record's horizon and then back can end a revocation early.
+- A revocation of a token with no login record here (minted by another
+  gateway, or dropped by the cap): that token's own ``exp`` plus
+  ``auth.token_expiry_seconds``. The issuer may still mint from the token
+  until ``exp``. The record and the token's ``exp`` are read against the same
+  clock, so a clock difference between gateways does not shorten it.
+
+Revoked login records count toward ``auth.max_refresh_tokens_per_client`` and
+the cap never drops one. When they fill it, a login answers 429 with
+``Retry-After``, the seconds until the oldest is swept. Such a client blocks
+only itself.
+
+Revocations of tokens without a login record form a pool per client, counted
+apart from its login records and capped at the same
+``auth.max_refresh_tokens_per_client``. They never block a login. Nothing is
+dropped to make room: with the pool full, ``POST /auth/revoke`` answers 503
+with ``Retry-After``, the seconds until the oldest is swept, and records
+nothing.
+
+A stream or download this gateway serves - the fault stream, a cyclic
+subscription or trigger stream, a bulk-data or recording download - keeps the
+access token it was opened with and checks it again before each keepalive,
+event or chunk it writes. Once the token no longer validates (revoked, expired,
+or the client disabled), the stream ends at that write. The fault stream writes
+a keepalive every ``sse.keepalive_interval_sec``; cyclic subscription and
+trigger streams every 15 s, and a cyclic stream also writes a frame per sample.
+A request this gateway forwards to a peer completes like any other request.
+
+Records do not survive a restart: **a revoked token is honoured again after a
+restart**, for at most ``auth.token_expiry_seconds``. Where a revocation must
+survive a restart, disable the client in ``auth.clients``, which is checked on
+every request.
 
 See :doc:`/tutorials/authentication` for a complete setup tutorial.
 
@@ -1047,6 +1417,10 @@ that are automatically detected and wired into the gateway's subsystem managers.
      - string
      - (required)
      - Absolute path to the plugin ``.so`` file. Must exist and have ``.so`` extension.
+   * - ``plugins.<name>.<key>``
+     - any
+     - (none)
+     - Plugin config, read at start and passed to ``configure()``. Not served as a ROS parameter.
 
 Plugin loading lifecycle:
 
@@ -1088,10 +1462,9 @@ the backend functionality (see `Plugin Framework`_ above).
    * - ``updates.enabled``
      - bool
      - ``false``
-     - Enable/disable the software updates backend. The ``/updates`` routes are
-       always registered and always documented; when this is ``false`` - or when
-       no ``UpdateProvider`` plugin is loaded - every one of them answers
-       ``501``.
+     - Enable/disable the software updates backend. When this is ``false`` -
+       or when no ``UpdateProvider`` plugin is loaded - updates are not
+       supported: see :ref:`config-resources`.
 
 Example:
 
@@ -1114,6 +1487,7 @@ Complete Example
        server:
          host: "0.0.0.0"
          port: 8080
+         allow_unauthenticated_remote: true  # no auth.* below, so opt out of protected mode
          tls:
            enabled: false
 
@@ -1208,8 +1582,9 @@ Scripts
 -------
 
 Diagnostic scripts: upload, manage, and execute scripts on entities. Set
-``scripts.scripts_dir`` to a directory path to enable the feature. When left
-empty, all script endpoints return HTTP 501.
+``scripts.scripts_dir`` to a directory path (or load a ``ScriptProvider``
+plugin) to enable the feature. Without either, scripts are not supported: see
+`Resources`_.
 
 .. list-table::
    :header-rows: 1
@@ -1274,7 +1649,8 @@ components and apps to prevent concurrent modification.
    * - ``locking.enabled``
      - bool
      - ``true``
-     - Enable the LockManager and lock endpoints
+     - Enable the LockManager and lock endpoints. When ``false``, locks are not
+       supported: see :ref:`config-resources`.
    * - ``locking.default_max_expiration``
      - int
      - ``3600``
@@ -1302,6 +1678,103 @@ components and apps to prevent concurrent modification.
 
 Per-entity overrides are configured in the manifest ``lock:`` section.
 See :doc:`manifest-schema` and :doc:`/api/locking`.
+
+.. _config-resources:
+
+Resources
+---------
+
+Each resource the gateway serves can be turned off. A gateway that does not
+serve a resource treats it as not supported:
+
+- every route of the resource answers ``404`` with ``error_code``
+  ``vendor-error``, ``vendor_code`` ``x-medkit-resource-not-supported`` and
+  the resource's name in ``parameters.resource``;
+- no entity lists it in ``capabilities`` or links to it, and its scoped
+  ``/docs`` answers ``404``;
+- the root ``/docs`` document and the root ``endpoints`` list leave it out;
+- where the root ``capabilities`` object has a flag for it, the flag is
+  ``false``: ``data_access`` for ``data``, ``operations`` and
+  ``async_actions`` for ``operations``, ``configurations``, ``faults``,
+  ``logs``, ``bulk_data`` for ``bulk-data``, ``cyclic_subscriptions`` for
+  ``cyclic-subscriptions``, ``locking`` for ``locks``, ``triggers``,
+  ``updates`` and ``scripts``. ``status``, ``fault-triggers``,
+  ``data-categories`` and ``data-groups`` have no root flag;
+- creating a cyclic subscription or a trigger on it answers ``501``
+  ``not-implemented``. A persistent trigger on it is not restored on start and
+  stays in its store, so it comes back once the resource is served again.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 30 38
+
+   * - Parameter (default ``true``)
+     - Resource
+     - Also covers
+   * - ``data.enabled``
+     - ``data``
+     - ``data-categories``, ``data-groups``
+   * - ``operations.enabled``
+     - ``operations``
+     -
+   * - ``configurations.enabled``
+     - ``configurations``
+     -
+   * - ``faults.enabled``
+     - ``faults``
+     - ``GET /faults``, ``DELETE /faults``, ``/faults/stream``
+   * - ``logs.enabled``
+     - ``logs``
+     -
+   * - ``bulk_data.enabled``
+     - ``bulk-data``
+     - the rosbag links in fault details
+   * - ``cyclic_subscriptions.enabled``
+     - ``cyclic-subscriptions``
+     -
+   * - ``scripts.enabled``
+     - ``scripts``
+     -
+   * - ``status.enabled``
+     - ``status``
+     -
+
+The features with a switch of their own are not supported the same way when
+they do not run: ``triggers`` (``triggers.enabled``), ``fault-triggers``
+(``fault_triggers.enabled`` and a loaded plugin), ``locks``
+(``locking.enabled``), ``updates`` (``updates.enabled`` and an
+``UpdateProvider`` plugin) and ``scripts`` (a ``scripts.scripts_dir`` or a
+``ScriptProvider`` plugin).
+
+The switches are read once at start. On an aggregator they also apply to the
+entities of its peers: the request reaches the aggregator first, so a resource
+it does not serve is refused there and left out of the peer's entity details
+it forwards. A subscription or trigger a peer already holds on such a resource
+(created before the aggregator turned it off) is left out of the lists the
+aggregator forwards, and its routes, the event stream included, answer 404 like
+a watcher that does not exist; the aggregator asks the peer for the watcher's
+detail first to learn what it observes. A peer that has a resource off answers
+404 ``x-medkit-resource-not-supported`` for it, and a fan-out read (``GET
+/faults``) counts that as an answer, not as a failed peer.
+The ``/docs`` of a peer's entity lists what both gateways serve: the
+aggregator asks the peer for the entity's capabilities on every such request.
+When the peer does not answer (it is down, or refuses the aggregator's
+credentials), the aggregator's own list is used and a debug line is logged.
+
+Example - a gateway without operations, configurations and faults. Clients
+can still write through the resources that stay on (``PUT`` on data and
+``logs/configuration``, bulk-data uploads, lifecycle ``status`` actions):
+
+.. code-block:: yaml
+
+   ros2_medkit_gateway:
+     ros__parameters:
+       operations:
+         enabled: false
+       configurations:
+         enabled: false
+       faults:
+         enabled: false
 
 See Also
 --------
