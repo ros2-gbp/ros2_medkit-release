@@ -28,6 +28,11 @@ Key concepts:
 - **Lock breaking**: A client can forcefully replace an existing lock by setting
   ``break_lock: true`` (unless the entity is configured as non-breakable)
 - **Automatic expiry**: Locks expire after a TTL and are cleaned up periodically
+- **One entity, one lock**: A lock is held on the entity the route names, by its
+  type and id. An app and a component may share an id; each has its own lock,
+  its own configuration, and its own cyclic subscriptions, and a lock taken on
+  ``/components/x`` is not seen on ``/apps/x``. Once the app has left discovery,
+  its lock is listed and released through ``/components/x/locks``
 
 Locking is supported on **components** and **apps** only. Areas cannot be locked
 directly.
@@ -164,10 +169,14 @@ The two-phase access check works as follows:
 
 1. **Lock-required check** - If ``lock_required_scopes`` includes the target
    collection, the client must hold a valid (non-expired) lock on the entity.
-   If not, access is denied immediately.
+   If not, access is denied immediately. For ``bulk-data``, ``logs`` and
+   ``faults``, which entities of one id share, a lock on any of those entities
+   counts (see :ref:`locking-blocked-operations`).
 2. **Lock-conflict check** - If another client holds a lock covering the target
    collection, access is denied. This check walks up the parent chain
    (app -> component -> area) so a component lock also protects child apps.
+   For ``bulk-data``, ``logs`` and ``faults`` it also reads the locks on the
+   other entities of the id, also on one that has left discovery.
 
 Per-Entity Configuration
 ------------------------
@@ -215,6 +224,10 @@ Configuration is resolved with the following priority:
 2. Per-type default (``locking.defaults.components`` or ``locking.defaults.apps``)
 3. Global default (``locking.default_max_expiration``)
 
+All three are chosen by the type of the route: a manifest ``lock:`` section on
+component ``x`` configures that component, not a runtime app ``x``, which takes
+the ``locking.defaults.apps`` values.
+
 Lock Expiry
 -----------
 
@@ -252,14 +265,17 @@ entity resources.
 
 .. code-block:: cpp
 
-   // In a plugin provider method
-   auto result = context.check_lock(entity_id, client_id, "configurations");
+   // In a plugin provider method, naming the entity by its type and id
+   auto result = context.check_lock(SovdEntityType::APP, entity_id, client_id, "configurations");
    if (!result.allowed) {
      return tl::make_unexpected("Blocked by lock: " + result.denied_reason);
    }
 
 ``check_lock`` delegates to ``LockManager::check_access`` and performs the same
 two-phase check (lock-required + lock-conflict) used by the built-in handlers.
+The id-only forms (``check_lock(entity_id, ...)`` and the like) resolve a bare id
+only while one entity holds it and answer ``invalid-parameter`` otherwise; see
+:doc:`plugin-system`.
 If locking is disabled on the gateway, ``check_lock`` always returns
 ``allowed = true``.
 
@@ -267,7 +283,7 @@ If locking is disabled on the gateway, ``check_lock`` always returns
 
 .. code-block:: cpp
 
-   auto lock_result = context.acquire_lock(entity_id, client_id, {"configurations"}, 300);
+   auto lock_result = context.acquire_lock(SovdEntityType::APP, entity_id, client_id, {"configurations"}, 300);
    if (!lock_result) {
      // lock_result.error() contains LockError with code, message, status_code
      return tl::make_unexpected(lock_result.error().message);
