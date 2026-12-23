@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <string>
 #include <unistd.h>
 #include "ros2_medkit_linux_introspection/proc_reader.hpp"
 
@@ -206,4 +207,59 @@ TEST_F(SyntheticProcTest, TruncatedStatAfterComm) {
   auto result = read_process_info(42, tmpdir_.string());
   ASSERT_FALSE(result.has_value());
   EXPECT_NE(result.error().find("Truncated"), std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// ROS domain from /proc/{pid}/environ
+// ---------------------------------------------------------------------------
+
+TEST(EnvironParser, DomainAmongNulSeparatedEntries) {
+  using namespace std::string_literals;
+  // XROS_DOMAIN_ID only ends with the name and must not match.
+  EXPECT_EQ(ros_domain_id_from_environ("XROS_DOMAIN_ID=7\0PATH=/bin\0ROS_DOMAIN_ID=42\0HOME=/tmp\0"s), 42u);
+}
+
+TEST(EnvironParser, MissingVariableIsDomainZero) {
+  using namespace std::string_literals;
+  EXPECT_EQ(ros_domain_id_from_environ("PATH=/bin\0HOME=/tmp\0"s), 0u);
+}
+
+TEST_F(SyntheticProcTest, UnreadableEnvironIsAnError) {
+  fs::create_directories(tmpdir_ / "proc" / "42");
+  auto result = read_environ(42, tmpdir_.string());
+  ASSERT_FALSE(result.has_value());
+  EXPECT_NE(result.error().find("environ"), std::string::npos);
+}
+
+TEST_F(SyntheticProcTest, FindPidForNodePrefersProcessOfTheDomain) {
+  using namespace std::string_literals;
+  // An empty env writes no environ file: the environment cannot be read.
+  auto write_node = [this](const std::string & pid, const std::string & name, const std::string & env) {
+    auto dir = tmpdir_ / "proc" / pid;
+    fs::create_directories(dir);
+    auto cmdline = "/usr/bin/node\0--ros-args\0__node:="s + name + "\0__ns:=/demo\0"s;
+    std::ofstream(dir / "cmdline", std::ios::binary) << cmdline;
+    if (!env.empty()) {
+      std::ofstream(dir / "environ", std::ios::binary) << env;
+    }
+  };
+  // The two nodes are written in opposite orders, so one of them lists the unreadable
+  // process first whatever order the directory is read in.
+  write_node("100", "talker", "");
+  write_node("200", "talker", "ROS_DOMAIN_ID=7\0"s);
+  write_node("300", "listener", "ROS_DOMAIN_ID=7\0"s);
+  write_node("400", "listener", "");
+
+  auto talker = find_pid_for_node("talker", "/demo", tmpdir_.string(), 7);
+  ASSERT_TRUE(talker.has_value()) << talker.error();
+  EXPECT_EQ(talker.value(), 200);
+  auto listener = find_pid_for_node("listener", "/demo", tmpdir_.string(), 7);
+  ASSERT_TRUE(listener.has_value()) << listener.error();
+  EXPECT_EQ(listener.value(), 300);
+
+  // With no process of the domain, the unreadable one is matched on its name.
+  fs::remove_all(tmpdir_ / "proc" / "200");
+  auto unverified = find_pid_for_node("talker", "/demo", tmpdir_.string(), 7);
+  ASSERT_TRUE(unverified.has_value()) << unverified.error();
+  EXPECT_EQ(unverified.value(), 100);
 }
