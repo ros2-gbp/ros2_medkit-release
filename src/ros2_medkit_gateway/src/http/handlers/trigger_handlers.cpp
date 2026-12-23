@@ -35,6 +35,7 @@
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/data_provider.hpp"
 #include "ros2_medkit_gateway/core/trigger_host.hpp"
+#include "ros2_medkit_gateway/http/detail/sse_peer.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
 
 using json = nlohmann::json;
@@ -121,6 +122,19 @@ TriggerHandlers::post_trigger(const http::TypedRequest & req, dto::TriggerCreate
   }
   const std::string entity_id = *id_result;
 
+  // For a peer's entity validate_entity_for_route forwards the request, so the
+  // check further down is not reached there. This gateway does not serve the
+  // resource whatever the peer does, so refuse it before it is forwarded. A local entity keeps the order below (404 for
+  // an unknown entity first).
+  if (ctx_.get_entity_info(entity_id, extract_entity_type_from_path(req.path())).is_remote) {
+    if (auto early = parse_resource_uri(body.resource);
+        early && !early->collection.empty() && !ctx_.resource_switches().on(early->collection)) {
+      return tl::unexpected(make_error(501, ERR_NOT_IMPLEMENTED,
+                                       "Resource '" + early->collection + "' is not supported on this gateway",
+                                       json{{"parameter", "resource"}, {"collection", early->collection}}));
+    }
+  }
+
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {
     return tl::unexpected(flatten_validator_error(entity_result.error()));
@@ -171,6 +185,15 @@ TriggerHandlers::post_trigger(const http::TypedRequest & req, dto::TriggerCreate
                    json{{"parameter", "resource"}, {"collection", parsed->collection}}));
   }
 
+  // A trigger reads its resource on its own path, not through the routes, so a
+  // resource this gateway does not serve is refused here too: 501, since the
+  // request is valid and only this gateway cannot watch it.
+  if (!ctx_.resource_switches().on(parsed->collection)) {
+    return tl::unexpected(make_error(501, ERR_NOT_IMPLEMENTED,
+                                     "Resource '" + parsed->collection + "' is not supported on this gateway",
+                                     json{{"parameter", "resource"}, {"collection", parsed->collection}}));
+  }
+
   // Validate path (JSON Pointer).
   std::string path = body.path.value_or(std::string{});
   if (!path.empty()) {
@@ -214,7 +237,9 @@ TriggerHandlers::post_trigger(const http::TypedRequest & req, dto::TriggerCreate
   // "/temperature" binds to "/sensor/temperature".
   std::string resolved_topic_name;
   if (parsed->collection == "data" && !parsed->resource_path.empty()) {
-    resolved_topic_name = resolve_trigger_topic(ctx_.services().entity_cache(), entity_id, parsed->resource_path);
+    // By the route's type and id: ids are unique per type only.
+    resolved_topic_name =
+        resolve_trigger_topic(ctx_.services().entity_cache(), entity_id, entity_type, parsed->resource_path);
     if (resolved_topic_name.empty() && entity_result->is_plugin) {
       // Plugin data points are enumerable right now, so a name the plugin does
       // not have can be rejected outright with a suggestion - parking it would
@@ -228,21 +253,12 @@ TriggerHandlers::post_trigger(const http::TypedRequest & req, dto::TriggerCreate
       // (the retry budget is sized against it in gateway_node), and a
       // genuinely topic-less point surfaces through the retry-expiry warning.
       auto * pmgr = ctx_.services().plugin_manager();
+      // Provider first, vendor route as the fallback - the shared resolution
+      // the fault-trigger engine's own enumeration uses, so "exists" here and
+      // "the fetcher could read it" there cannot drift apart.
       std::optional<nlohmann::json> content;
       if (pmgr != nullptr) {
-        if (auto * data_prov = pmgr->get_data_provider_for_entity(entity_id)) {
-          try {
-            if (auto result = data_prov->list_data(entity_id)) {
-              content = result->content;
-            }
-          } catch (...) {
-            // Enumeration is advisory here - a throwing provider must not
-            // break trigger creation, it just skips the strict check.
-          }
-        }
-        if (!content) {
-          content = pmgr->fetch_entity_data_via_route(entity_id);
-        }
+        content = pmgr->fetch_entity_data_content(entity_result->sovd_type(), entity_id);
       }
       // Same liveness guard as the fault-trigger enumeration in gateway_node:
       // a bridge with a dead PLC link answers 200 with connected=false and an
@@ -343,7 +359,7 @@ http::Result<dto::Collection<dto::Trigger>> TriggerHandlers::get_triggers(const 
     return tl::unexpected(flatten_validator_error(entity_result.error()));
   }
 
-  auto triggers = trigger_mgr_.list(entity_id);
+  auto triggers = trigger_mgr_.list(extract_entity_type(req.path()), entity_id);
   dto::Collection<dto::Trigger> response;
   for (const auto & trig : triggers) {
     response.items.push_back(trigger_info_to_dto(trig, build_event_source(trig)));
@@ -374,7 +390,7 @@ http::Result<dto::Trigger> TriggerHandlers::get_trigger(const http::TypedRequest
   const std::string trigger_id = *trigger_id_result;
 
   auto trig = trigger_mgr_.get(trigger_id);
-  if (!trig || trig->entity_id != entity_id) {
+  if (!trig || !on_route(*trig, req, entity_id)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Trigger not found", json{{"trigger_id", trigger_id}}));
   }
@@ -412,7 +428,7 @@ http::Result<dto::Trigger> TriggerHandlers::put_trigger(const http::TypedRequest
 
   // Verify trigger exists and belongs to this entity before updating.
   auto existing = trigger_mgr_.get(trigger_id);
-  if (!existing || existing->entity_id != entity_id) {
+  if (!existing || !on_route(*existing, req, entity_id)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Trigger not found", json{{"trigger_id", trigger_id}}));
   }
@@ -453,7 +469,7 @@ http::Result<http::NoContent> TriggerHandlers::del_trigger(const http::TypedRequ
 
   // Verify trigger exists and belongs to this entity before deleting.
   auto existing = trigger_mgr_.get(trigger_id);
-  if (!existing || existing->entity_id != entity_id) {
+  if (!existing || !on_route(*existing, req, entity_id)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Trigger not found", json{{"trigger_id", trigger_id}}));
   }
@@ -493,7 +509,7 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Trigger not found", json{{"trigger_id", trigger_id}}));
   }
 
-  if (trig->entity_id != entity_id) {
+  if (!on_route(*trig, req, entity_id)) {
     return tl::unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Trigger not found", json{{"trigger_id", trigger_id}}));
   }
@@ -513,11 +529,39 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
   auto & mgr = trigger_mgr_;
   auto tracker = client_tracker_;
 
+  // Ids are the trigger's stream ids, given when an event fires, so a
+  // reconnect can resume. Every stream reads the trigger's event log at its
+  // own cursor (TriggerManager::read_stream_events): it gets every event and
+  // takes none from another stream. A Last-Event-ID of this trigger in this
+  // run replays the events after it; if the log dropped some of them, the
+  // first read sends a lost frame with their count before the rest. Any
+  // other id (one from an earlier run) gets a lost frame first and the stream
+  // starts at the newest event. A client that sends none starts after the
+  // newest event any stream sent, so events that fired while no stream was
+  // open reach it (with a lost frame if the log dropped some), and gets an
+  // id-only block (no event fires in an EventSource), so a quiet trigger
+  // still leaves it a cursor to reconnect with.
+  std::string opening_frame;
+  uint64_t cursor = 0;
+  const auto header = req.header("Last-Event-ID");
+  if (auto start = mgr.open_stream(trigger_id, header)) {
+    cursor = start->cursor;
+    if (!header) {
+      opening_frame = "id: " + std::to_string(cursor) + "\n\n";
+    } else if (start->unknown_id) {
+      opening_frame = "data: " +
+                      TriggerManager::events_lost_frame(
+                          "Events may have been lost: Last-Event-ID '" + *header +
+                          "' is not an event of this trigger in this gateway run (the gateway restarted, or the "
+                          "trigger was created again). Re-read the resource for its current value.")
+                          .dump() +
+                      "\n\n";
+    }
+  }
+
   // The SseStream's next_event closure is invoked once per cpp-httplib chunked
-  // content tick. We keep the loop semantics of the legacy implementation:
-  // wait for an event up to the keepalive timeout, then either write a
-  // keepalive frame or drain every pending event (multishot triggers can
-  // accumulate multiple events between wakeups).
+  // content tick: wait for an event after the cursor up to the keepalive
+  // timeout, then either write a keepalive frame or every event after it.
   //
   // The tracker_guard releases the SSE client slot on closure destruction -
   // the framework holds the SseStream via a shared_ptr, so the guard's deleter
@@ -528,14 +572,40 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
   });
 
   http::SseStream stream;
-  stream.next_event = [&mgr, tid = trigger_id, tracker_guard,
-                       sse_event_counter = static_cast<std::uint64_t>(0)](httplib::DataSink & sink) mutable -> bool {
+  stream.next_event = [&mgr, tid = trigger_id, tracker_guard, opening_frame = std::move(opening_frame), cursor,
+                       tls_fd = req.tls_socket_fd()](httplib::DataSink & sink) mutable -> bool {
     if (!mgr.is_active(tid)) {
       return false;
     }
 
-    // Wait for event or timeout (15 seconds for keepalive).
-    bool woken = mgr.wait_for_event(tid, std::chrono::milliseconds(15000));
+    if (!opening_frame.empty()) {
+      if (!sink.write(opening_frame.data(), opening_frame.size())) {
+        return false;
+      }
+      opening_frame.clear();
+    }
+
+    // Wait for an event up to the keepalive, and check the socket every
+    // 250 ms meanwhile: a client that closed frees its SSE slot now, not at
+    // the next write. The checks keep the keepalive deadline.
+    constexpr auto kKeepalive = std::chrono::milliseconds(15000);
+    constexpr auto kDisconnectCheck = std::chrono::milliseconds(250);
+    const auto keepalive_deadline = std::chrono::steady_clock::now() + kKeepalive;
+    bool woken = false;
+    while (true) {
+      const auto left =
+          std::chrono::duration_cast<std::chrono::milliseconds>(keepalive_deadline - std::chrono::steady_clock::now());
+      if (left.count() <= 0) {
+        break;
+      }
+      woken = mgr.wait_for_stream_event(tid, cursor, std::min(left, kDisconnectCheck));
+      if (woken) {
+        break;
+      }
+      if (http::detail::tls_peer_closed(tls_fd) || !sink.is_writable()) {
+        return false;
+      }
+    }
 
     if (!mgr.is_active(tid)) {
       return false;
@@ -548,14 +618,34 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
       return sink.write(":keepalive\n\n", 12);
     }
 
-    // Drain all pending events per wakeup (C2 fix: bounded queue can
-    // accumulate multiple events between wakeups for multishot triggers).
-    while (auto event = mgr.consume_pending_event(tid)) {
-      ++sse_event_counter;
-      std::string frame = "id: " + std::to_string(sse_event_counter) + "\n" + "data: " + event->dump() + "\n\n";
+    auto read = mgr.read_stream_events(tid, cursor);
+    if (!read) {
+      return false;
+    }
+    // Events the log dropped before this stream read them. No id: a lost
+    // frame does not move the client's cursor.
+    if (read->lost > 0) {
+      const std::string frame =
+          "data: " +
+          TriggerManager::events_lost_frame(std::to_string(read->lost) + " event(s) lost: more fired than the " +
+                                            std::to_string(TriggerManager::kMaxPendingEventsPerTrigger) +
+                                            " the trigger's log holds before the client read them.")
+              .dump() +
+          "\n\n";
+      if (!sink.write(frame.data(), frame.size())) {
+        return false;
+      }
+    }
+    for (const auto & event : read->events) {
+      std::string frame = "id: " + std::to_string(event.id) + "\n" + "data: " + event.frame.dump() + "\n\n";
       if (!sink.write(frame.c_str(), frame.size())) {
         return false;
       }
+      // Per event: a write that fails later in the batch must not leave the
+      // events already sent unmarked, or the next stream without
+      // Last-Event-ID gets them again.
+      cursor = event.id;
+      mgr.mark_delivered(tid, cursor);
     }
     return true;
   };
@@ -566,6 +656,11 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
 std::string TriggerHandlers::build_event_source(const TriggerInfo & info) {
   return std::string(API_BASE_PATH) + "/" + info.entity_type + "/" + info.entity_id + "/triggers/" + info.id +
          "/events";
+}
+
+bool TriggerHandlers::on_route(const TriggerInfo & trig, const http::TypedRequest & req,
+                               const std::string & entity_id) {
+  return trig.entity_id == entity_id && trig.entity_type == extract_entity_type(req.path());
 }
 
 std::string TriggerHandlers::extract_entity_type(const std::string & path) {
