@@ -1,201 +1,216 @@
-<!-- The logo, header and diagram live in the selfpatch/.github repository (profile/design/ros2_medkit.html), so this repository carries no image binaries. Change them there, and keep each image's alt text here in step with its words. -->
+# ros2_medkit_log_bridge
 
-<a href="https://selfpatch.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/logo-dark.png"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/logo-light.png" alt="selfpatch.ai" height="30"></picture></a>
+Drop-in bridge that promotes ROS 2 `/rosout` log entries to structured medkit
+faults, attributing each fault to the node that logged it. No changes to the
+user's nodes are required.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/header-dark.png"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/header-light.png" alt="ros2_medkit: see what broke on any ROS 2 robot, from one REST API." width="100%"></picture>
+It is a compatibility adapter, the same category as
+`ros2_medkit_diagnostic_bridge`. Native `ros2_medkit_fault_reporter`
+instrumentation stays the canonical path for code you control; this bridge is
+the fallback for nodes that only log.
 
-[![CI](https://github.com/selfpatch/ros2_medkit/actions/workflows/ci.yml/badge.svg)](https://github.com/selfpatch/ros2_medkit/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/selfpatch/ros2_medkit/branch/main/graph/badge.svg)](https://codecov.io/gh/selfpatch/ros2_medkit)
-[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://selfpatch.github.io/ros2_medkit/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![ROS 2 Jazzy | Humble | Lyrical](https://img.shields.io/badge/ROS%202-Jazzy%20%7C%20Humble%20%7C%20Lyrical-blue)](https://docs.ros.org/en/jazzy/)
-[![Discord](https://img.shields.io/badge/Discord-Join%20Us-7289DA?logo=discord&logoColor=white)](https://discord.gg/6CXPMApAyq)
+## What it does
 
-ros2_medkit gives your ROS 2 robot a diagnostics REST API. It finds every node, topic, service and
-action by itself, and turns failures - error logs, failed actions, `/diagnostics` - into clear
-faults: what broke, where, how bad, with a snapshot and a rosbag of the moment it happened.
-No changes to your code.
+Subscribes to `/rosout` (`rcl_interfaces/msg/Log`) and forwards entries at or
+above a severity floor to the FaultManager:
 
-<a name="run-it-in-5-minutes"></a>
+| Log level | medkit severity |
+|-----------|-----------------|
+| DEBUG (10) / INFO (20) | dropped |
+| WARN (30) | `SEVERITY_WARN` |
+| ERROR (40) | `SEVERITY_ERROR` |
+| FATAL (50) | `SEVERITY_CRITICAL` |
 
-## Quick start
+- `source_id` of each fault is the originating node's fully-qualified name,
+  found in the ROS graph (see [Namespaced nodes](#namespaced-nodes)). When no
+  node in the graph matches, it is derived from `Log.name` by taking the first
+  dotted segment (a `Log.name` may carry a sub-logger suffix, e.g.
+  `controller_manager.resource_manager`, and node names cannot contain `.`) and
+  prefixing `/`, giving e.g. `/controller_manager`. The gateway discovers entities by node FQN, so this is
+  the form that lets a fault (and its snapshots / rosbag) associate with the
+  entity in the SOVD tree. Each node gets its own per-node `FaultReporter` and
+  therefore its own client-side debounce.
+- `fault_code` is auto-generated as `<PREFIX>_<NODE>_<WORDS>_<HASH>`, for
+  example `LOG_ROBOT3_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_e9897eb8`. `<HASH>` is a fixed
+  FNV-1a 32-bit digest (8 lowercase hex) of a normalized message template
+  (numbers and punctuation, slashes included, become separators; isolated single
+  ASCII letters dropped; the letters of path words and hex values are kept) so the
+  same logical message maps to the same code across occurrences. Every character
+  outside ASCII is kept as part of a word: letters (Japanese, Arabic, accented
+  Latin...), so messages in any language get their own codes, and symbols too
+  (`°`, `µ`, `±`, `→`): `Motor temperature 85°C exceeds limit` has the template
+  `motor temperature °c exceeds limit`. Only ASCII letters are lowercased. `<NODE>` is the
+  upper-snake of `source_id`. `<WORDS>` are the leading words of the message,
+  normalized the same way, in upper case, so a reader sees what went wrong
+  without opening the fault. They are whole words only, and only words made of
+  ASCII letters: a word with any other character is skipped, so a message in
+  another script has no `<WORDS>` and keeps `<PREFIX>_<NODE>_<HASH>`. One
+  difference from the template: an apostrophe (`'` or `’`) with at least two
+  letters before it and a letter after it joins them, so `Can't accept new action goals` gives `CANT_ACCEPT_...`. The
+  template splits it into `can t` and drops the lone `t`, which would read
+  `CAN_ACCEPT`, the opposite. A lone letter before it is not joined: `Host A's
+  link is down` and `Host B's link is down` keep one code. So occurrences of one
+  message keep one code, as before, and the only messages that shared a code and
+  no longer do differ in a contraction ending in one letter (`can't` and `can`).
+  The 8-hex hash is never truncated. Within
+  the 64-char cap the node part comes first (trimmed only when it alone does not
+  fit), and the words fill what is left, stopping before the first word that
+  does not fit; a long node name therefore gets fewer words or none.
+  With words in the code, a fault manager pattern with `*` on both sides can
+  match a log fault by its message: `*_COMM_*` matches
+  `LOG_SERIAL_DRIVER_LOST_COMM_WITH_MOTOR_CONTROLLER_<HASH>`, so a hierarchical
+  rule with `mute_symptoms` mutes it. `readable_codes: false` drops `<WORDS>` and
+  gives the code of earlier releases for a message of ASCII characters. For a
+  namespaced node it also needs `resolve_namespaced_nodes: false`. A message with a
+  non-ASCII character gets a new code either way.
 
-1. Get [Docker](https://docs.docker.com/get-started/get-docker/), if you don't have it yet.
+### Namespaced nodes
 
-2. While your robot is running, start ros2_medkit on its computer:
+`Log.name` encodes a node's namespace with the same `.` separator as a
+sub-logger suffix, so the two are indistinguishable from the string alone. The
+first dotted segment is right for a non-namespaced node with a sub-logger but
+collapses a namespaced node (`robot1.planner_server` -> `/robot1`) to its
+namespace: the fault lands on `/robot1`, the node's entity does not show it,
+and same-named nodes in different namespaces share one code.
 
-   ```bash
-   docker run --rm --network host --ipc host \
-     -e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" \
-     -e RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}" \
-     ghcr.io/selfpatch/ros2_medkit-jazzy:latest \
-     ros2 launch ros2_medkit_gateway bringup.launch.py
-   ```
+So by default (`resolve_namespaced_nodes: true`) the bridge finds the node in
+the ROS graph. It takes the longest dotted prefix of `Log.name` that is a node
+in the graph: `robot1.planner_server.costmap` -> `/robot1/planner_server` when
+that node is running. When no node matches (it has not been discovered yet, or
+it already left the graph), the first-segment rule above applies. The node list
+is reloaded after every graph change, and on a miss, at most once per second.
+Logger names without a `.` are never looked up.
 
-   On Humble or Lyrical, change `jazzy` to `humble` or `lyrical`.
+Only namespaced nodes get a different `source_id` and fault codes than with the
+first-segment rule; faults already stored under the namespace keep their old
+code. Set `resolve_namespaced_nodes: false` for the old rule and codes.
 
-3. See what it found:
+## Forwarding, the LocalFilter, and confirmation
 
-   ```bash
-   curl localhost:8080/api/v1/apps     # every node on your robot
-   curl localhost:8080/api/v1/faults   # everything that has failed
-   ```
+Two independent debounces sit between a log line and a confirmed fault:
 
-   Or browse the whole API at [localhost:8080/api/v1/docs](http://localhost:8080/api/v1/docs).
+1. Per-node `FaultReporter` `LocalFilter` (client-side). WARN is held until
+   `default_threshold` (3) occurrences within `default_window_sec` (10s).
+   ERROR/FATAL have severity `>= bypass_severity` (2) and bypass the filter,
+   forwarding immediately.
+2. Bridge `report_cooldown_sec` cooldown, applied only to `ERROR`/`FATAL` (the
+   levels that bypass the LocalFilter). It forwards the first occurrence of a
+   `(fault_code, severity)` immediately and suppresses that same pair for
+   `report_cooldown_sec` (default 5s, `0.0` disables), bounding a flood. `WARN`
+   is never cooled here (that would starve its LocalFilter threshold counting),
+   and keying on severity means a `WARN` never suppresses a same-message `ERROR`
+   escalation.
 
-> [!TIP]
-> That's it. ros2_medkit is now watching your robot, and every new failure shows up as a fault.
+Whether a forwarded fault then shows as `PREFAILED` (suspected) or `CONFIRMED`
+is a separate, gateway-side decision driven by the FaultManager's
+`confirmation_threshold` - not by this bridge and not by the client-side
+LocalFilter. For visible-but-quiet WARNs, launch the FaultManager with a low
+`confirmation_threshold` (or an entity threshold for `LOG_*` codes).
 
-**See it in the browser.** Connect the robot to the [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit)
-to see its faults, replay the rosbag around each one and find the cause, without SSH or a VPN.
+## Healing a fault whose line stopped (`heal_after_sec`, `heal_codes`)
 
-**No robot at hand?** The sensor demo runs on any laptop and lets you break things on purpose
-(it needs `curl` and `jq`):
+A log line has no "back to normal" message, so by default a log fault never
+receives a PASSED event and stays `CONFIRMED` until someone clears it, also
+after the problem is gone. With `heal_after_sec` above `0`, the bridge reports
+one PASSED for a fault code listed in `heal_codes` once its line has not been
+logged for that many seconds:
+
+- Only codes in `heal_codes` heal: exact codes, or patterns where `*` stands
+  for any run of characters (`LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_*`).
+  With `readable_codes` on, a code holds the words of its line, so a pattern
+  for one line keeps the node's other lines out; a node pattern such as
+  `LOG_LIDAR_DRIVER_*` heals every line of that node, also a one-off ERROR.
+  List only lines that
+  repeat while their problem lasts. A line that goes quiet is not always a
+  problem that is gone: an ERROR logged once (`Lost connection to lidar`, any
+  `RCLCPP_ERROR_ONCE`) stops while the lidar is still gone, and a node that
+  crashes stops logging altogether. Empty (default) heals nothing, also with
+  `heal_after_sec` set.
+
+- Every occurrence counts as "still there", also one the bridge cooldown or the
+  reporter's LocalFilter holds back. Pick a window longer than the longest gap
+  between two repeats of a problem that is still present (Nav2 repeats
+  `Failed to make progress` every 10 s, so 30 s, not 5 s), else the fault heals
+  between repeats and flaps.
+- Each heal sends exactly one PASSED, past the reporter's LocalFilter
+  (`FaultReporter::report_passed_unfiltered`), and clears the filter's counts
+  for the code.
+- The code's cooldown entry is dropped when it heals, so an ERROR or FATAL line
+  that comes back is forwarded at once and confirms the fault again. A WARN
+  line that comes back goes through the LocalFilter again and is held until
+  `default_threshold` of them come within the window.
+- While the reporter does not see the FaultManager service (it is starting or
+  restarting), or drops the PASSED because `max_pending` of its reports already
+  wait, the code is kept and its PASSED is sent at a later check.
+- A heal check never evicts a reporter: when the node's reporter was evicted
+  (`max_tracked_nodes`), a new one is added at the least-recently-used end and
+  the map stays over the cap until the next node that logs is added.
+- The bridge tracks a listed code from its first occurrence until its PASSED is
+  sent, so the state holds only listed codes seen within the last
+  `heal_after_sec` (plus at most one check period), and codes waiting for the
+  FaultManager service or for room in the reporter's queue.
+- Whether PASSED heals the fault is the FaultManager's decision: it needs
+  `healing_enabled: true`, `confirmation_threshold: -1` and
+  `healing_threshold: 0`, as in the bringup preset. A repeating line can send
+  several FAILED (an ERROR once per cooldown, a WARN on every occurrence past
+  the threshold), and each moves the counter down to `confirmation_threshold`:
+  with `-3` it sits at `-3` and one PASSED brings it only to `-2`, so the fault
+  never heals. With the FaultManager defaults (`healing_enabled: false`,
+  `confirmation_threshold: -1`) the status stays `CONFIRMED`, but one PASSED
+  still changes the fault: its counter goes from `-1` to `0`, `last_passed` is
+  set, and the FaultManager publishes an `UPDATED` event (sent on the gateway's
+  SSE stream).
+- The quiet time is measured on the node clock (`use_sim_time` is honoured),
+  as the cooldown is. A wall timer checks every half window, at least once a
+  second and at most ten times a second.
+
+`0` (default) keeps the old behaviour: no PASSED is ever sent.
+
+## Hard limitations (by construction)
+
+- Only sees logs that reach `/rosout` via rclcpp from a still-alive node.
+  Console-only loggers (e.g. some Micro XRCE-DDS / non-rclcpp loggers) are
+  invisible.
+- A node that crashes hard may not flush its final log to `/rosout`, so the
+  terminating ERROR can be missed. Process-death detection belongs to a
+  separate liveliness bridge, not here.
+- The codes waiting to heal live in the bridge's memory only. If the bridge
+  restarts, a fault whose line stopped before the restart gets no PASSED and
+  stays `CONFIRMED` until it is cleared, or its line comes back and goes quiet
+  again.
+
+## Run it
 
 ```bash
-git clone https://github.com/selfpatch/selfpatch_demos.git
-cd selfpatch_demos/demos/sensor_diagnostics
-./run-demo.sh     # start the demo robot
-./inject-nan.sh   # break a sensor, then watch the fault appear
+# next to an existing stack + the medkit gateway/fault_manager
+ros2 launch ros2_medkit_log_bridge log_bridge.launch.py
 ```
 
-<details>
-<summary>What a fault looks like</summary>
+## Configuration (`config/log_bridge.yaml`)
 
-<br>
+| Param | Default | Meaning |
+|-------|---------|---------|
+| `rosout_topic` | `/rosout` | log topic to subscribe |
+| `severity_floor` | `30` (WARN) | minimum level promoted; raise to `40` on chatty / constrained targets. Clamped to `[0, 50]` at load (a value out of range is corrected with a warning) |
+| `code_prefix` | `LOG` | prefix for generated fault codes; normalized to `[A-Z0-9_]` at load |
+| `readable_codes` | `true` | put the leading words of the message in the fault code (`LOG_<NODE>_<WORDS>_<HASH>`); `false` gives the `LOG_<NODE>_<HASH>` code of earlier releases for a message of ASCII characters (a namespaced node also needs `resolve_namespaced_nodes: false`) |
+| `exclude_nodes` | `[]` | node-FQN substrings to skip |
+| `include_only_nodes` | `[]` | if set, only promote nodes whose FQN matches |
+| `max_tracked_nodes` | `512` | cap on per-node reporters; least-recently-used nodes evicted past this |
+| `report_cooldown_sec` | `5.0` | per-fault_code forward debounce; `0.0` disables; finite, `0` to `1e9`, else `5.0` with a warning |
+| `heal_after_sec` | `0.0` | report PASSED for a fault code once its line has not been logged for this long, so a log fault can heal; `0.0` (off) never sends PASSED; finite, `0` to `1e9`, else off with a warning; needs `heal_codes`; see [Healing](#healing-a-fault-whose-line-stopped-heal_after_sec-heal_codes) |
+| `heal_codes` | `[]` | fault codes, or `*` patterns, that may heal; list only lines that repeat while their problem lasts; empty heals nothing |
+| `resolve_namespaced_nodes` | `true` | find the logging node in the ROS graph so a namespaced node is reported as itself, not as its namespace; `false` keeps the first-segment rule; see [Namespaced nodes](#namespaced-nodes) |
+| `exclude_medkit_stack` | `true` | skip medkit's own infrastructure nodes (`fault_manager`, gateway, the other bridges) so their logs do not feed back as faults; set `false` to debug medkit's own logs |
 
-After a Nav2 goal is aborted:
+`exclude_nodes` / `include_only_nodes` match as **unanchored substrings**
+against the node FQN: `planner` matches `/planner_server` and
+`/robot1/planner_server`. Use a longer, more specific substring (e.g.
+`/planner_server`) to avoid accidental matches.
 
-```jsonc
-// GET /api/v1/faults
-{
-  "items": [
-    { "fault_code": "ACTION_NAVIGATE_TO_POSE_ABORTED",
-      "severity_label": "ERROR", "status": "CONFIRMED",
-      "reporting_sources": ["/bt_navigator"] }
-  ],
-  "x-medkit": { "count": 1 }
-}
-```
-
-Each fault also keeps a snapshot of the moment it happened and a rosbag of the seconds around it:
-
-```bash
-curl localhost:8080/api/v1/apps/bt_navigator/faults/ACTION_NAVIGATE_TO_POSE_ABORTED
-curl -O -J localhost:8080/api/v1/apps/bt_navigator/bulk-data/rosbags/ACTION_NAVIGATE_TO_POSE_ABORTED
-```
-
-</details>
-
-<details>
-<summary>Watch faults live</summary>
-
-<br>
-
-```bash
-curl -N localhost:8080/api/v1/faults/stream
-```
-
-</details>
-
-<details>
-<summary>Install without Docker</summary>
-
-<br>
-
-ros2_medkit is on its way into the official ROS packages. Once it reaches your distro:
-
-```bash
-sudo apt install ros-jazzy-ros2-medkit-gateway   # or ros-humble- / ros-lyrical-
-ros2 launch ros2_medkit_gateway bringup.launch.py
-```
-
-To build from source or use Pixi, follow the
-[installation guide](https://selfpatch.github.io/ros2_medkit/installation.html).
-
-</details>
-
-<details>
-<summary>Troubleshooting</summary>
-
-<br>
-
-- Robot missing? Run ros2_medkit on the robot's computer, or one on the same network, from a
-  terminal where your ROS 2 setup works.
-- Opening it from another computer? Add `server_host:=0.0.0.0 allow_unauthenticated_remote:=true`
-  to the end of the command in step 2, on a network you trust, and use the robot's IP address
-  instead of `localhost`. Without authentication the gateway refuses to bind anything but a
-  loopback address unless you pass `allow_unauthenticated_remote:=true`; to require a login
-  instead, set `MEDKIT_JWT_SECRET` and `MEDKIT_CLIENTS`.
-- Running it in a container without `--network host`? `bringup.launch.py` binds the REST API to
-  `127.0.0.1`, which is then the container's own loopback, and the published port answers with
-  `Connection reset by peer` or an empty reply. Add `server_host:=0.0.0.0 allow_unauthenticated_remote:=true` and publish the port as
-  `-p 127.0.0.1:8080:8080`, which keeps the API, unauthenticated by default, off the LAN.
-- No faults from `/diagnostics`? Add `enable_diagnostic_bridge:=true` to the end of the command
-  in step 2.
-- Still stuck? See [troubleshooting](https://selfpatch.github.io/ros2_medkit/troubleshooting.html)
-  or ask on [Discord](https://discord.gg/6CXPMApAyq).
-
-</details>
-
-## How it works
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/how-it-works-dark.png"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/how-it-works-light.png" alt="How it works. Your robot: error logs, failed actions, /diagnostics, and your own nodes through FaultReporter. ros2_medkit listens to logs, actions and diagnostics, records each fault with its history, a snapshot and a rosbag, and serves it all on one REST API, with every node it found. You read it from a browser, curl, the web UI or an AI assistant." width="100%"></picture>
-
-ros2_medkit listens to what your robot already publishes, so it works without code changes. For
-more control, report faults from your own nodes with the
-[`FaultReporter`](src/ros2_medkit_fault_reporter) client, see the
-[integration tutorial](https://selfpatch.github.io/ros2_medkit/tutorials/integration.html).
-The API follows SOVD (ISO 17978), the diagnostics standard from the automotive world.
-
-## Features
-
-- Finds every node, topic, service and action, with no config
-- Turns error logs, failed actions and `/diagnostics` into faults
-- Confirms each fault, keeps its history and clears it once it's fixed
-- Saves a snapshot and a rosbag of the moment each fault happened
-- Reads any topic as JSON, calls services and actions, and reads and sets parameters
-- Streams faults as they happen
-- Software updates through a plugin, and sign-in with per-user permissions
-- Rosbags open in whatever tool you already use to browse robot data
-
-<a name="vs-standard-ros-2-diagnostics"></a>
-
-## Compared with standard ROS 2 diagnostics
-
-ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnostic_updater` code.
-
-| | Standard ROS 2 diagnostics | ros2_medkit |
-|---|---|---|
-| Where you see it | A desktop app next to the robot | A REST API, from anywhere |
-| Code changes | Each node reports its own health | None needed |
-| What you get | OK, WARN, ERROR or STALE, right now | A fault that is confirmed, tracked and cleared once fixed |
-| When it breaks | Nothing is saved | A snapshot and a rosbag |
-| History | None | Saved, so you can look back |
-| Covers | ROS only | ROS today, PLCs and vehicle controllers through the same API |
-| AI assistants | No | Yes, through MCP |
-
-## Ecosystem
-
-- [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit) - your robots' faults, recordings and root cause in the browser
-- [ros2_medkit_mcp](https://github.com/selfpatch/ros2_medkit_mcp) - let an AI assistant look into your robot
-- [ros2_medkit_clients](https://github.com/selfpatch/ros2_medkit_clients) - Python and TypeScript clients
-- [selfpatch_demos](https://github.com/selfpatch/selfpatch_demos) - ready-made demo robots, from a mobile robot to an arm
-
-## Documentation
-
-- [Documentation](https://selfpatch.github.io/ros2_medkit/) and the [step-by-step tutorial](https://selfpatch.github.io/ros2_medkit/getting_started.html)
-- [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html), and the live OpenAPI docs at `localhost:8080/api/v1/docs`
-- [Examples](examples/README.md) - complete setups that run as they are: a Husarion Panther or Lynx in Gazebo, and a simulated SO-101 arm with a LeRobot policy
-
-## Contributing
-
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), pick a
-[good first issue](https://github.com/selfpatch/ros2_medkit/labels/good%20first%20issue), or ask on
-[Discord](https://discord.gg/6CXPMApAyq) and in [Discussions](https://github.com/selfpatch/ros2_medkit/discussions).
-Report security issues privately, see [SECURITY.md](SECURITY.md).
-
-## License
-
-Apache License 2.0, see [LICENSE](LICENSE). ros2_medkit is built and maintained by
-[selfpatch.ai](https://selfpatch.ai).
+`exclude_medkit_stack` likewise matches **unanchored substrings** (on the raw
+logger name, so a namespaced `robot1.fault_manager` is still caught). A user
+node whose name contains one of these tokens - e.g. `fault_manager` or
+`diagnostic_bridge` - is therefore also skipped; set `exclude_medkit_stack:
+false` (and use `exclude_nodes` for the real medkit nodes) if that collides
+with your naming.
