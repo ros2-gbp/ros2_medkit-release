@@ -273,6 +273,121 @@ nodes:
   EXPECT_FALSE(sent.back()) << "the last value was healthy, so the last edge must be a clear";
 }
 
+TEST(DetectionOrderTest, AGatedPointAndItsGateInOnePublishResponseAreEvaluatedTogether) {
+  // The gated point is listed before its gate, and both change in one publish
+  // response with the gated point first. Evaluated one by one, the state would
+  // be judged against the gate value of the response before.
+  const auto path = std::filesystem::temp_directory_path() / "test_opcua_poller_gate_one_pass.yaml";
+  std::ofstream(path) << R"(
+area_id: test
+component_id: test
+nodes:
+  - node_id: "ns=1;s=State"
+    entity_id: machine
+    data_name: state
+    data_type: int
+    fault_enum:
+      ok_value: 6
+      codes:
+        - code: 9
+          fault_code: MACHINE_ABORTED
+    inhibit_when:
+      node_id: "ns=1;s=Mode"
+      values: [2]
+  - node_id: "ns=1;s=Mode"
+    entity_id: machine
+    data_name: mode
+    data_type: int
+)";
+  NodeMap node_map;
+  const bool loaded = node_map.load(path.string());
+  std::remove(path.string().c_str());
+  ASSERT_TRUE(loaded);
+
+  OpcuaClient client;  // never connected: values are delivered by hand
+  OpcuaPoller poller(client, node_map);
+  std::vector<bool> sent;
+  poller.set_alarm_callback([&sent](const std::string &, const ros2_medkit::fault_detection::FaultSignal & s) {
+    sent.push_back(s.active);
+  });
+  poller.publish_response_for_test({{"ns=1;s=State", OpcuaValue{int32_t{6}}}, {"ns=1;s=Mode", OpcuaValue{int32_t{1}}}});
+  EXPECT_TRUE(sent.empty());
+
+  // Maintenance mode and the abort in one scan.
+  poller.publish_response_for_test({{"ns=1;s=State", OpcuaValue{int32_t{9}}}, {"ns=1;s=Mode", OpcuaValue{int32_t{2}}}});
+  EXPECT_TRUE(sent.empty()) << "raised against the mode of the response before";
+
+  // Back to production while still aborted: now it is a fault.
+  poller.publish_response_for_test({{"ns=1;s=Mode", OpcuaValue{int32_t{1}}}});
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_TRUE(sent[0]);
+}
+
+TEST(BrowseResolveStateTest, AnEntryNotResolvedOnTheLiveSessionIsNotReadAndItsFaultRests) {
+  const auto path = std::filesystem::temp_directory_path() / "test_opcua_poller_resolve_state.yaml";
+  std::ofstream(path) << R"(
+area_id: test
+component_id: test
+nodes:
+  - browse_path: "2:Stop"
+    entity_id: robot
+    data_name: stop
+    data_type: bool
+    alarm: {fault_code: ROBOT_STOP, threshold: 0.5, above_threshold: true}
+  - node_id: "ns=1;s=Plain"
+    entity_id: robot
+    data_name: plain
+    data_type: int
+)";
+  NodeMap node_map;
+  const bool loaded = node_map.load(path.string());
+  std::remove(path.string().c_str());
+  ASSERT_TRUE(loaded);
+  const std::string stop_id = NodeMap::parse_node_id("ns=3;i=6001").toString();
+  auto resolve_on = [&](uint64_t session) {
+    node_map.resolve_browse_entries(
+        [](const NodeMapEntry &) {
+          return std::optional<opcua::NodeId>(NodeMap::parse_node_id("ns=3;i=6001"));
+        },
+        session);
+  };
+
+  OpcuaClient client;  // never connected: its session count stays 0
+  OpcuaPoller poller(client, node_map);
+  std::vector<bool> sent;
+  poller.set_alarm_callback([&sent](const std::string &, const ros2_medkit::fault_detection::FaultSignal & s) {
+    sent.push_back(s.active);
+  });
+  auto readable = [&] {
+    std::vector<std::string> names;
+    for (const auto * entry : poller.readable_entries()) {
+      names.push_back(entry->data_name);
+    }
+    return names;
+  };
+
+  resolve_on(0);
+  EXPECT_EQ(readable(), (std::vector<std::string>{"plain", "stop"}));
+  poller.publish_response_for_test({{stop_id, OpcuaValue{true}}});
+  ASSERT_EQ(sent, (std::vector<bool>{true}));
+
+  // The NodeId is now one another session resolved, not the live one.
+  resolve_on(5);
+  EXPECT_EQ(readable(), (std::vector<std::string>{"plain"}));
+  poller.forget_values({stop_id});
+  EXPECT_EQ(poller.snapshot().values.count(stop_id), 0u);
+  poller.publish_response_for_test({{"ns=1;s=Plain", OpcuaValue{int32_t{1}}}});
+  poller.evaluate_alarms_for_test(DetectionPipeline::Pass::kRecheck);
+  EXPECT_EQ(sent, (std::vector<bool>{true})) << "the raised fault neither clears nor raises again";
+  EXPECT_TRUE(poller.snapshot().alarms.at("ROBOT_STOP"));
+
+  // Resolved on the live session again and read: the value decides.
+  resolve_on(0);
+  EXPECT_EQ(readable(), (std::vector<std::string>{"plain", "stop"}));
+  poller.publish_response_for_test({{stop_id, OpcuaValue{false}}});
+  EXPECT_EQ(sent, (std::vector<bool>{true, false}));
+}
+
 TEST(AlarmRoutingTest, ARepinMovesConditionsAlreadyPinnedToTheNewEntity) {
   // apply_condition_state pins a fault's entity at the first sighting of its
   // ConditionId, so a config-less rename has to reach the conditions the poller
@@ -324,6 +439,142 @@ TEST(AlarmRoutingTest, ARepinMovesConditionsAlreadyPinnedToTheNewEntity) {
   EXPECT_EQ(deliveries.front().entity_id, "siemens_ag_cpu_1505sp_f_alarms")
       << "a condition pinned before the rename kept the entity the rename dropped";
   EXPECT_EQ(deliveries.front().fault_code, "PLC_OVERPRESSURE");
+}
+
+// Part 9 §5.5.7 brackets the ConditionRefresh replay on every event
+// MonitoredItem of the subscription, and each item carries only its own
+// notifier's conditions. With one item per machine object, the second item's
+// RefreshEnd used to reconcile every tracked condition against its own burst
+// and clear the first machine's live alarm.
+TEST(ConditionRefreshTest, EachSourceReconcilesOnlyItsOwnConditions) {
+  const std::string path = "/tmp/test_opcua_poller_refresh_per_source.yaml";
+  {
+    std::ofstream f(path);
+    f << R"(
+area_id: line
+component_id: machines
+event_alarms:
+  - alarm_source: "ns=1;s=MachineA"
+    entity_id: machine_a
+    fault_code: A_ALARM
+  - alarm_source: "ns=1;s=MachineB"
+    entity_id: machine_b
+    fault_code: B_ALARM
+)";
+  }
+  OpcuaClient client;
+  NodeMap node_map;
+  ASSERT_TRUE(node_map.load(path));
+  ASSERT_EQ(node_map.event_alarms().size(), 2u);
+  OpcuaPoller poller(client, node_map);
+  poller.refresh_alarm_routing();
+  std::mutex deliveries_mutex;
+  std::vector<AlarmEventDelivery> deliveries;
+  poller.set_event_alarm_callback([&](const AlarmEventDelivery & delivery) {
+    std::lock_guard<std::mutex> lock(deliveries_mutex);
+    deliveries.push_back(delivery);
+  });
+  const AlarmEventConfig a = node_map.event_alarms()[0];
+  const AlarmEventConfig b = node_map.event_alarms()[1];
+  const opcua::NodeId cond_a(1, std::string("MachineA.Heating"));
+  const opcua::NodeId cond_b(1, std::string("MachineB.Mould"));
+
+  // EventId, Severity, Message, Enabled, Active, Acked, Confirmed, Shelving,
+  // BranchId, ConditionName, SourceName.
+  auto active = [](const char * name) {
+    std::vector<opcua::Variant> v(11);
+    v[1] = opcua::Variant::fromScalar(static_cast<uint16_t>(700));
+    v[2] = opcua::Variant::fromScalar(opcua::LocalizedText("en", name));
+    v[3] = opcua::Variant::fromScalar(true);
+    v[4] = opcua::Variant::fromScalar(true);
+    v[5] = opcua::Variant::fromScalar(false);
+    v[6] = opcua::Variant::fromScalar(false);
+    v[9] = opcua::Variant::fromScalar(opcua::String(name));
+    return v;
+  };
+  const std::vector<opcua::Variant> bracket(11);
+  const opcua::NodeId alarm_type(0, static_cast<uint32_t>(2915));
+  const opcua::NodeId start(0, static_cast<uint32_t>(2787));
+  const opcua::NodeId end(0, static_cast<uint32_t>(2788));
+  auto codes = [&](AlarmAction action) {
+    std::lock_guard<std::mutex> lock(deliveries_mutex);
+    std::vector<std::string> out;
+    for (const auto & d : deliveries) {
+      if (d.action == action) {
+        out.push_back(d.fault_code);
+      }
+    }
+    return out;
+  };
+
+  poller.on_event_for_test(a, active("Heating"), alarm_type, cond_a);
+  poller.on_event_for_test(b, active("Mould"), alarm_type, cond_b);
+  ASSERT_EQ(codes(AlarmAction::ReportConfirmed).size(), 2u);
+
+  // A refresh that replays both, bracketed on both items.
+  poller.on_event_for_test(a, bracket, start, opcua::NodeId());
+  poller.on_event_for_test(b, bracket, start, opcua::NodeId());
+  poller.on_event_for_test(a, active("Heating"), alarm_type, cond_a);
+  poller.on_event_for_test(b, active("Mould"), alarm_type, cond_b);
+  poller.on_event_for_test(a, bracket, end, opcua::NodeId());
+  poller.on_event_for_test(b, bracket, end, opcua::NodeId());
+  EXPECT_TRUE(codes(AlarmAction::ClearFault).empty()) << "a refresh that replayed both alarms cleared one";
+
+  // A refresh of A alone, without A's alarm: only A's alarm cleared offline.
+  poller.on_event_for_test(a, bracket, start, opcua::NodeId());
+  poller.on_event_for_test(a, bracket, end, opcua::NodeId());
+  EXPECT_EQ(codes(AlarmAction::ClearFault), std::vector<std::string>{"A_ALARM"});
+
+  // An End with no Start of its own reconciles nothing.
+  poller.on_event_for_test(b, bracket, end, opcua::NodeId());
+  EXPECT_EQ(codes(AlarmAction::ClearFault), std::vector<std::string>{"A_ALARM"});
+}
+
+// An event field of the right type but an array (a vendor associated value,
+// a server filling Message or Severity with an array) used to throw
+// BadVariantAccess out of on_event, and the notification was dropped. The
+// event is handled with that field left empty.
+TEST(EventFieldsTest, AnArrayFieldDoesNotDropTheEvent) {
+  const std::string path = "/tmp/test_opcua_poller_array_fields.yaml";
+  {
+    std::ofstream f(path);
+    f << R"(
+area_id: line
+component_id: machines
+event_alarms:
+  - alarm_source: "ns=1;s=Machine"
+    entity_id: machine
+    fault_code: MACHINE_ALARM
+    associated_values: ["PartIds"]
+)";
+  }
+  OpcuaClient client;
+  NodeMap node_map;
+  ASSERT_TRUE(node_map.load(path));
+  OpcuaPoller poller(client, node_map);
+  poller.refresh_alarm_routing();
+  std::vector<AlarmEventDelivery> deliveries;
+  poller.set_event_alarm_callback([&](const AlarmEventDelivery & delivery) {
+    deliveries.push_back(delivery);
+  });
+
+  std::vector<opcua::Variant> v(12);
+  const std::vector<uint16_t> severities{700, 800};
+  const std::vector<opcua::LocalizedText> messages{opcua::LocalizedText("en", "a"), opcua::LocalizedText("en", "b")};
+  const std::vector<opcua::String> parts{opcua::String("P1"), opcua::String("P2")};
+  v[1] = opcua::Variant::fromArray(severities);
+  v[2] = opcua::Variant::fromArray(messages);
+  v[3] = opcua::Variant::fromScalar(true);
+  v[4] = opcua::Variant::fromScalar(true);
+  v[5] = opcua::Variant::fromScalar(false);
+  v[6] = opcua::Variant::fromScalar(false);
+  v[9] = opcua::Variant::fromArray(parts);   // ConditionName as an array
+  v[11] = opcua::Variant::fromArray(parts);  // the associated value
+  ASSERT_NO_THROW(poller.on_event_for_test(node_map.event_alarms()[0], v, opcua::NodeId(0, static_cast<uint32_t>(2915)),
+                                           opcua::NodeId(1, std::string("Machine.Alarm"))));
+  ASSERT_EQ(deliveries.size(), 1u);
+  EXPECT_EQ(deliveries[0].fault_code, "MACHINE_ALARM");
+  EXPECT_EQ(deliveries[0].action, AlarmAction::ReportConfirmed);
 }
 
 TEST(IsConditionEventTest, NullConditionIdIsRejected) {
