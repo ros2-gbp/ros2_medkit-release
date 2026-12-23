@@ -211,7 +211,10 @@ if(BUILD_TESTING)
   # build-and-test runners without breaking the build.
   find_package(ament_cmake_clang_format QUIET)
   if(ament_cmake_clang_format_FOUND)
-    file(GLOB_RECURSE _format_files
+    # Paths relative to the package, where the test runs: absolute ones make its
+    # command line grow with the checkout path, and colcon stops reading a ctest
+    # output line longer than 64 KiB, so `colcon test` never returns.
+    file(GLOB_RECURSE _format_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
       "include/*.h" "include/*.hpp"
       "src/*.cpp" "src/*.h" "src/*.hpp"
       "test/*.cpp" "test/*.h" "test/*.hpp"
@@ -386,6 +389,7 @@ if(BUILD_TESTING)
       GTest::gtest
       GTest::gtest_main
   )
+  medkit_test_use_helpers(test_log_manager_routing)
   add_test(
     NAME log_manager_routing
     COMMAND $<TARGET_FILE:test_log_manager_routing>
@@ -438,10 +442,19 @@ if(BUILD_TESTING)
   # gateway_core only, no rclcpp on the link line, so no ROS entity to isolate.
   medkit_test_needs_no_domain(service_action_resolver_contract)
 
+  # gateway.launch.py keeps the plugins of a config_file when it adds the graph
+  # provider. Loads the launch file only: no ROS node, so no domain.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_gateway_launch_plugins test/launch_files/test_gateway_launch_plugins.py
+    TIMEOUT 60)
+  set_tests_properties(test_gateway_launch_plugins PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_gateway_launch_plugins)
+
   # Add GTest
   find_package(ament_cmake_gtest REQUIRED)
   find_package(rclcpp_action REQUIRED)
   find_package(example_interfaces REQUIRED)
+  find_package(rosgraph_msgs REQUIRED)
 
   medkit_add_gtest(test_gateway_node test/test_gateway_node.cpp)
   target_link_libraries(test_gateway_node gateway_ros2)
@@ -454,6 +467,12 @@ if(BUILD_TESTING)
 
   medkit_add_gtest(test_plugin_notify_integration test/test_plugin_notify_integration.cpp)
   target_link_libraries(test_plugin_notify_integration gateway_ros2)
+
+  medkit_add_gtest(test_log_change_owner test/test_log_change_owner.cpp TIMEOUT 180)
+  target_link_libraries(test_log_change_owner gateway_ros2)
+
+  medkit_add_gtest(test_log_trigger_restore test/test_log_trigger_restore.cpp TIMEOUT 120)
+  target_link_libraries(test_log_trigger_restore gateway_ros2)
 
   medkit_add_gtest(test_plugin_context_aggregation test/test_plugin_context_aggregation.cpp)
   target_link_libraries(test_plugin_context_aggregation gateway_ros2)
@@ -620,6 +639,12 @@ if(BUILD_TESTING)
     target_include_directories(test_graph_node_list PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
 
+  # Running-callback registry the shutdown stall report reads (header-only, no ROS node)
+  medkit_add_gtest(test_callback_activity test/test_callback_activity.cpp)
+  if(TARGET test_callback_activity)
+    target_link_libraries(test_callback_activity gateway_core)
+  endif()
+
   # SlotStore object pool (pure C++17, no ROS node)
   medkit_add_gtest(test_slot_store test/test_slot_store.cpp)
   if(TARGET test_slot_store)
@@ -668,6 +693,26 @@ if(BUILD_TESTING)
   # Add auth config tests
   medkit_add_gtest(test_auth_config test/test_auth_config.cpp)
   target_link_libraries(test_auth_config gateway_ros2)
+
+  medkit_add_gtest(test_auth_environment test/test_auth_environment.cpp)
+  target_link_libraries(test_auth_environment gateway_ros2)
+  medkit_test_needs_no_domain(test_auth_environment)
+
+  medkit_add_gtest(test_request_audit test/test_request_audit.cpp)
+  target_link_libraries(test_request_audit gateway_core)
+  medkit_test_needs_no_domain(test_request_audit)
+
+  medkit_add_gtest(test_request_audit_http test/test_request_audit_http.cpp TIMEOUT 40)
+  target_link_libraries(test_request_audit_http gateway_core)
+  medkit_test_needs_no_domain(test_request_audit_http)
+
+  medkit_add_gtest(test_audit_caller test/test_audit_caller.cpp)
+  target_link_libraries(test_audit_caller gateway_core)
+  medkit_test_needs_no_domain(test_audit_caller)
+
+  medkit_add_gtest(test_bind_address test/test_bind_address.cpp)
+  target_link_libraries(test_bind_address gateway_core)
+  medkit_test_needs_no_domain(test_bind_address)
 
   # Add data access manager tests
   medkit_add_gtest(test_data_access_manager test/test_data_access_manager.cpp)
@@ -731,11 +776,22 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_sse_fault_handler test/test_sse_fault_handler.cpp)
   target_link_libraries(test_sse_fault_handler gateway_ros2)
   medkit_target_dependencies(test_sse_fault_handler rclcpp ros2_medkit_msgs)
+  medkit_add_gtest(test_fault_handlers_plugin_clear test/test_fault_handlers_plugin_clear.cpp)
+  target_link_libraries(test_fault_handlers_plugin_clear gateway_ros2)
+  medkit_target_dependencies(test_fault_handlers_plugin_clear rclcpp ros2_medkit_msgs)
 
   # Zero-config entity freeze-frame capture tests
   medkit_add_gtest(test_entity_freeze_frame_capture test/test_entity_freeze_frame_capture.cpp)
   target_link_libraries(test_entity_freeze_frame_capture gateway_ros2)
   medkit_target_dependencies(test_entity_freeze_frame_capture rclcpp ros2_medkit_msgs)
+
+  # Freeze-frame store and the core capture with a store (gateway_core only, no ROS node)
+  medkit_add_gtest(test_entity_freeze_frame_store test/test_entity_freeze_frame_store.cpp)
+  target_link_libraries(test_entity_freeze_frame_store gateway_core)
+  medkit_test_needs_no_domain(test_entity_freeze_frame_store)
+  medkit_add_gtest(test_freeze_frame_capture_persistence test/test_freeze_frame_capture_persistence.cpp)
+  target_link_libraries(test_freeze_frame_capture_persistence gateway_core)
+  medkit_test_needs_no_domain(test_freeze_frame_capture_persistence)
 
   # Add update manager tests
   medkit_add_gtest(test_update_manager test/test_update_manager.cpp)
@@ -782,7 +838,7 @@ if(BUILD_TESTING)
   # Helper nodes keep their own name under a process-wide __node remap
   medkit_add_gtest(test_helper_node test/test_helper_node.cpp)
   target_link_libraries(test_helper_node gateway_ros2)
-  medkit_target_dependencies(test_helper_node rclcpp rcl_interfaces)
+  medkit_target_dependencies(test_helper_node rclcpp rcl_interfaces rosgraph_msgs)
 
   # A gateway on a private context, with the default context never initialised
   medkit_add_gtest(test_gateway_private_context test/test_gateway_private_context.cpp)
@@ -839,6 +895,11 @@ if(BUILD_TESTING)
     LIBRARY DESTINATION lib/${PROJECT_NAME}
   )
 
+  # Plugin with a route and its optional OpenAPI description export.
+  add_library(test_documented_plugin MODULE test/demo_nodes/test_documented_plugin.cpp)
+  target_link_libraries(test_documented_plugin gateway_ros2)
+  install(TARGETS test_documented_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
+
   # Minimal test plugins for error-path coverage
   foreach(_plugin test_bad_version_plugin test_no_symbols_plugin test_null_factory_plugin test_version_only_plugin)
     add_library(${_plugin} MODULE test/demo_nodes/${_plugin}.cpp)
@@ -858,6 +919,10 @@ if(BUILD_TESTING)
     OpenSSL::SSL
     OpenSSL::Crypto
   )
+  if(APPLE)
+    # Uses gateway symbols (send_json, ResourceChangeNotifier) provided at load time.
+    target_link_options(test_data_provider_plugin PRIVATE "SHELL:-undefined dynamic_lookup")
+  endif()
   install(TARGETS test_data_provider_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
 
   # Demo commercial-bridge-shaped plugin: IntrospectionProvider ONLY, live
@@ -874,6 +939,10 @@ if(BUILD_TESTING)
     OpenSSL::SSL
     OpenSSL::Crypto
   )
+  if(APPLE)
+    # Uses PluginRequest/PluginResponse symbols provided by the gateway at load time.
+    target_link_options(test_route_data_plugin PRIVATE "SHELL:-undefined dynamic_lookup")
+  endif()
   install(TARGETS test_route_data_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
 
   # Minimal plugin with no provider query functions (only required exports)
@@ -890,6 +959,10 @@ if(BUILD_TESTING)
   # Plugin config from YAML tests
   medkit_add_gtest(test_plugin_config test/test_plugin_config.cpp)
   target_link_libraries(test_plugin_config gateway_ros2)
+
+  # Secrets must not appear on /parameter_events
+  medkit_add_gtest(test_secrets_not_on_parameter_events test/test_secrets_not_on_parameter_events.cpp)
+  target_link_libraries(test_secrets_not_on_parameter_events gateway_ros2)
 
   # Plugin manager tests
   medkit_add_gtest(test_plugin_manager test/test_plugin_manager.cpp)
@@ -1040,6 +1113,8 @@ if(BUILD_TESTING)
   # mDNS discovery tests (aggregation module)
   medkit_add_gtest(test_mdns_discovery test/test_mdns_discovery.cpp)
   target_link_libraries(test_mdns_discovery gateway_ros2)
+  # The test binds UDP 5353; its wrapper holds the /dev/shm lock for that port.
+  set_property(TEST test_mdns_discovery APPEND PROPERTY ENVIRONMENT "MEDKIT_TEST_MDNS_EXCLUSIVE=1")
 
   # Network utility tests (URL parsing, local address collection)
   medkit_add_gtest(test_network_utils test/test_network_utils.cpp)

@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>ros2_medkit_gateway</name>
-  <version>0.7.2</version>
+  <version>0.8.0</version>
   <description>HTTP gateway for ros2_medkit diagnostics system</description>
 
   <maintainer email="bartoszburda93@gmail.com">bburda</maintainer>
@@ -38,6 +38,8 @@
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <!-- gateway_https.launch.py reads the params files -->
+  <exec_depend>python3-yaml</exec_depend>
   <exec_depend>ros2_medkit_fault_manager</exec_depend>
   <exec_depend>ros2_medkit_log_bridge</exec_depend>
   <exec_depend>ros2_medkit_action_status_bridge</exec_depend>
@@ -48,10 +50,13 @@
   <test_depend>ament_cmake_clang_format</test_depend>
   <test_depend>ament_cmake_clang_tidy</test_depend>
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>example_interfaces</test_depend>
   <test_depend>rclcpp_action</test_depend>
+  <test_depend>rosgraph_msgs</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
+    <rosdoc2>rosdoc2.yaml</rosdoc2>
   </export>
 </package>
