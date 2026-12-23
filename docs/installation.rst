@@ -18,7 +18,7 @@ System Requirements
    * - ROS 2 Distribution
      - Jazzy, Humble, or Lyrical
    * - C++ Compiler
-     - GCC 11+ (C++17 support required)
+     - GCC 8+ (C++17 support required)
    * - CMake
      - 3.22+
    * - Python
@@ -51,10 +51,12 @@ ros2_medkit is in the ROS index, so most packages install with ``apt``:
    sudo apt install ros-jazzy-ros2-medkit-gateway   # or ros-humble- / ros-lyrical-
    ros2 launch ros2_medkit_gateway bringup.launch.py
 
-``ros2_medkit_opcua`` and ``ros2_medkit_graph_watchdog`` are the two packages not
-distributed this way and have to be built from source. ``ros2_medkit_opcua`` is
+``ros2_medkit_opcua``, ``ros2_medkit_graph_watchdog`` and ``ros2_medkit_husarion_ugv`` are the
+three packages not distributed this way and have to be built from source. ``ros2_medkit_opcua`` is
 waiting on open62541pp being vendored. ``ros2_medkit_graph_watchdog`` compiles
 gateway sources from the workspace, so it builds only inside the full source tree.
+``ros2_medkit_husarion_ugv`` depends on ``husarion_ugv_msgs``, which is released for Humble and
+Jazzy and not for Lyrical, so it has no binary package.
 
 Installation from Source
 ------------------------
@@ -147,21 +149,25 @@ ROS 2 distributions:
 .. code-block:: bash
 
    # Jazzy (recommended)
-   docker run -p 8080:8080 ghcr.io/selfpatch/ros2_medkit-jazzy:latest
+   docker run -p 127.0.0.1:8080:8080 -e MEDKIT_AUTH_DISABLED=1 ghcr.io/selfpatch/ros2_medkit-jazzy:latest
 
    # Humble
-   docker run -p 8080:8080 ghcr.io/selfpatch/ros2_medkit-humble:latest
+   docker run -p 127.0.0.1:8080:8080 -e MEDKIT_AUTH_DISABLED=1 ghcr.io/selfpatch/ros2_medkit-humble:latest
 
    # Lyrical
-   docker run -p 8080:8080 ghcr.io/selfpatch/ros2_medkit-lyrical:latest
+   docker run -p 127.0.0.1:8080:8080 -e MEDKIT_AUTH_DISABLED=1 ghcr.io/selfpatch/ros2_medkit-lyrical:latest
 
 The gateway will be available at http://localhost:8080/api/v1/health.
 
-To use a custom configuration, mount a params file:
+The image binds ``0.0.0.0``, and a gateway without authentication refuses to bind
+a non-loopback address, so a container needs either ``MEDKIT_AUTH_DISABLED=1`` (open,
+as above) or ``MEDKIT_JWT_SECRET`` and ``MEDKIT_CLIENTS`` (closed; see
+:doc:`tutorials/docker`). To use a custom configuration, mount a params file; it
+is applied on top of the image's own settings:
 
 .. code-block:: bash
 
-   docker run -p 8080:8080 \
+   docker run -p 127.0.0.1:8080:8080 -e MEDKIT_AUTH_DISABLED=1 \
      -v ./my_params.yaml:/etc/ros2_medkit/params.yaml \
      ghcr.io/selfpatch/ros2_medkit-jazzy:latest
 
@@ -193,11 +199,11 @@ Troubleshooting
 
 **Build fails with C++17 errors**
 
-   Ensure you have GCC 13 or newer:
+   Ensure you have GCC 8 or newer (Humble on RHEL 8 builds with GCC 8.5):
 
    .. code-block:: bash
 
-      gcc --version  # Should show 13.x or higher
+      gcc --version  # Should show 8.x or higher
 
 **Build fails on Humble with** ``Could not find cpp-httplib >= 0.14``
 
