@@ -22,6 +22,7 @@ wraps - which no in-process assertion can show.
 import fcntl
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -93,16 +94,17 @@ KILLED_PARTICIPANT = (
 )
 
 
-def fast_dds_locks(names):
-    """Return the Fast DDS lock files among *names* (2.x and 3.x naming)."""
-    return {
-        name for name in names
-        if name.startswith(('fastrtps_', 'fastdds_')) and name.endswith(('_el', '_sl'))
-    }
+def segment_locks(names):
+    """Return the lock files of Fast DDS data segments among *names*."""
+    return {name for name in names if medkit_domain.SEGMENT_LOCK.match(name)}
 
 
 def killed_participant_env():
-    return dict(os.environ, RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
+    # The wrapper holds the sweep lock exclusively, so no other wrapper's sweep
+    # removes the killed participant's memory before its own sweep runs.
+    return dict(
+        os.environ, RMW_IMPLEMENTATION='rmw_fastrtps_cpp',
+        **{medkit_domain.SHM_EXCLUSIVE_ENV: '1'})
 
 
 def lock_is_dead(name):
@@ -122,8 +124,8 @@ def lock_is_dead(name):
 
 def assert_killed_participant_left_nothing(before, seen_file):
     # Other processes on the machine create files too; only a dead lock is a leftover.
-    created = fast_dds_locks(json.loads(seen_file.read_text())) - before
-    assert created, 'the participant created no shared-memory files, so this run proves nothing'
+    created = segment_locks(json.loads(seen_file.read_text())) - before
+    assert created, 'the participant created no data segment, so this run proves nothing'
     left = sorted(name for name in created if lock_is_dead(name))
     assert not left, f'shared memory of a killed participant outlived its test: {left}'
 
@@ -138,6 +140,10 @@ def publish_domain(marker):
         f"pathlib.Path({staged!r}).write_text(os.environ['ROS_DOMAIN_ID']); "
         f'os.replace({staged!r}, {str(marker)!r}); '
     )
+
+
+# What hold_domains prints once a wrapper found the band full and waits.
+WAITING_LINE = b'waits for the band to free up'
 
 
 def wait_until(predicate, timeout, interval=0.05):
@@ -315,6 +321,32 @@ def test_a_machine_that_will_not_report_its_range_is_refused_by_the_wrapper(tmp_
     assert medkit_domain.EPHEMERAL_RANGE_ENV in result.stderr
 
 
+def wait_for_waiters(procs, count, timeout):
+    """Block until *count* of the wrappers in *procs* say they wait for the band.
+
+    hold_domains prints this line on stdout once, on its first refused attempt,
+    so a wrapper that printed it found the band full. Reads each stdout pipe as
+    it fills, with one deadline for all. Returns whether *count* printed it.
+    """
+    deadline = time.monotonic() + timeout
+    pipes = {proc.stdout.fileno(): b'' for proc in procs}
+    waiting = set()
+    while len(waiting) < count and pipes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select(list(pipes), [], [], remaining)
+        for fd in ready:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                del pipes[fd]
+                continue
+            pipes[fd] += chunk
+            if WAITING_LINE in pipes[fd]:
+                waiting.add(fd)
+    return len(waiting) >= count
+
+
 def test_more_holders_than_free_domains_wait_and_are_served_as_domains_free_up(tmp_path):
     # A band of four domains this process has proved it can hold, two of them
     # handed back. Four wrappers ask for one each: two must run, two must wait.
@@ -353,7 +385,9 @@ def test_more_holders_than_free_domains_wait_and_are_served_as_domains_free_up(t
                 return sum(1 for marker in started if marker.exists()) == 2
 
             assert wait_until(two_running, 60), 'the two free domains were not taken'
-            time.sleep(2.0)
+            assert wait_for_waiters(procs, 2, 60), (
+                'the other two wrappers never found the band full'
+            )
             running = [marker for marker in started if marker.exists()]
             assert len(running) == 2, 'a third holder got a domain that was not free'
             assert sorted(int(marker.read_text()) for marker in running) == free
@@ -438,7 +472,7 @@ def test_more_wrappers_than_the_band_has_domains(tmp_path):
                             sys.executable, EXEC_WRAPPER, '--wait-timeout', '120', '--',
                             '/bin/sh', '-c', script,
                         ],
-                        stdout=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
                         env=dict(os.environ, **{medkit_domain.BAND_ENV: band.spec}),
@@ -451,7 +485,9 @@ def test_more_wrappers_than_the_band_has_domains(tmp_path):
             assert wait_until(lambda: running() == band_size, 120), (
                 f'only {running()} of {band_size} domains were taken'
             )
-            time.sleep(3.0)
+            assert wait_for_waiters(procs, excess, 120), (
+                f'not all {excess} excess wrappers found the band full'
+            )
             assert running() == band_size, (
                 f'{running()} wrappers hold a domain at once, but the band has only '
                 f'{band_size}; the excess did not wait'
@@ -575,7 +611,7 @@ def test_ament_runner_reports_the_domain_it_took(tmp_path):
 
 
 def test_ament_runner_reclaims_shared_memory_of_a_killed_participant(tmp_path):
-    before = fast_dds_locks(os.listdir(SHM_DIR))
+    before = segment_locks(os.listdir(SHM_DIR))
     seen = tmp_path / 'seen.json'
     completed = subprocess.run(
         [
@@ -595,7 +631,7 @@ def test_ament_runner_reclaims_shared_memory_of_a_killed_participant(tmp_path):
 
 
 def test_exec_wrapper_reclaims_shared_memory_of_a_killed_participant(tmp_path):
-    before = fast_dds_locks(os.listdir(SHM_DIR))
+    before = segment_locks(os.listdir(SHM_DIR))
     seen = tmp_path / 'seen.json'
     result = run_wrapped(
         [], [sys.executable, '-c', KILLED_PARTICIPANT, str(seen)], env=killed_participant_env())
@@ -604,23 +640,263 @@ def test_exec_wrapper_reclaims_shared_memory_of_a_killed_participant(tmp_path):
     assert 'reclaimed shared memory' in result.stderr, result.stderr
 
 
-def test_a_failing_shm_clean_is_reported_and_keeps_the_exit_code(tmp_path):
-    bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir()
-    fake = bin_dir / 'fastdds'
-    fake.write_text(
-        '#!/bin/sh\n'
-        'echo "Traceback (most recent call last):" >&2\n'
-        'echo "RuntimeError: shm broke" >&2\n'
-        'exit 3\n'
+# The line an ordinary wrapper prints when a test holds the sweep lock exclusively.
+SWEEP_WAITS = 'the sweep waits'
+
+
+def plant_dead_segment():
+    """Create a data segment whose lock no process holds, as a killed participant leaves one.
+
+    Returns its file name.
+    """
+    name = f'fastdds_{os.urandom(8).hex()}'
+    os.close(os.open(os.path.join(SHM_DIR, f'{name}_el'), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    os.close(os.open(os.path.join(SHM_DIR, name), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    return name
+
+
+def remove_planted(name):
+    for path in (name, f'{name}_el'):
+        try:
+            os.remove(os.path.join(SHM_DIR, path))
+        except FileNotFoundError:
+            pass
+
+
+def planted_exists(name):
+    return os.path.exists(os.path.join(SHM_DIR, name))
+
+
+def holds_until_stdin_closes(marker):
+    """Child code that publishes its domain to *marker*, then blocks until stdin closes."""
+    return f'import os, pathlib, sys; {publish_domain(marker)}sys.stdin.read()'
+
+
+RUNNERS = {
+    'ament runner': lambda tmp_path, command: runner_command(tmp_path / 'result.xml', command),
+    'exec wrapper': lambda tmp_path, command: [sys.executable, EXEC_WRAPPER, '--'] + command,
+}
+
+
+@pytest.mark.parametrize('runner', sorted(RUNNERS))
+def test_runner_keeps_the_output_of_a_python_child_killed_with_sigkill(tmp_path, runner):
+    # The child writes a line without flushing, then dies the way ctest ends a test
+    # at its TIMEOUT. Buffered, the line is lost with the process; the runner makes
+    # every Python child unbuffered, so the line reaches the test's output.
+    child = (
+        'import os, signal, sys; '
+        # Joined at run time: ament echoes the command, and the joined text must
+        # come from the child's output, not from that echo.
+        "sys.stdout.write('line-before-' + 'sigkill\\n'); "
+        'os.kill(os.getpid(), signal.SIGKILL)'
     )
-    fake.chmod(0o755)
-    result = run_wrapped(
-        [], [sys.executable, '-c', 'pass'],
-        env={'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'})
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert f'{fake} shm clean failed (rc=3): RuntimeError: shm broke' in result.stderr, \
-        result.stderr
+    env = dict(os.environ)
+    env.pop('PYTHONUNBUFFERED', None)
+    completed = subprocess.run(
+        RUNNERS[runner](tmp_path, [sys.executable, '-c', child]),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode != 0, 'the child was killed, so the runner must report a failure'
+    assert 'line-before-sigkill' in completed.stdout + completed.stderr, (
+        completed.stdout + completed.stderr)
+
+
+@pytest.mark.parametrize('runner', sorted(RUNNERS))
+def test_runner_keeps_a_pythonunbuffered_the_caller_set(tmp_path, runner):
+    output = tmp_path / 'seen.txt'
+    child = (
+        'import os, pathlib; '
+        f'pathlib.Path({str(output)!r}).write_text(os.environ.get("PYTHONUNBUFFERED", "<unset>"))'
+    )
+    env = dict(os.environ)
+    env['PYTHONUNBUFFERED'] = 'x'
+    completed = subprocess.run(
+        RUNNERS[runner](tmp_path, [sys.executable, '-c', child]),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert output.read_text() == 'x'
+
+
+def runner_command(result_file, command):
+    return [
+        sys.executable, '-u', RUNNER, str(result_file),
+        '--package-name', 'ros2_medkit_cmake',
+        '--generate-result-on-success',
+        '--command',
+    ] + command
+
+
+def read_until(stream, text, timeout):
+    """Read a binary pipe until *text* appears, it closes, or *timeout* passes."""
+    deadline = time.monotonic() + timeout
+    seen = b''
+    while text.encode() not in seen:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+            break
+        chunk = os.read(stream.fileno(), 4096)
+        if not chunk:
+            break
+        seen += chunk
+    return seen.decode(errors='replace')
+
+
+def reap(*procs):
+    """Close each holder's stdin, so its command ends, and wait for every process."""
+    for proc in procs:
+        if proc is None:
+            continue
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=30)
+
+
+def test_a_sweep_waits_while_a_test_holds_the_shared_memory_to_itself(tmp_path):
+    started = tmp_path / 'started'
+    holder = subprocess.Popen(
+        [sys.executable, EXEC_WRAPPER, '--',
+         sys.executable, '-c', holds_until_stdin_closes(started)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=dict(os.environ, **{medkit_domain.SHM_EXCLUSIVE_ENV: '1'}),
+    )
+    waiter = None
+    dead = None
+    try:
+        assert wait_until(started.exists, 60), 'the holder never started its command'
+        # Planted under the holder's lock: until the holder's own sweep, no sweep may remove it.
+        dead = plant_dead_segment()
+        waiter = subprocess.Popen(
+            runner_command(tmp_path / 'waiter.xml', [sys.executable, '-c', 'pass']),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        seen = read_until(waiter.stderr, SWEEP_WAITS, 60)
+        assert SWEEP_WAITS in seen, f'the sweep did not wait for the holder: {seen}'
+        assert planted_exists(dead), 'a sweep ran while a test held the lock exclusively'
+        assert waiter.poll() is None, 'the waiting wrapper ended while the holder held the lock'
+
+        holder.stdin.close()
+        assert holder.wait(timeout=60) == 0, holder.stderr.read().decode()
+        assert waiter.wait(timeout=60) == 0, waiter.stderr.read().decode()
+        holder_stderr = holder.stderr.read().decode()
+        assert 'reclaimed shared memory' in holder_stderr, \
+            f'the holder did not sweep inside its own hold: {holder_stderr}'
+        assert not planted_exists(dead), 'the dead segment outlived every sweep'
+    finally:
+        reap(holder, waiter)
+        if dead is not None:
+            remove_planted(dead)
+
+
+def test_a_holder_killed_with_sigkill_lets_a_waiting_sweep_run(tmp_path):
+    started = tmp_path / 'started'
+    holder = subprocess.Popen(
+        runner_command(
+            tmp_path / 'holder.xml',
+            [sys.executable, '-c', holds_until_stdin_closes(started)]),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=dict(os.environ, **{medkit_domain.SHM_EXCLUSIVE_ENV: '1'}),
+    )
+    waiter = None
+    dead = None
+    try:
+        assert wait_until(started.exists, 60), 'the holder never started its command'
+        dead = plant_dead_segment()
+        waiter = subprocess.Popen(
+            [sys.executable, EXEC_WRAPPER, '--', sys.executable, '-c', 'pass'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        seen = read_until(waiter.stderr, SWEEP_WAITS, 60)
+        assert SWEEP_WAITS in seen, f'the sweep did not wait for the holder: {seen}'
+        assert planted_exists(dead), 'a sweep ran while a test held the lock exclusively'
+
+        # Only the holder dies; its command lives on, so the lock must go with the holder.
+        os.kill(holder.pid, signal.SIGKILL)
+        assert waiter.wait(timeout=60) == 0, waiter.stderr.read().decode()
+        assert not planted_exists(dead), 'no sweep ran once the holder died'
+    finally:
+        reap(holder, waiter)
+        if dead is not None:
+            remove_planted(dead)
+
+
+# Runs inside the wrapper: writes the port files named in sys.argv[2:7] and appends
+# each name to the file sys.argv[1] once it exists. Header words are boost's:
+# 1 InitializingSegment, 2 InitializedSegment.
+#   unbuilt:      empty, a minute old - its creator died before building it
+#   initializing: 8 bytes, a minute old, header 1 - its creator died while building it
+#   building:     empty, new - its creator may still be building it
+#   built:        header 2, a minute old
+#   owned:        like unbuilt, with the lock file a dead owner leaves next to it
+PLANT_PORT_FILES = (
+    'import os, sys, time\n'
+    'old = time.time() - 60\n'
+    "record = open(sys.argv[1], 'a')\n"
+    'def plant(name, content, mtime):\n'
+    "    path = os.path.join('/dev/shm', name)\n"
+    "    with open(path, 'xb') as stream:\n"
+    '        stream.write(content)\n'
+    "    record.write(name + '\\n')\n"
+    '    record.flush()\n'
+    '    if mtime is not None:\n'
+    '        os.utime(path, (mtime, mtime))\n'
+    'def word(value):\n'
+    '    return value.to_bytes(4, sys.byteorder)\n'
+    'unbuilt, initializing, building, built, owned = sys.argv[2:7]\n'
+    "plant(unbuilt, b'', old)\n"
+    'plant(initializing, word(1) + bytes(4), old)\n'
+    "plant(building, b'', None)\n"
+    'plant(built, word(2), old)\n'
+    "plant(owned + '_el', b'', None)\n"
+    "plant(owned, b'', old)\n"
+)
+
+
+def test_a_sweep_removes_a_port_file_left_unbuilt_and_keeps_the_others(tmp_path):
+    # Past 65535, so no participant opens them; the pid keeps concurrent runs apart.
+    names = [f'fastrtps_port{100000 + os.getpid() * 10 + index}' for index in range(5)]
+    unbuilt, initializing, building, built, owned = names
+    created = tmp_path / 'created'
+    try:
+        result = run_wrapped(
+            [], [sys.executable, '-c', PLANT_PORT_FILES, str(created)] + names,
+            env={medkit_domain.SHM_EXCLUSIVE_ENV: '1'})
+        assert result.returncode == 0, result.stderr
+        assert not planted_exists(unbuilt), \
+            'an empty port file no participant can open outlived the sweep'
+        assert not planted_exists(initializing), \
+            'a port file whose header never said built outlived the sweep'
+        assert 'unbuilt port' in result.stderr, result.stderr
+        assert planted_exists(building), \
+            'the sweep removed a port file its creator may be building'
+        assert planted_exists(built), 'the sweep removed a built port file'
+        assert planted_exists(owned), \
+            'the sweep removed a port file Fast DDS replaces itself'
+    finally:
+        if created.exists():
+            for name in created.read_text().split():
+                try:
+                    os.remove(os.path.join(SHM_DIR, name))
+                except FileNotFoundError:
+                    pass
 
 
 @pytest.mark.parametrize('count', [1, 2, 3, 4])
