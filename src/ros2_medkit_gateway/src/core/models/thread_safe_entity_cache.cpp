@@ -199,8 +199,12 @@ void ThreadSafeEntityCache::reserve(size_t capacity) {
 
 void ThreadSafeEntityCache::update_all(std::vector<Area> areas, std::vector<Component> components,
                                        std::vector<App> apps, std::vector<Function> functions,
-                                       std::unordered_map<std::string, std::string> node_to_app) {
+                                       std::unordered_map<std::string, std::string> node_to_app,
+                                       std::shared_ptr<const PeerIdIndex> peer_ids) {
   std::unique_lock lock(mutex_);
+  // Replaced whether or not the entities changed: a drop alone is a change the
+  // entity comparison below cannot see.
+  peer_id_index_ = std::move(peer_ids);
 
   bool changed = false;
   changed |= reconcile(areas_, area_index_, std::move(areas));
@@ -219,6 +223,11 @@ void ThreadSafeEntityCache::update_all(std::vector<Area> areas, std::vector<Comp
   last_update_ = std::chrono::system_clock::now();
   refresh_grew();
   generation_.fetch_add(1, std::memory_order_release);
+}
+
+std::shared_ptr<const PeerIdIndex> ThreadSafeEntityCache::get_peer_id_index() const {
+  std::shared_lock lock(mutex_);
+  return peer_id_index_;
 }
 
 void ThreadSafeEntityCache::update_areas(std::vector<Area> areas) {
@@ -300,6 +309,47 @@ std::string ThreadSafeEntityCache::resolve_node_to_app(const std::string & node_
 // ============================================================================
 // Reader methods - List all
 // ============================================================================
+
+std::unique_ptr<const ThreadSafeEntityCache> ThreadSafeEntityCache::snapshot() const {
+  std::vector<Area> areas;
+  std::vector<Component> components;
+  std::vector<App> apps;
+  std::vector<Function> functions;
+  std::unordered_map<std::string, std::string> node_to_app;
+  std::unordered_map<std::string, std::string> topic_types;
+  std::shared_ptr<const PeerIdIndex> peer_ids;
+  uint64_t generation;
+  std::chrono::system_clock::time_point last_update;
+  {
+    std::shared_lock lock(mutex_);
+    areas = areas_.collect_live();
+    components = components_.collect_live();
+    apps = apps_.collect_live();
+    functions = functions_.collect_live();
+    node_to_app.reserve(node_to_app_.size());
+    node_to_app_.for_each([&](const std::string & fqn, const std::string & id) {
+      node_to_app.emplace(fqn, id);
+    });
+    topic_types.reserve(topic_type_cache_.size());
+    topic_type_cache_.for_each([&](const std::string & topic, const std::string & type) {
+      topic_types.emplace(topic, type);
+    });
+    peer_ids = peer_id_index_;
+    generation = generation_.load(std::memory_order_relaxed);
+    last_update = last_update_;
+  }
+
+  // Build the copy's indexes after releasing the source lock. Reuse the
+  // ordinary cache implementation rather than duplicating its aggregation
+  // rules, or holding up discovery while a caller uses the snapshot.
+  auto result = std::make_unique<ThreadSafeEntityCache>();
+  result->update_all(std::move(areas), std::move(components), std::move(apps), std::move(functions),
+                     std::move(node_to_app), std::move(peer_ids));
+  result->update_topic_types(std::move(topic_types));
+  result->generation_.store(generation, std::memory_order_relaxed);
+  result->last_update_ = last_update;
+  return result;
+}
 
 std::vector<Area> ThreadSafeEntityCache::get_areas() const {
   std::shared_lock lock(mutex_);
@@ -452,33 +502,43 @@ bool ThreadSafeEntityCache::has_function(const std::string & id) const {
   return slot && functions_.is_live(*slot);
 }
 
-// ============================================================================
-// Reader methods - Find any entity
-// ============================================================================
-
-std::optional<EntityRef> ThreadSafeEntityCache::find_entity(const std::string & id) const {
-  std::shared_lock lock(mutex_);
-
-  // Search order: Component, App, Area, Function
-  if (const uint32_t * slot = component_index_.find(id); slot && components_.is_live(*slot)) {
-    return EntityRef{SovdEntityType::COMPONENT, *slot};
+bool ThreadSafeEntityCache::has_entity(SovdEntityType type, const std::string & id) const {
+  switch (type) {
+    case SovdEntityType::AREA:
+      return has_area(id);
+    case SovdEntityType::COMPONENT:
+      return has_component(id);
+    case SovdEntityType::APP:
+      return has_app(id);
+    case SovdEntityType::FUNCTION:
+      return has_function(id);
+    case SovdEntityType::SERVER:
+    case SovdEntityType::UNKNOWN:
+    default:
+      return false;
   }
-  if (const uint32_t * slot = app_index_.find(id); slot && apps_.is_live(*slot)) {
-    return EntityRef{SovdEntityType::APP, *slot};
-  }
-  if (const uint32_t * slot = area_index_.find(id); slot && areas_.is_live(*slot)) {
-    return EntityRef{SovdEntityType::AREA, *slot};
-  }
-  if (const uint32_t * slot = function_index_.find(id); slot && functions_.is_live(*slot)) {
-    return EntityRef{SovdEntityType::FUNCTION, *slot};
-  }
-
-  return std::nullopt;
 }
 
-SovdEntityType ThreadSafeEntityCache::get_entity_type(const std::string & id) const {
-  auto ref = find_entity(id);
-  return ref ? ref->type : SovdEntityType::UNKNOWN;
+std::vector<SovdEntityType> ThreadSafeEntityCache::entity_types_of(const std::string & id) const {
+  std::shared_lock lock(mutex_);
+  std::vector<SovdEntityType> types;
+  const uint32_t * slot = component_index_.find(id);
+  if (slot && components_.is_live(*slot)) {
+    types.push_back(SovdEntityType::COMPONENT);
+  }
+  slot = app_index_.find(id);
+  if (slot && apps_.is_live(*slot)) {
+    types.push_back(SovdEntityType::APP);
+  }
+  slot = area_index_.find(id);
+  if (slot && areas_.is_live(*slot)) {
+    types.push_back(SovdEntityType::AREA);
+  }
+  slot = function_index_.find(id);
+  if (slot && functions_.is_live(*slot)) {
+    types.push_back(SovdEntityType::FUNCTION);
+  }
+  return types;
 }
 
 // ============================================================================
@@ -568,6 +628,7 @@ AggregatedOperations ThreadSafeEntityCache::get_app_operations(const std::string
   result.services = app.services;
   result.actions = app.actions;
   result.source_ids.push_back(app_id);
+  result.source_types.push_back(SovdEntityType::APP);
 
   return result;
 }
@@ -582,15 +643,16 @@ AggregatedOperations ThreadSafeEntityCache::get_component_operations(const std::
     return result;
   }
 
-  std::unordered_set<std::string> seen_paths;
+  std::unordered_set<std::string> seen_service_paths;
+  std::unordered_set<std::string> seen_action_paths;
 
   // Add component's own operations first
-  collect_operations_from_component(*comp_slot, seen_paths, result);
+  collect_operations_from_component(*comp_slot, seen_service_paths, seen_action_paths, result);
 
   // Add operations from hosted apps
   const std::vector<uint32_t> * app_slots = component_to_apps_.find(component_id);
   if (app_slots) {
-    collect_operations_from_apps(*app_slots, seen_paths, result);
+    collect_operations_from_apps(*app_slots, seen_service_paths, seen_action_paths, result);
     // Mark as aggregated if we collected from apps
     if (!app_slots->empty()) {
       result.is_aggregated = true;
@@ -611,7 +673,8 @@ AggregatedOperations ThreadSafeEntityCache::get_area_operations(const std::strin
     return result;
   }
 
-  std::unordered_set<std::string> seen_paths;
+  std::unordered_set<std::string> seen_service_paths;
+  std::unordered_set<std::string> seen_action_paths;
 
   // Get all components in this area
   const std::vector<uint32_t> * comp_slots = area_to_components_.find(area_id);
@@ -624,12 +687,12 @@ AggregatedOperations ThreadSafeEntityCache::get_area_operations(const std::strin
       const auto & comp = components_[comp_slot];
 
       // Add component's own operations
-      collect_operations_from_component(comp_slot, seen_paths, result);
+      collect_operations_from_component(comp_slot, seen_service_paths, seen_action_paths, result);
 
       // Add operations from component's apps
       const std::vector<uint32_t> * app_slots = component_to_apps_.find(comp.id);
       if (app_slots) {
-        collect_operations_from_apps(*app_slots, seen_paths, result);
+        collect_operations_from_apps(*app_slots, seen_service_paths, seen_action_paths, result);
       }
     }
   }
@@ -648,12 +711,13 @@ AggregatedOperations ThreadSafeEntityCache::get_function_operations(const std::s
     return result;
   }
 
-  std::unordered_set<std::string> seen_paths;
+  std::unordered_set<std::string> seen_service_paths;
+  std::unordered_set<std::string> seen_action_paths;
 
   // Get all apps implementing this function
   const std::vector<uint32_t> * app_slots = function_to_apps_.find(function_id);
   if (app_slots) {
-    collect_operations_from_apps(*app_slots, seen_paths, result);
+    collect_operations_from_apps(*app_slots, seen_service_paths, seen_action_paths, result);
   }
 
   return result;
@@ -663,14 +727,9 @@ AggregatedOperations ThreadSafeEntityCache::get_function_operations(const std::s
 // Configuration aggregation methods
 // ============================================================================
 
-AggregatedConfigurations ThreadSafeEntityCache::get_entity_configurations(const std::string & entity_id) const {
-  // Find entity by ID - O(1) lookups in each index
-  auto entity = find_entity(entity_id);
-  if (!entity) {
-    return {};
-  }
-
-  switch (entity->type) {
+AggregatedConfigurations ThreadSafeEntityCache::get_entity_configurations(SovdEntityType type,
+                                                                          const std::string & entity_id) const {
+  switch (type) {
     case SovdEntityType::APP:
       return get_app_configurations(entity_id);
     case SovdEntityType::COMPONENT:
@@ -1011,8 +1070,21 @@ void ThreadSafeEntityCache::rebuild_relationship_indexes() {
   // word, so a Function hosting a Component reported none of that Component's
   // resources. Both halves are indexed now; a host id that resolves to neither
   // is still skipped, because there is nothing to point at.
+  //
+  // Each host is indexed once per Function. A Function listing one App twice
+  // hosts it once, and every collection over the Function's members walks this
+  // index: a host kept 200,000 times made each one scan that App's operations
+  // 200,000 times under the shared lock. The other indexes need no such guard:
+  // each is built from a single-valued field (an App's component, a
+  // Component's area or parent, an Area's parent), and reconcile keeps one
+  // slot per ID, so a slot is pushed at most once.
+  std::unordered_set<std::string> hosts_seen;
   functions_.for_each_live([&](uint32_t, const Function & func) {
+    hosts_seen.clear();
     for (const auto & host_id : func.hosts) {
+      if (!hosts_seen.insert(host_id).second) {
+        continue;
+      }
       const uint32_t * app_slot = app_index_.find(host_id);
       if (app_slot && apps_.is_live(*app_slot)) {
         function_to_apps_.get_or_create(func.id).push_back(*app_slot);
@@ -1026,9 +1098,9 @@ void ThreadSafeEntityCache::rebuild_relationship_indexes() {
   });
 }
 
-std::vector<std::string> ThreadSafeEntityCache::get_members(SovdEntityType type, const std::string & entity_id) const {
+std::vector<MemberRef> ThreadSafeEntityCache::get_members(SovdEntityType type, const std::string & entity_id) const {
   std::shared_lock lock(mutex_);
-  std::vector<std::string> members;
+  std::vector<MemberRef> members;
   std::unordered_set<std::string> seen;
 
   // One traversal for every grouping kind. Before this there were several, and
@@ -1041,10 +1113,14 @@ std::vector<std::string> ThreadSafeEntityCache::get_members(SovdEntityType type,
   // `seen` is not defensive bookkeeping. Component-parent cycles are known to
   // occur - the aggregation classifier handles them explicitly - and the
   // manifest validator only checks that a parent exists, not that the graph is
-  // acyclic.
-  const auto add = [&](const std::string & id) {
-    if (!id.empty() && seen.insert(id).second) {
-      members.push_back(id);
+  // acyclic. Keyed by type and id: an App sharing its Component's id is a
+  // member of its own, not a repeat of the Component.
+  const auto key = [](SovdEntityType member_type, const std::string & id) {
+    return to_string(member_type) + ":" + id;
+  };
+  const auto add = [&](SovdEntityType member_type, const std::string & id) {
+    if (!id.empty() && seen.insert(key(member_type, id)).second) {
+      members.push_back(MemberRef{member_type, id});
     }
   };
 
@@ -1053,17 +1129,17 @@ std::vector<std::string> ThreadSafeEntityCache::get_members(SovdEntityType type,
   std::function<void(const std::string &)> collect_area;
 
   collect_component = [&](const std::string & component_id) {
-    add(component_id);
+    add(SovdEntityType::COMPONENT, component_id);
     if (const std::vector<uint32_t> * app_slots = component_to_apps_.find(component_id)) {
       for (uint32_t slot : *app_slots) {
         if (apps_.is_live(slot)) {
-          add(apps_[slot].id);
+          add(SovdEntityType::APP, apps_[slot].id);
         }
       }
     }
     if (const std::vector<uint32_t> * child_slots = component_to_subcomponents_.find(component_id)) {
       for (uint32_t slot : *child_slots) {
-        if (components_.is_live(slot) && !seen.count(components_[slot].id)) {
+        if (components_.is_live(slot) && !seen.count(key(SovdEntityType::COMPONENT, components_[slot].id))) {
           collect_component(components_[slot].id);
         }
       }
@@ -1080,7 +1156,7 @@ std::vector<std::string> ThreadSafeEntityCache::get_members(SovdEntityType type,
     }
     if (const std::vector<uint32_t> * sub_slots = area_to_subareas_.find(area_id)) {
       for (uint32_t slot : *sub_slots) {
-        if (areas_.is_live(slot) && seen.insert("area:" + areas_[slot].id).second) {
+        if (areas_.is_live(slot) && seen.insert(key(SovdEntityType::AREA, areas_[slot].id)).second) {
           collect_area(areas_[slot].id);
         }
       }
@@ -1089,7 +1165,7 @@ std::vector<std::string> ThreadSafeEntityCache::get_members(SovdEntityType type,
 
   switch (type) {
     case SovdEntityType::AREA:
-      seen.insert("area:" + entity_id);
+      seen.insert(key(SovdEntityType::AREA, entity_id));
       collect_area(entity_id);
       break;
     case SovdEntityType::COMPONENT:
@@ -1102,7 +1178,7 @@ std::vector<std::string> ThreadSafeEntityCache::get_members(SovdEntityType type,
       if (const std::vector<uint32_t> * app_slots = function_to_apps_.find(entity_id)) {
         for (uint32_t slot : *app_slots) {
           if (apps_.is_live(slot)) {
-            add(apps_[slot].id);
+            add(SovdEntityType::APP, apps_[slot].id);
           }
         }
       }
@@ -1121,7 +1197,7 @@ std::vector<std::string> ThreadSafeEntityCache::get_members(SovdEntityType type,
       // against one needs no traversal and no special case of its own. Listed
       // rather than defaulted because the build treats an unhandled enumerator
       // as an error, which is what makes a new entity type surface here.
-      add(entity_id);
+      add(type, entity_id);
       break;
   }
 
@@ -1157,7 +1233,8 @@ void ThreadSafeEntityCache::rebuild_operation_index() {
 // ============================================================================
 
 void ThreadSafeEntityCache::collect_operations_from_apps(const std::vector<uint32_t> & app_slots,
-                                                         std::unordered_set<std::string> & seen_paths,
+                                                         std::unordered_set<std::string> & seen_service_paths,
+                                                         std::unordered_set<std::string> & seen_action_paths,
                                                          AggregatedOperations & result) const {
   for (uint32_t slot : app_slots) {
     if (!apps_.is_live(slot)) {
@@ -1165,24 +1242,29 @@ void ThreadSafeEntityCache::collect_operations_from_apps(const std::vector<uint3
     }
     const auto & app = apps_[slot];
     result.source_ids.push_back(app.id);
+    result.source_types.push_back(SovdEntityType::APP);
 
+    // A path another member already listed for the same kind is listed once,
+    // and the App is one more owner of it: on another gateway's graph it is
+    // another operation.
     for (const auto & svc : app.services) {
-      if (seen_paths.insert(svc.full_path).second) {
+      if (seen_service_paths.insert(svc.full_path).second) {
         result.services.push_back(svc);
-        result.owner_by_path.emplace(svc.full_path, app.id);
       }
+      result.add_owner(OperationKind::SERVICE, svc.full_path, MemberRef{SovdEntityType::APP, app.id});
     }
     for (const auto & act : app.actions) {
-      if (seen_paths.insert(act.full_path).second) {
+      if (seen_action_paths.insert(act.full_path).second) {
         result.actions.push_back(act);
-        result.owner_by_path.emplace(act.full_path, app.id);
       }
+      result.add_owner(OperationKind::ACTION, act.full_path, MemberRef{SovdEntityType::APP, app.id});
     }
   }
 }
 
 void ThreadSafeEntityCache::collect_operations_from_component(uint32_t comp_slot,
-                                                              std::unordered_set<std::string> & seen_paths,
+                                                              std::unordered_set<std::string> & seen_service_paths,
+                                                              std::unordered_set<std::string> & seen_action_paths,
                                                               AggregatedOperations & result) const {
   if (!components_.is_live(comp_slot)) {
     return;
@@ -1190,18 +1272,19 @@ void ThreadSafeEntityCache::collect_operations_from_component(uint32_t comp_slot
 
   const auto & comp = components_[comp_slot];
   result.source_ids.push_back(comp.id);
+  result.source_types.push_back(SovdEntityType::COMPONENT);
 
   for (const auto & svc : comp.services) {
-    if (seen_paths.insert(svc.full_path).second) {
+    if (seen_service_paths.insert(svc.full_path).second) {
       result.services.push_back(svc);
-      result.owner_by_path.emplace(svc.full_path, comp.id);
     }
+    result.add_owner(OperationKind::SERVICE, svc.full_path, MemberRef{SovdEntityType::COMPONENT, comp.id});
   }
   for (const auto & act : comp.actions) {
-    if (seen_paths.insert(act.full_path).second) {
+    if (seen_action_paths.insert(act.full_path).second) {
       result.actions.push_back(act);
-      result.owner_by_path.emplace(act.full_path, comp.id);
     }
+    result.add_owner(OperationKind::ACTION, act.full_path, MemberRef{SovdEntityType::COMPONENT, comp.id});
   }
 }
 
@@ -1209,15 +1292,9 @@ void ThreadSafeEntityCache::collect_operations_from_component(uint32_t comp_slot
 // Data aggregation methods
 // ============================================================================
 
-AggregatedData ThreadSafeEntityCache::get_entity_data(const std::string & entity_id) const {
-  // find_entity takes its own lock, so we don't need one here
-  auto entity_ref = find_entity(entity_id);
-  if (!entity_ref) {
-    return {};
-  }
-
+AggregatedData ThreadSafeEntityCache::get_entity_data(SovdEntityType type, const std::string & entity_id) const {
   // Each get_*_data method takes its own lock
-  switch (entity_ref->type) {
+  switch (type) {
     case SovdEntityType::APP:
       return get_app_data(entity_id);
     case SovdEntityType::COMPONENT:
@@ -1289,6 +1366,7 @@ AggregatedData ThreadSafeEntityCache::get_area_data(const std::string & area_id)
   result.aggregation_level = "area";
   result.is_aggregated = true;
   result.source_ids.push_back(area_id);
+  result.source_types.push_back(SovdEntityType::AREA);
 
   std::unordered_set<std::string> seen_topics;
 
@@ -1351,6 +1429,7 @@ AggregatedData ThreadSafeEntityCache::get_function_data(const std::string & func
   result.aggregation_level = "function";
   result.is_aggregated = true;
   result.source_ids.push_back(function_id);
+  result.source_types.push_back(SovdEntityType::FUNCTION);
 
   std::unordered_set<std::string> seen_topics;
 
@@ -1375,6 +1454,7 @@ void ThreadSafeEntityCache::collect_topics_from_app(uint32_t app_slot, std::unor
 
   const auto & app = apps_[app_slot];
   result.source_ids.push_back(app.id);
+  result.source_types.push_back(SovdEntityType::APP);
 
   // Record this app against every topic it touches, whichever side it is on.
   // A topic seen from both sides stays one item, so its owner list is what
@@ -1438,6 +1518,7 @@ void ThreadSafeEntityCache::collect_topics_from_component(uint32_t comp_slot,
 
   const auto & comp = components_[comp_slot];
   result.source_ids.push_back(comp.id);
+  result.source_types.push_back(SovdEntityType::COMPONENT);
 
   // Publishers
   for (const auto & topic : comp.topics.publishes) {

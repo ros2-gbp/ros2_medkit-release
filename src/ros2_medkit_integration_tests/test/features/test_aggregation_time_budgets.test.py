@@ -49,7 +49,6 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing.actions
 import requests
@@ -211,7 +210,8 @@ def generate_test_description():
         generous_gateway,
         tight_gateway,
         peer_gateway,
-        TimerAction(period=2.0, actions=[slow_service, lidar]),
+        slow_service,
+        lidar,
         launch_testing.actions.ReadyToTest(),
     ])
 
@@ -390,14 +390,18 @@ class AggregationTimeBudgetsTest(unittest.TestCase):
         raise AssertionError(f'{LIDAR_APP} offers no scan resource; saw {ids}')
 
     def _ranges_of(self, payload):
-        """Pull the LaserScan ranges array out of a data read, whatever wraps it."""
+        """Pull the LaserScan ranges array out of a data read, whatever wraps it.
+
+        Not from `x-medkit`: its `type_info.default_value` is a LaserScan too,
+        with `ranges: []`.
+        """
         stack = [payload]
         while stack:
             node = stack.pop()
             if isinstance(node, dict):
                 if isinstance(node.get('ranges'), list):
                     return node['ranges']
-                stack.extend(node.values())
+                stack.extend(v for k, v in node.items() if k != 'x-medkit')
         raise AssertionError(f'no ranges array in the response: {str(payload)[:300]}')
 
 
