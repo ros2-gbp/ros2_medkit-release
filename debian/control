@@ -1,0 +1,12 @@
+Source: ros-humble-ros2-medkit-husarion-ugv
+Section: misc
+Priority: optional
+Maintainer: "bburda" <bartoszburda93@gmail.com>
+Build-Depends: debhelper (>= 9.0.0), nlohmann-json3-dev, ros-humble-ament-cmake, ros-humble-ament-cmake-clang-format <!nocheck>, ros-humble-ament-lint-auto <!nocheck>, ros-humble-ament-lint-common <!nocheck>, ros-humble-husarion-ugv-msgs, ros-humble-rclcpp, ros-humble-ros2-medkit-cmake, ros-humble-ros2-medkit-fault-reporter, ros-humble-ros2-medkit-gateway, ros-humble-ros2-medkit-msgs, ros-humble-sensor-msgs, ros-humble-std-msgs, ros-humble-ros-workspace
+Homepage: https://index.ros.org/p/ros2_medkit_husarion_ugv/#humble
+Standards-Version: 3.9.2
+
+Package: ros-humble-ros2-medkit-husarion-ugv
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, nlohmann-json3-dev, ros-humble-husarion-ugv-msgs, ros-humble-rclcpp, ros-humble-ros2-medkit-fault-reporter, ros-humble-ros2-medkit-gateway, ros-humble-ros2-medkit-msgs, ros-humble-sensor-msgs, ros-humble-std-msgs, ros-humble-ros-workspace
+Description: Gateway plugin for ros2_medkit that shows a Husarion UGV (Panther, Lynx) as SOVD components with data and faults
