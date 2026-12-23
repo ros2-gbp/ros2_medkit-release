@@ -29,6 +29,10 @@
 namespace ros2_medkit_gateway {
 
 namespace {
+// Set while this thread delivers the data changes of one iterate, so they are
+// evaluated in one pass after it and not one by one.
+thread_local bool t_collecting_changes = false;
+thread_local bool t_changes_collected = false;
 inline rclcpp::Logger opcua_poller_logger() {
   static auto logger = rclcpp::get_logger("opcua.poller");
   return logger;
@@ -115,44 +119,44 @@ std::string variant_to_display(const opcua::Variant & v) {
   if (v.isEmpty()) {
     return "";
   }
-  if (v.isType<opcua::LocalizedText>()) {
+  if (v.isScalar() && v.isType<opcua::LocalizedText>()) {
     return std::string(v.getScalarCopy<opcua::LocalizedText>().getText());
   }
-  if (v.isType<opcua::String>()) {
+  if (v.isScalar() && v.isType<opcua::String>()) {
     return std::string(v.getScalarCopy<opcua::String>());
   }
-  if (v.isType<bool>()) {
+  if (v.isScalar() && v.isType<bool>()) {
     return v.getScalarCopy<bool>() ? "true" : "false";
   }
-  if (v.isType<int16_t>()) {
+  if (v.isScalar() && v.isType<int16_t>()) {
     return std::to_string(v.getScalarCopy<int16_t>());
   }
-  if (v.isType<uint16_t>()) {
+  if (v.isScalar() && v.isType<uint16_t>()) {
     return std::to_string(v.getScalarCopy<uint16_t>());
   }
-  if (v.isType<int32_t>()) {
+  if (v.isScalar() && v.isType<int32_t>()) {
     return std::to_string(v.getScalarCopy<int32_t>());
   }
-  if (v.isType<uint32_t>()) {
+  if (v.isScalar() && v.isType<uint32_t>()) {
     return std::to_string(v.getScalarCopy<uint32_t>());
   }
-  if (v.isType<int64_t>()) {
+  if (v.isScalar() && v.isType<int64_t>()) {
     return std::to_string(v.getScalarCopy<int64_t>());
   }
-  if (v.isType<float>()) {
+  if (v.isScalar() && v.isType<float>()) {
     return std::to_string(v.getScalarCopy<float>());
   }
-  if (v.isType<double>()) {
+  if (v.isScalar() && v.isType<double>()) {
     return std::to_string(v.getScalarCopy<double>());
   }
   return "";
 }
 
 std::string variant_to_string_scalar(const opcua::Variant & v) {
-  if (v.isType<opcua::String>()) {
+  if (v.isScalar() && v.isType<opcua::String>()) {
     return std::string(v.getScalarCopy<opcua::String>());
   }
-  if (v.isType<opcua::LocalizedText>()) {
+  if (v.isScalar() && v.isType<opcua::LocalizedText>()) {
     return std::string(v.getScalarCopy<opcua::LocalizedText>().getText());
   }
   return "";
@@ -161,7 +165,7 @@ std::string variant_to_string_scalar(const opcua::Variant & v) {
 // Extract a scalar of type T from a Variant, returning the default if absent.
 template <class T>
 T variant_or(const opcua::Variant & v, T fallback) {
-  if (v.isType<T>()) {
+  if (v.isScalar() && v.isType<T>()) {
     return v.getScalarCopy<T>();
   }
   return fallback;
@@ -169,11 +173,11 @@ T variant_or(const opcua::Variant & v, T fallback) {
 
 // Decode a LocalizedText event field to plain UTF-8 (Message uses LT).
 std::string variant_to_localized_text(const opcua::Variant & v) {
-  if (v.isType<opcua::LocalizedText>()) {
+  if (v.isScalar() && v.isType<opcua::LocalizedText>()) {
     auto lt = v.getScalarCopy<opcua::LocalizedText>();
     return std::string(lt.getText());
   }
-  if (v.isType<opcua::String>()) {
+  if (v.isScalar() && v.isType<opcua::String>()) {
     return std::string(v.getScalarCopy<opcua::String>());
   }
   return "";
@@ -241,7 +245,7 @@ void OpcuaPoller::start(const PollerConfig & config) {
   if (session_accepted) {
     // Try subscription mode first
     if (config_.prefer_subscriptions) {
-      setup_subscriptions();
+      read_and_subscribe();
     }
 
     // Issue #386: subscribe to native AlarmConditionType events. Independent
@@ -266,7 +270,7 @@ void OpcuaPoller::event_pump_loop() {
   // magnitude below the client requestTimeout.
   while (running_.load()) {
     if (client_.is_connected() && event_subscription_id_ != 0) {
-      client_.run_iterate(20);
+      iterate(20);
     }
     std::unique_lock<std::mutex> lock(stop_mutex_);
     stop_cv_.wait_for(lock, std::chrono::milliseconds(100), [this] {
@@ -290,6 +294,25 @@ void OpcuaPoller::stop() {
 PollSnapshot OpcuaPoller::snapshot() const {
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
   return snapshot_;
+}
+
+std::vector<const NodeMapEntry *> OpcuaPoller::readable_entries() const {
+  const uint64_t session = client_.connection_generation();
+  std::vector<const NodeMapEntry *> out;
+  out.reserve(node_map_.entries().size());
+  for (const auto & entry : node_map_.entries()) {
+    if (entry.resolved_on(session)) {
+      out.push_back(&entry);
+    }
+  }
+  return out;
+}
+
+void OpcuaPoller::forget_values(const std::vector<std::string> & node_ids) {
+  std::lock_guard<std::mutex> lock(snapshot_mutex_);
+  for (const auto & node_id : node_ids) {
+    snapshot_.values.erase(node_id);
+  }
 }
 
 std::optional<OpcuaValue> OpcuaPoller::get_value(const std::string & node_id_str) const {
@@ -332,6 +355,19 @@ void OpcuaPoller::set_poll_callback(PollCallback callback) {
   poll_callback_ = std::move(callback);
 }
 
+void OpcuaPoller::read_and_subscribe() {
+  // A subscription publishes its first values up to one subscription_interval_ms
+  // after it is created. The read fills the cache before the subscription exists,
+  // so no publish can carry a newer value than the read.
+  if (client_.is_connected()) {
+    // Set first, so detection takes the read as a data change.
+    // setup_subscriptions() clears it when subscribing fails.
+    using_subscriptions_ = true;
+    do_poll();
+  }
+  setup_subscriptions();
+}
+
 void OpcuaPoller::setup_subscriptions() {
   auto sub_id = client_.create_subscription(config_.subscription_interval_ms,
                                             [this](const std::string & nid, const OpcuaValue & val) {
@@ -344,8 +380,8 @@ void OpcuaPoller::setup_subscriptions() {
   }
 
   bool all_ok = true;
-  for (const auto & entry : node_map_.entries()) {
-    if (!client_.add_monitored_item(sub_id, entry.node_id)) {
+  for (const auto * entry : readable_entries()) {
+    if (!client_.add_monitored_item(sub_id, entry->node_id)) {
       all_ok = false;
       break;
     }
@@ -743,13 +779,14 @@ bool OpcuaPoller::should_clear_after_refresh(SovdAlarmStatus last_status, const 
 }
 
 // True when ANOTHER tracked condition instance carries the same fault_code and
-// is currently Confirmed. Siemens A&C mints a fresh ConditionId (GUID) for
-// every activation of the same Program_Alarm, so a stale instance's heal /
-// reconcile-clear races the new instance's raise; because fault_manager keys
-// by fault_code alone, letting the stale clear through would wipe the fault
-// the live instance just asserted (seen on a real 1505SP: CONFIRMED then
-// HEALED 170 us apart, alarm ends invisible). Caller must hold
-// conditions_mutex_.
+// is currently Confirmed. A server may mint a fresh ConditionId (GUID) for
+// every activation of the same alarm, so a stale instance's heal or
+// reconcile-clear races the new instance's raise. Both instances report under
+// the entity that owns the code (the node map keeps every code on one entity),
+// so they address one fault record, and letting the stale clear through would
+// clear the record the live instance just raised (seen on a real controller:
+// CONFIRMED then HEALED 170 us apart, the alarm ending invisible). Caller must
+// hold conditions_mutex_.
 bool OpcuaPoller::same_code_active_elsewhere_locked(const std::string & fault_code,
                                                     const std::string & condition_id_str) const {
   for (const auto & [cid, runtime] : conditions_) {
@@ -788,12 +825,12 @@ void OpcuaPoller::reconcile_after_read(const std::set<std::string> & seen, const
   dispatch_condition_clears(clears);
 }
 
-void OpcuaPoller::reconcile_after_refresh(const std::set<std::string> & seen) {
+void OpcuaPoller::reconcile_after_refresh(const std::string & source_id, const std::set<std::string> & seen) {
   std::vector<AlarmEventDelivery> clears;
   {
     std::unique_lock lock(conditions_mutex_);
     for (auto & [cid, runtime] : conditions_) {
-      if (!should_clear_after_refresh(runtime.last_status, cid, seen)) {
+      if (runtime.source_id != source_id || !should_clear_after_refresh(runtime.last_status, cid, seen)) {
         continue;
       }
       if (same_code_active_elsewhere_locked(runtime.fault_code, cid)) {
@@ -847,14 +884,16 @@ void OpcuaPoller::on_event(const AlarmEventConfig & cfg, const std::vector<opcua
   if (event_type.getNamespaceIndex() == 0 && event_type.getIdentifierType() == opcua::NodeIdType::Numeric) {
     auto numeric = event_type.getIdentifierAs<uint32_t>();
     if (numeric == kRefreshStartEventTypeId) {
-      refresh_seen_.clear();
-      condition_refresh_in_progress_.store(true, std::memory_order_release);
+      refresh_seen_[cfg.source_node_id_str].clear();
       return;
     }
     if (numeric == kRefreshEndEventTypeId) {
-      condition_refresh_in_progress_.store(false, std::memory_order_release);
-      reconcile_after_refresh(refresh_seen_);
-      refresh_seen_.clear();
+      auto burst = refresh_seen_.find(cfg.source_node_id_str);
+      if (burst != refresh_seen_.end()) {  // an End without its Start reconciles nothing
+        const std::set<std::string> seen = std::move(burst->second);
+        refresh_seen_.erase(burst);
+        reconcile_after_refresh(cfg.source_node_id_str, seen);
+      }
       return;
     }
   }
@@ -907,8 +946,8 @@ void OpcuaPoller::on_event(const AlarmEventConfig & cfg, const std::vector<opcua
   // A condition (re)reported inside a refresh burst is still active; remember it
   // so RefreshEnd does not clear it. Recorded before the field-count bail below
   // so even a partial-field replay counts as "seen".
-  if (condition_refresh_in_progress_.load(std::memory_order_acquire)) {
-    refresh_seen_.insert(condition_id.toString());
+  if (auto burst = refresh_seen_.find(cfg.source_node_id_str); burst != refresh_seen_.end()) {
+    burst->second.insert(condition_id.toString());
   }
 
   if (values.size() < kAlarmFieldCount) {
@@ -922,13 +961,13 @@ void OpcuaPoller::on_event(const AlarmEventConfig & cfg, const std::vector<opcua
   AlarmEventInput input;
   input.enabled_state = variant_or<bool>(values[kFieldEnabledState], true);
   input.active_state = variant_or<bool>(values[kFieldActiveState], false);
-  input.active_state_present = values[kFieldActiveState].isType<bool>();
+  input.active_state_present = values[kFieldActiveState].isScalar() && values[kFieldActiveState].isType<bool>();
   input.acked_state = variant_or<bool>(values[kFieldAckedState], false);
   input.confirmed_state = variant_or<bool>(values[kFieldConfirmedState], false);
 
   // ShelvingState.CurrentState.Id is itself a NodeId (one of i=2929/2930/
   // 2932). Anything other than Unshelved => alarm is operator-suppressed.
-  if (values[kFieldShelvingState].isType<opcua::NodeId>()) {
+  if (values[kFieldShelvingState].isScalar() && values[kFieldShelvingState].isType<opcua::NodeId>()) {
     auto shelv_state = values[kFieldShelvingState].getScalarCopy<opcua::NodeId>();
     // Treat as shelved only when ShelvingState/CurrentState/Id explicitly
     // points at TimedShelved (i=2930) or OneShotShelved (i=2932). A null /
@@ -946,7 +985,7 @@ void OpcuaPoller::on_event(const AlarmEventConfig & cfg, const std::vector<opcua
   // BranchId is a NodeId; null branch maps to identifier i=0 in namespace
   // 0. Either an empty NodeId (server omitted) or the canonical null
   // counts as "live state" for the bridge.
-  if (values[kFieldBranchId].isType<opcua::NodeId>()) {
+  if (values[kFieldBranchId].isScalar() && values[kFieldBranchId].isType<opcua::NodeId>()) {
     auto branch = values[kFieldBranchId].getScalarCopy<opcua::NodeId>();
     bool is_null = branch.getNamespaceIndex() == 0 && branch.getIdentifierType() == opcua::NodeIdType::Numeric &&
                    branch.getIdentifierAs<uint32_t>() == 0u;
@@ -1078,7 +1117,7 @@ void OpcuaPoller::on_event(const AlarmEventConfig & cfg, const std::vector<opcua
   // Capture the live EventId for spec-compliant Acknowledge / Confirm.
   opcua::ByteString event_id;
   bool have_event_id = false;
-  if (values[kFieldEventId].isType<opcua::ByteString>()) {
+  if (values[kFieldEventId].isScalar() && values[kFieldEventId].isType<opcua::ByteString>()) {
     event_id = values[kFieldEventId].getScalarCopy<opcua::ByteString>();
     have_event_id = true;
   }
@@ -1195,7 +1234,32 @@ void OpcuaPoller::on_data_change(const std::string & node_id, const OpcuaValue &
     snapshot_.connected = true;
     snapshot_.poll_count++;
   }
+  if (t_collecting_changes) {
+    t_changes_collected = true;
+    return;
+  }
   evaluate_alarms(DetectionPipeline::Pass::kValues);
+}
+
+void OpcuaPoller::in_one_pass(const std::function<void()> & deliver) {
+  t_collecting_changes = true;
+  t_changes_collected = false;
+  try {
+    deliver();
+  } catch (...) {
+    t_collecting_changes = false;
+    throw;
+  }
+  t_collecting_changes = false;
+  if (t_changes_collected) {
+    evaluate_alarms(DetectionPipeline::Pass::kValues);
+  }
+}
+
+void OpcuaPoller::iterate(uint16_t timeout_ms) {
+  in_one_pass([this, timeout_ms] {
+    client_.run_iterate(timeout_ms);
+  });
 }
 
 bool OpcuaPoller::comms_lost_should_raise(bool enabled, bool already_raised,
@@ -1314,7 +1378,7 @@ void OpcuaPoller::poll_loop() {
         comms_lost_raised_ = false;
         comms_down_since_.reset();
         if (config_.prefer_subscriptions) {
-          setup_subscriptions();
+          read_and_subscribe();
         }
         // Re-subscribe to AlarmCondition events on the new session and re-fire
         // ConditionRefresh so conditions that changed state while the link was
@@ -1384,7 +1448,7 @@ void OpcuaPoller::poll_loop() {
     // Data-change subscriptions need the same pump: in subscription mode
     // do_poll() is skipped, so without it no value would ever arrive.
     if (event_subscription_id_ != 0 || using_subscriptions_.load()) {
-      client_.run_iterate(50);
+      iterate(50);
     }
 
     // Fire poll callback for value bridging.
@@ -1426,7 +1490,7 @@ void OpcuaPoller::poll_loop() {
       if (!client_.is_connected()) {
         break;
       }
-      client_.run_iterate(50);
+      iterate(50);
       // The iterate can find the link closed. The cached values are then no
       // longer observed, and a wait that ended on them would raise a fault the
       // reconnect keeps, so go back to the reconnect arm first.
@@ -1449,9 +1513,8 @@ void OpcuaPoller::poll_loop() {
 
 void OpcuaPoller::do_poll() {
   std::vector<opcua::NodeId> node_ids;
-  node_ids.reserve(node_map_.entries().size());
-  for (const auto & entry : node_map_.entries()) {
-    node_ids.push_back(entry.node_id);
+  for (const auto * entry : readable_entries()) {
+    node_ids.push_back(entry->node_id);
   }
 
   auto results = client_.read_values(node_ids);
