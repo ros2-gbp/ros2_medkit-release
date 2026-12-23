@@ -125,8 +125,12 @@ the node you meant, or drop the declaration.
 While this setting is ``true`` they are also left out of the linking report on
 ``GET /health`` - ``discovery.linking.orphan_count``, and the
 ``ros_node_fqns`` of the ``unmanifested_nodes`` warning raised under
-``unmanifested_nodes: error``: a node that can never be an App is not a node to
-declare in a manifest. That report exists only in ``hybrid`` mode, where
+``unmanifested_nodes: error`` - and so are the parameter client nodes the gateway
+process creates for itself, ``/_param_client_node``, ``/_graph_watchdog_param_client``
+(graph_watchdog) and ``/_param_beacon_node`` (param_beacon): runtime discovery
+never makes an App of these nodes, so they are not nodes to declare in a manifest. These three names are left out
+whoever created them, so ``/_graph_watchdog_param_client`` is also left out on a
+gateway that does not load graph_watchdog. That report exists only in ``hybrid`` mode, where
 manifest apps are linked to runtime nodes; ``runtime_only`` has no linking block
 at all.
 
@@ -140,6 +144,12 @@ A gateway whose node name starts with ``_`` is the exception: runtime discovery
 hides that node like any other such node, so no runtime App carries those
 parameters. A declared App bound to it is judged by its id: one whose id does
 not start with ``_`` is served and carries the parameters.
+
+The gateway's own node is never in the linking report, whatever this setting:
+the manifest describes the stack the gateway diagnoses, not the gateway, so it
+is not a node to declare. A manifest App bound to it links it like any other
+node. Under ``unmanifested_nodes: ignore`` its namespace is hidden with the
+undeclared nodes' namespaces.
 
 Names and namespaces: each helper node is created in the gateway's namespace,
 and a node-local remap fixes its name. A process-wide namespace remap
@@ -155,9 +165,11 @@ the gateways share a node name and differ only in namespace. With runtime
 discovery and the same configuration, the gateways list the same Apps. A
 declared App bound to another gateway's helper node is judged by its id like
 any other declared App, so it is served, and no warning is logged. In
-``hybrid`` mode the linking report leaves out only the reporting gateway's own
-helper nodes. Another gateway's helper nodes count as undeclared, like any
-other hidden node such as ``_param_client_node``.
+``hybrid`` mode the linking report leaves out the reporting gateway's own node,
+its own helper nodes, ``/_param_client_node``, ``/_graph_watchdog_param_client``
+and ``/_param_beacon_node``, which the gateways that load the plugins create under
+those fixed names, and which are left out whoever created them. Another gateway's node and helper nodes count as undeclared, like any
+other hidden node.
 
 Give each gateway its own node name when several run on one ROS graph. With a
 shared name, the App id of a gateway outside the root namespace depends on the
@@ -422,6 +434,7 @@ without parsing prose.
      "discovery": {
        "mode": "hybrid",
        "strategy": "hybrid",
+       "refresh": {"passes": 12, "pending": false},
        "pipeline": {
          "layers": ["manifest", "runtime"],
          "total_entities": 9,
