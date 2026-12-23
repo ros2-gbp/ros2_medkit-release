@@ -109,13 +109,14 @@ class RecordingEventSink : public ros2_medkit_fault_manager::core::EventSink {
 
 class IgnoreCaptureHooks : public ros2_medkit_fault_manager::core::CaptureHooks {
  public:
-  ros2_medkit_fault_manager::core::CaptureResult capture_now(const std::string & code) override {
-    captured.push_back(code);
+  ros2_medkit_fault_manager::core::CaptureResult capture_now(const ros2_medkit_fault_manager::FaultId & id,
+                                                             uint8_t /*severity*/) override {
+    captured.push_back(id.fault_code);
     return {ros2_medkit_fault_manager::core::CaptureEnqueue::kAccepted, {}};
   }
-  void on_prefailed(const std::string & /*code*/) override {
+  void on_prefailed(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
   }
-  void on_cleared(const std::string & /*code*/) override {
+  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
   }
   std::vector<std::string> captured;
 };
@@ -154,17 +155,27 @@ class NoFaultTransport : public gw::FaultServiceTransport {
     hook(fault_code, source_id);
     return {true, {}, {}, gw::FaultFailure::Declined};
   }
-  // Once set, every list answers one fault whose occurrence_count grows with each call.
+  // Once set, every list answers one fault whose occurrence_count grows with each call. The codes `serve_detail`
+  // made answer are listed too, so a per-entity fault route can resolve their records.
   gw::FaultResult list_faults(const std::string & /*source_id*/, bool /*include_prefailed*/, bool /*include_confirmed*/,
                               bool /*include_cleared*/, bool /*include_healed*/, bool /*include_muted*/,
                               bool /*include_clusters*/) override {
-    if (!reports_faults.load()) {
+    gw::json faults = gw::json::array();
+    {
+      std::lock_guard<std::mutex> lock(detail_mutex_);
+      for (const auto & [code, source] : detail_sources_) {
+        faults.push_back(served_fault(code, source));
+      }
+    }
+    if (reports_faults.load()) {
+      faults.push_back({{"fault_code", "CHECK_FAULT"},
+                        {"occurrence_count", ++list_calls},
+                        {"reporting_sources", gw::json::array({"hosted_app"})}});
+    }
+    if (faults.empty()) {
       return none();
     }
-    gw::json fault = {{"fault_code", "CHECK_FAULT"},
-                      {"occurrence_count", ++list_calls},
-                      {"reporting_sources", gw::json::array({"hosted_app"})}};
-    return {true, {{"faults", gw::json::array({fault})}}, {}, gw::FaultFailure::Declined};
+    return {true, {{"faults", faults}}, {}, gw::FaultFailure::Declined};
   }
   gw::FaultWithEnvJsonResult get_fault_with_env(const std::string & fault_code,
                                                 const std::string & /*source_id*/) override {
@@ -173,12 +184,10 @@ class NoFaultTransport : public gw::FaultServiceTransport {
     if (it == detail_sources_.end()) {
       return {false, "not supported", {}, gw::FaultFailure::Unavailable};
     }
-    const gw::json fault = {{"fault_code", fault_code},
-                            {"severity", 2},
-                            {"status", "CONFIRMED"},
-                            {"occurrence_count", 1},
-                            {"reporting_sources", gw::json::array({it->second})}};
-    return {true, {}, {{"fault", fault}, {"environment_data", gw::json::object()}}, gw::FaultFailure::Declined};
+    return {true,
+            {},
+            {{"fault", served_fault(fault_code, it->second)}, {"environment_data", gw::json::object()}},
+            gw::FaultFailure::Declined};
   }
   // Makes the detail of `fault_code` answer, reported by `source`.
   void serve_detail(const std::string & fault_code, const std::string & source) {
@@ -188,21 +197,26 @@ class NoFaultTransport : public gw::FaultServiceTransport {
   gw::FaultResult get_fault(const std::string & /*fault_code*/, const std::string & /*source_id*/) override {
     return none();
   }
-  gw::FaultResult clear_fault(const std::string & /*fault_code*/, bool /*skip_correlation_auto_clear*/) override {
+  gw::FaultResult clear_fault(const std::string & /*fault_code*/, const std::string & /*source_id*/,
+                              bool /*skip_correlation_auto_clear*/) override {
     if (!on_report_set()) {
       return none();
     }
     ++clears;
     return {true, {}, {}, gw::FaultFailure::Declined};
   }
-  gw::FaultResult get_snapshots(const std::string & /*fault_code*/, const std::string & /*topic*/) override {
+  gw::FaultResult get_snapshots(const std::string & /*fault_code*/, const std::string & /*source_id*/,
+                                const std::string & /*topic*/) override {
     return none();
   }
-  gw::FaultResult get_rosbag(const std::string & /*fault_code*/) override {
+  gw::FaultResult get_rosbag(const std::string & /*id*/, const std::string & /*source_id*/) override {
     return none();
   }
-  gw::FaultResult list_rosbags(const std::string & /*entity_fqn*/) override {
+  gw::FaultResult list_rosbags(const std::string & /*entity_fqn*/, bool /*all_recordings*/) override {
     return none();
+  }
+  std::string fault_manager_fqn() const override {
+    return "/fault_manager";
   }
   bool wait_for_services(std::chrono::duration<double> /*timeout*/) override {
     return false;
@@ -234,6 +248,14 @@ class NoFaultTransport : public gw::FaultServiceTransport {
   std::map<std::string, std::string> detail_sources_;
   static gw::FaultResult none() {
     return {false, {}, "not supported", gw::FaultFailure::Unavailable};
+  }
+  // The record `serve_detail` makes answer: confirmed, owned by `source`.
+  static gw::json served_fault(const std::string & fault_code, const std::string & source) {
+    return {{"fault_code", fault_code},
+            {"severity", 2},
+            {"status", "CONFIRMED"},
+            {"occurrence_count", 1},
+            {"reporting_sources", gw::json::array({source})}};
   }
 };
 
@@ -503,6 +525,9 @@ class EmptyDiscovery : public gw::EntityDiscovery {
   std::optional<gw::discovery::LinkingResult> get_linking_result() const override {
     return std::nullopt;
   }
+  gw::DiscoveryRefreshStatus get_refresh_status() const override {
+    return {};
+  }
   gw::discovery::ManifestConfig get_manifest_config() const override {
     return {};
   }
@@ -611,13 +636,17 @@ class MinimalServices : public gw::GatewayServices {
   NoFaultTransport & fault_transport() {
     return *fault_transport_;
   }
-  // Plugins exist only after this call; the plugin owns the entity ids it is given.
-  CheckDataPlugin & add_data_plugin(const std::vector<std::string> & owned_entities) {
+  // Plugins exist only after this call; the plugin owns the apps it is given.
+  CheckDataPlugin & add_data_plugin(const std::vector<std::string> & owned_apps) {
     plugins_ = std::make_unique<gw::PluginManager>();
     auto plugin = std::make_unique<CheckDataPlugin>();
     auto & ref = *plugin;
     plugins_->add_plugin(std::move(plugin));
-    plugins_->register_entity_ownership("check_plugin", owned_entities);
+    std::vector<gw::MemberRef> owned;
+    for (const auto & id : owned_apps) {
+      owned.push_back({gw::SovdEntityType::APP, id});
+    }
+    plugins_->register_entity_ownership("check_plugin", owned);
     return ref;
   }
   void set_freeze_frames(gw::FreezeFrameSource * source) {
@@ -871,7 +900,7 @@ std::pair<bool, bool> share_one_event_source() {
   stream_done = true;
   reader.join();
   const bool framed = wait_until([&] {
-    return !capture->frames_for("SHARED_1").empty();
+    return !capture->frames_for("SHARED_1", "plugin_app").empty();
   });
   return {sse_seen.load(), framed};
 }
@@ -939,9 +968,9 @@ bool check_lock_reaping() {
     auto acquired = client.Post("/api/v1/apps/lock_app/locks", httplib::Headers{{"X-Client-Id", "check_client"}},
                                 lock_body.dump(), "application/json");
     ok &= check(acquired && acquired->status == 201, "a lock with a one second expiry is acquired over HTTP");
-    ok &= check(locks.get_lock("lock_app").has_value(), "the lock is held before it expires");
+    ok &= check(locks.get_lock(gw::SovdEntityType::APP, "lock_app").has_value(), "the lock is held before it expires");
     const bool lock_gone = wait_until([&] {
-      return !locks.get_lock("lock_app").has_value();
+      return !locks.get_lock(gw::SovdEntityType::APP, "lock_app").has_value();
     });
     ok &= check(lock_gone, "the expired lock is gone");
     const bool sub_gone = wait_until([&] {
@@ -1232,7 +1261,7 @@ bool check_triggers() {
   });
   ok &= check(fault_fired, "a confirmation from the host's event source fires the fault trigger");
   ok &= check(capture && wait_until([&] {
-                return !capture->frames_for("TRIGGER_FAULT").empty();
+                return !capture->frames_for("TRIGGER_FAULT", "plugin_app").empty();
               }),
               "the freeze-frame capture on the same source holds a frame for the confirmation");
   if (fault_fired) {
@@ -1328,7 +1357,7 @@ bool check_plugin_context_and_fault_triggers() {
       {gw::PluginConfig{"check_context_plugin", CHECK_CONTEXT_PLUGIN_PATH, nlohmann::json::object()}});
   ok &= check(loaded == 1, "the core PluginManager loads a plugin built without ROS");
   plugins.configure_plugins();
-  plugins.register_entity_ownership("check_context_plugin", {"plugin_app"});
+  plugins.register_entity_ownership("check_context_plugin", {{gw::SovdEntityType::APP, "plugin_app"}});
   gw::ResourceChangeNotifier notifier;
   gw::ConditionRegistry conditions;
   std::atomic<int> notified{0};
@@ -1475,7 +1504,7 @@ bool check_plugin_context_and_fault_triggers() {
   stream_done = true;
   stream.join();
   ok &= check(wait_until([&] {
-                return !capture->frames_for("SPEED_HIGH").empty();
+                return !capture->frames_for("SPEED_HIGH", "plugin_app").empty();
               }),
               "the freeze-frame capture gets the same confirmation");
   const auto detail = client.Get("/api/v1/apps/plugin_app/faults/SPEED_HIGH");
@@ -1502,6 +1531,7 @@ static int run() {
   cfg.default_threshold = 2;
   core::ReporterCore reporter("no_ros", cfg, [&sunk](const ros2_medkit::fault_detection::FaultReport &) {
     ++sunk;
+    return true;
   });
 
   bool ok = true;
@@ -1524,8 +1554,8 @@ static int run() {
     fm::SqliteFaultStorage storage(db_path.string(), sink);
     fm::DebounceConfig debounce;
     debounce.confirmation_threshold = -1;
-    ok &= check(storage.report_fault_event("NO_ROS_FAULT", fd::ReportKind::kFailed, fd::severity::kError, "d", "/src",
-                                           1000000000LL, debounce),
+    ok &= check(storage.report_fault_event(fm::FaultId{"NO_ROS_FAULT", fm::kSharedOwner}, fd::ReportKind::kFailed,
+                                           fd::severity::kError, "d", "/src", 1000000000LL, debounce),
                 "a FAILED report creates the fault");
     const auto faults = storage.list_faults(false, 0, {});
     ok &= check(faults.size() == 1, "list_faults returns one record");
@@ -1596,7 +1626,7 @@ static int run() {
                   "core list returns the fault CONFIRMED");
       ok &= check(events.types.size() == 1 && events.types[0] == fd::fault_event_type::kConfirmed,
                   "the sink saw exactly one fault_confirmed");
-      const auto cleared = fault_core.clear("CORE_FAULT", false);
+      const auto cleared = fault_core.clear("CORE_FAULT", "", false);
       ok &= check(cleared.success, "core clear succeeds");
       ok &= check(events.types.size() == 2 && events.types[1] == fd::fault_event_type::kCleared,
                   "the sink saw fault_cleared after the clear");
@@ -1826,7 +1856,7 @@ static int run() {
       plugin.speed = 10;
       events.confirm("FF_1", "plugin_app");
       ok &= check(wait_until([&] {
-                    return !capture->frames_for("FF_1").empty();
+                    return !capture->frames_for("FF_1", "plugin_app").empty();
                   }),
                   "a fault confirmation for a plugin-served entity is captured");
       plugin.speed = 99;
@@ -1843,10 +1873,10 @@ static int run() {
       events.confirm("FF_HOSTED", "hosted_app");
       events.confirm("FF_2", "plugin_app");
       ok &= check(wait_until([&] {
-                    return !capture->frames_for("FF_2").empty();
+                    return !capture->frames_for("FF_2", "plugin_app").empty();
                   }),
                   "a second fault is captured");
-      ok &= check(capture->frames_for("FF_HOSTED").empty() &&
+      ok &= check(capture->frames_for("FF_HOSTED", "hosted_app").empty() &&
                       freeze_frame_of(detail_of("hosted_app", "FF_HOSTED").second, "hosted_app").is_null(),
                   "an entity no plugin serves gets no freeze_frame");
 
@@ -1854,13 +1884,14 @@ static int run() {
       plugin.speed = 30;
       events.confirm("FF_3", "plugin_app");
       ok &= check(wait_until([&] {
-                    return !capture->frames_for("FF_3").empty();
+                    return !capture->frames_for("FF_3", "plugin_app").empty();
                   }),
                   "a third fault is captured");
-      ok &= check(capture->frames_for("FF_1").empty() &&
+      ok &= check(capture->frames_for("FF_1", "plugin_app").empty() &&
                       freeze_frame_of(detail_of("plugin_app", "FF_1").second, "plugin_app").is_null(),
                   "past max_faults the oldest fault's frames are evicted");
-      ok &= check(!capture->frames_for("FF_2").empty() && !capture->frames_for("FF_3").empty(),
+      ok &= check(!capture->frames_for("FF_2", "plugin_app").empty() &&
+                      !capture->frames_for("FF_3", "plugin_app").empty(),
                   "the newer faults keep their frames");
 
       // A re-confirmation takes a new frame.
@@ -2046,7 +2077,8 @@ static int run() {
 
     MinimalServices sampler_only;
     sampler_only.sampler_registry()->register_sampler(
-        "x-check", [](const std::string &, const std::string &) -> tl::expected<nlohmann::json, std::string> {
+        "x-check",
+        [](gw::SovdEntityType, const std::string &, const std::string &) -> tl::expected<nlohmann::json, std::string> {
           return nlohmann::json::object();
         });
     const auto sampler_caps = root_capabilities(sampler_only);
