@@ -14,24 +14,36 @@
 
 #include <poll.h>
 #include <pthread.h>
-#include <sys/eventfd.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#else
+#include <fcntl.h>
+#include <sys/select.h>
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 #include <rclcpp/rclcpp.hpp>
 
+#include "ros2_medkit_gateway/core/callback_activity.hpp"
 #include "ros2_medkit_gateway/core/thread_pool_config.hpp"
 #include "ros2_medkit_gateway/data/ros2_topic_data_provider.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
@@ -147,9 +159,9 @@ sigset_t shutdown_signal_set() {
 // a thread parked in a mutex wait runs only once that thread gets the mutex.
 class ShutdownSignalThread {
  public:
-  ShutdownSignalThread() : wake_fd_(eventfd(0, EFD_CLOEXEC)) {
+  ShutdownSignalThread() : wake_fd_(make_wake_fd(write_fd_)) {
     if (wake_fd_ < 0) {
-      throw std::runtime_error(std::string("could not create the signal thread eventfd: ") + std::strerror(errno));
+      throw std::runtime_error(std::string("could not create the signal thread wake fd: ") + std::strerror(errno));
     }
     sigset_t wait_mask;
     pthread_sigmask(SIG_BLOCK, nullptr, &wait_mask);
@@ -158,18 +170,18 @@ class ShutdownSignalThread {
     try {
       thread_ = std::thread(wait_for_signals, wake_fd_, wait_mask);
     } catch (...) {
-      close(wake_fd_);
+      close_wake_fds();
       throw;
     }
   }
 
-  // Woken by a write to the eventfd, never by a signal.
+  // Woken by a write to the wake fd, never by a signal.
   // The destroying thread then unblocks the signals, so one sent after the join still arrives.
   ~ShutdownSignalThread() {
     const uint64_t one = 1;
-    if (write(wake_fd_, &one, sizeof(one)) == static_cast<ssize_t>(sizeof(one))) {
+    if (write(write_fd_, &one, sizeof(one)) == static_cast<ssize_t>(sizeof(one))) {
       thread_.join();
-      close(wake_fd_);
+      close_wake_fds();
     } else {
       thread_.detach();  // it cannot be woken; it reads only its own copies
     }
@@ -183,18 +195,183 @@ class ShutdownSignalThread {
   ShutdownSignalThread & operator=(ShutdownSignalThread &&) = delete;
 
  private:
+  // Linux: an eventfd, read and written through the same descriptor. Elsewhere (macOS has no
+  // eventfd): a pipe, written at write_fd and waited on at the returned read end.
+  static int make_wake_fd(int & write_fd) {
+#ifdef __linux__
+    write_fd = eventfd(0, EFD_CLOEXEC);
+    return write_fd;
+#else
+    int fds[2];
+    if (pipe(fds) != 0) {
+      return -1;
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    write_fd = fds[1];
+    return fds[0];
+#endif
+  }
+
+  void close_wake_fds() {
+    close(wake_fd_);
+    if (write_fd_ != wake_fd_) {
+      close(write_fd_);
+    }
+  }
+
   static void wait_for_signals(int wake_fd, sigset_t wait_mask) {
-    // ppoll unblocks the signals only while it waits, so their handler runs inside it.
+    // ppoll / pselect unblock the signals only while they wait, so their handler runs inside them.
+#ifdef __linux__
     pollfd wake{wake_fd, POLLIN, 0};
     while (ppoll(&wake, 1, nullptr, &wait_mask) < 0) {
+#else
+    fd_set wake;
+    FD_ZERO(&wake);
+    FD_SET(wake_fd, &wake);
+    while (pselect(wake_fd + 1, &wake, nullptr, nullptr, nullptr, &wait_mask) < 0) {
+      FD_ZERO(&wake);
+      FD_SET(wake_fd, &wake);
+#endif
       if (errno != EINTR) {
-        fprintf(stderr, "[ros2_medkit_gateway] signal thread: ppoll failed: %s\n", std::strerror(errno));
+        fprintf(stderr, "[ros2_medkit_gateway] signal thread: wait failed: %s\n", std::strerror(errno));
         return;
       }
     }
   }
 
+  int write_fd_ = -1;
   int wake_fd_;
+  std::thread thread_;
+};
+
+// After a shutdown, executor.spin() returns once every executor thread is back from its callback,
+// then main() tears the gateway down step by step. When finish() has not been called `after` the
+// shutdown began, this prints once the step main() is in, which gateway timer callbacks are still
+// running and the state of every thread. It writes to stderr itself, not
+// through the ROS logger: a thread stuck while logging holds the logging mutex.
+class ShutdownStallReport {
+ public:
+  ShutdownStallReport(rclcpp::Context::SharedPtr context, const ros2_medkit_gateway::CallbackActivity & activity,
+                      std::chrono::seconds after)
+    : context_(std::move(context)), activity_(activity), after_(after) {
+    // The thread first: if it cannot start, no callback is left holding a dangling `this`.
+    thread_ = std::thread([this] {
+      run();
+    });
+    try {
+      handle_ = context_->add_pre_shutdown_callback([this] {
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          shutdown_at_ = std::chrono::steady_clock::now();
+          shutdown_ = true;
+        }
+        cv_.notify_all();
+      });
+    } catch (...) {
+      finish();
+      throw;
+    }
+  }
+
+  ~ShutdownStallReport() {
+    context_->remove_pre_shutdown_callback(handle_);
+    finish();
+  }
+
+  /// The teardown step main() is in. `name` must be a string literal.
+  void step(const char * name) {
+    step_.store(name);
+  }
+
+  /// Ends the wait; the report is not printed after this.
+  void finish() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      returned_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  ShutdownStallReport(const ShutdownStallReport &) = delete;
+  ShutdownStallReport & operator=(const ShutdownStallReport &) = delete;
+  ShutdownStallReport(ShutdownStallReport &&) = delete;
+  ShutdownStallReport & operator=(ShutdownStallReport &&) = delete;
+
+ private:
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [this] {
+      return shutdown_ || returned_;
+    });
+    if (cv_.wait_for(lock, after_, [this] {
+          return returned_;
+        })) {
+      return;
+    }
+    const auto shutdown_at = shutdown_at_;
+    lock.unlock();
+    try {
+      print(shutdown_at);
+    } catch (...) {
+      fprintf(stderr, "[ros2_medkit_gateway] shutdown: the stall report failed\n");
+    }
+  }
+
+  void print(std::chrono::steady_clock::time_point shutdown_at) const {
+    const auto now = std::chrono::steady_clock::now();
+    const auto seconds_since = [now](std::chrono::steady_clock::time_point t) {
+      return std::chrono::duration<double>(now - t).count();
+    };
+    fprintf(stderr, "[ros2_medkit_gateway] shutdown: still in %s %.1f s after the shutdown\n", step_.load(),
+            seconds_since(shutdown_at));
+    const auto running = activity_.running();
+    if (running.empty()) {
+      fprintf(stderr,
+              "[ros2_medkit_gateway] shutdown: no instrumented gateway timer is running; another timer, or a "
+              "subscription, service or plugin callback, may be\n");
+    }
+    for (const auto & entry : running) {
+      fprintf(stderr, "[ros2_medkit_gateway] shutdown: still running: %s on thread %ld for %.1f s\n", entry.name,
+              entry.tid, seconds_since(entry.since));
+    }
+#ifdef __linux__
+    std::error_code ec;
+    for (const auto & task : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+      const auto dir = task.path();
+      std::string comm;
+      std::string state;
+      std::string wchan;
+      std::ifstream(dir / "comm") >> comm;
+      std::ifstream status(dir / "status");
+      for (std::string line; std::getline(status, line);) {
+        if (line.rfind("State:", 0) == 0) {
+          const auto start = line.find_first_not_of(" \t", 6);
+          state = start == std::string::npos ? "" : line.substr(start);
+          break;
+        }
+      }
+      std::ifstream(dir / "wchan") >> wchan;
+      fprintf(stderr, "[ros2_medkit_gateway] shutdown: thread %s %s: %s, wchan %s\n", dir.filename().c_str(),
+              comm.c_str(), state.c_str(), wchan.empty() ? "?" : wchan.c_str());
+    }
+#endif
+    fflush(stderr);
+  }
+
+  rclcpp::Context::SharedPtr context_;
+  const ros2_medkit_gateway::CallbackActivity & activity_;
+  const std::chrono::seconds after_;
+  rclcpp::PreShutdownCallbackHandle handle_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool shutdown_{false};
+  bool returned_{false};
+  std::atomic<const char *> step_{"executor.spin()"};
+  std::chrono::steady_clock::time_point shutdown_at_;
   std::thread thread_;
 };
 
@@ -314,6 +491,13 @@ int main(int argc, char ** argv) {
     // A signal that arrived during startup is delivered once signal_thread waits, and shuts the
     // context down, so spin returns at once and the teardown below runs. init() with None already
     // counts as installed. signal_thread is joined when this scope ends, on every path.
+    // Built before signal_thread, so a shutdown signal always finds it waiting. The delay must stay
+    // below the time launch waits after SIGINT before it escalates: gateway.launch.py and
+    // gateway_https.launch.py use launch's default, SIGTERM after 5 s (which does not stop a
+    // stuck gateway) and SIGKILL 5 s later; launch_helpers.py sets sigterm_timeout to 30 s.
+    constexpr std::chrono::seconds kShutdownStallReportAfter{4};
+    ShutdownStallReport stall_report(node->get_node_base_interface()->get_context(), node->callback_activity(),
+                                     kShutdownStallReportAfter);
     rclcpp::uninstall_signal_handlers();
     if (!rclcpp::install_signal_handlers()) {
       throw std::runtime_error("could not install the rclcpp signal handlers");
@@ -353,15 +537,31 @@ int main(int argc, char ** argv) {
     //   5. reset sub_exec (joins worker, tears down internal subscription executor)
     //   6. remove the gateway node from the executor and drop our ref so
     //      ~GatewayNode runs with the executor still alive.
+    // Each step is named for the stall report: the gateway can also hang after spin() returned.
+    stall_report.step("node->stop_rest_server()");
     node->stop_rest_server();
+    stall_report.step("node->set_topic_data_provider(nullptr)");
     node->set_topic_data_provider(nullptr);
+    stall_report.step("node->shutdown_trigger_subscriber()");
     node->shutdown_trigger_subscriber();
+    stall_report.step("data_provider.reset()");
     data_provider.reset();
+    stall_report.step("sub_exec.reset()");
     sub_exec.reset();
+    stall_report.step("executor.remove_node()");
     executor.remove_node(node);
+    stall_report.step("node destructor");
     node.reset();
 
+    stall_report.step("rclcpp::shutdown()");
     rclcpp::shutdown();
+    stall_report.finish();
+  } catch (const ros2_medkit_gateway::StartStopped &) {
+    // A stop during the bind wait ends the start the way a stop during startup ends it: exit 0.
+    if (ros_inited && rclcpp::ok()) {
+      rclcpp::shutdown();
+    }
+    return 0;
   } catch (const std::exception & ex) {
     fprintf(stderr, "[ros2_medkit_gateway] Fatal exception in main: %s\n", ex.what());
     if (ros_inited && rclcpp::ok()) {

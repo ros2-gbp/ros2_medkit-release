@@ -29,6 +29,7 @@
 #   medkit_detect_compat_defs()         — Detect rclcpp/rosbag2 versions, set compat variables
 #   medkit_apply_compat_defs(target)    — Apply compile definitions to a target
 #   medkit_target_dependencies(target ...) - Drop-in ament_target_dependencies replacement
+#   medkit_link_std_filesystem(target)  - Link libstdc++fs where GCC needs it (GCC < 9.1)
 #
 # Variables set by medkit_detect_compat_defs():
 #   MEDKIT_RCLCPP_VERSION_MAJOR     — integer (16=Humble, 28=Jazzy, 32+=Lyrical)
@@ -37,39 +38,7 @@
 
 include_guard(GLOBAL)
 
-# ---------------------------------------------------------------------------
-# medkit_find_yaml_cpp()
-# ---------------------------------------------------------------------------
-# Jazzy's and Lyrical's yaml_cpp_vendor export a namespaced yaml-cpp::yaml-cpp
-# cmake target (Jazzy directly; Lyrical via its Findyaml-cpp.cmake module that
-# aliases the upstream yaml-cpp 0.8+ target). Humble's yaml_cpp_vendor bundles
-# yaml-cpp but does NOT export the cmake target. This macro creates an IMPORTED
-# INTERFACE target when find_package doesn't.
-#
-# Prerequisite: find_package(yaml_cpp_vendor REQUIRED) must be called before.
-# ---------------------------------------------------------------------------
-macro(medkit_find_yaml_cpp)
-  find_package(yaml-cpp QUIET)
-  if(NOT TARGET yaml-cpp::yaml-cpp)
-    find_library(_MEDKIT_YAML_CPP_LIB yaml-cpp)
-    find_path(_MEDKIT_YAML_CPP_INCLUDE yaml-cpp/yaml.h)
-    if(_MEDKIT_YAML_CPP_LIB AND _MEDKIT_YAML_CPP_INCLUDE)
-      add_library(yaml-cpp::yaml-cpp IMPORTED INTERFACE)
-      set_target_properties(yaml-cpp::yaml-cpp PROPERTIES
-        INTERFACE_LINK_LIBRARIES "${_MEDKIT_YAML_CPP_LIB}"
-        INTERFACE_INCLUDE_DIRECTORIES "${_MEDKIT_YAML_CPP_INCLUDE}"
-      )
-      message(STATUS "[MedkitCompat] yaml-cpp: created target from system library (${_MEDKIT_YAML_CPP_LIB})")
-    else()
-      message(FATAL_ERROR "[MedkitCompat] Could not find yaml-cpp library. "
-        "Ensure yaml_cpp_vendor is installed: apt install ros-${ROS_DISTRO}-yaml-cpp-vendor")
-    endif()
-    unset(_MEDKIT_YAML_CPP_LIB)
-    unset(_MEDKIT_YAML_CPP_INCLUDE)
-  else()
-    message(STATUS "[MedkitCompat] yaml-cpp: using native cmake target")
-  endif()
-endmacro()
+include("${CMAKE_CURRENT_LIST_DIR}/ROS2MedkitYamlCpp.cmake")
 
 # ---------------------------------------------------------------------------
 # medkit_find_cpp_httplib()
@@ -110,12 +79,23 @@ macro(medkit_find_cpp_httplib)
     # Cap this tier at [0.14, 0.20) like the pkg-config tier above: a future
     # distro shipping httplibConfig.cmake for 0.26 would otherwise resolve here
     # and skip the vendored fallback, even though 0.26 dropped the multipart
-    # Request::has_file API. An unversioned config (deliberate source build) is
+    # Request::has_file API. RHEL 8 (EPEL) ships a config for 0.12, which lacks
+    # API the gateway uses. An unversioned config (deliberate source build) is
     # trusted and passes through.
-    if(TARGET httplib::httplib AND DEFINED httplib_VERSION AND NOT httplib_VERSION VERSION_LESS "0.20")
-      message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} removes the multipart Request::has_file API; falling back to vendored 0.14")
+    set(_mfch_CONFIG_OK OFF)
+    if(TARGET httplib::httplib)
+      if(NOT DEFINED httplib_VERSION)
+        set(_mfch_CONFIG_OK ON)
+      elseif(httplib_VERSION VERSION_LESS "0.14")
+        message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} is older than 0.14; falling back to vendored 0.14")
+      elseif(httplib_VERSION VERSION_LESS "0.20")
+        set(_mfch_CONFIG_OK ON)
+      else()
+        message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} removes the multipart "
+          "Request::has_file API; falling back to vendored 0.14")
+      endif()
     endif()
-    if(TARGET httplib::httplib AND (NOT DEFINED httplib_VERSION OR httplib_VERSION VERSION_LESS "0.20"))
+    if(_mfch_CONFIG_OK)
       add_library(cpp_httplib_target ALIAS httplib::httplib)
       message(STATUS "[MedkitCompat] cpp-httplib: using cmake config (source build, version '${httplib_VERSION}')")
     elseif(_mfch_VENDORED_DIR AND EXISTS "${_mfch_VENDORED_DIR}/httplib.h")
@@ -133,6 +113,7 @@ macro(medkit_find_cpp_httplib)
     endif()
   endif()
   unset(_mfch_VENDORED_DIR)
+  unset(_mfch_CONFIG_OK)
 endmacro()
 
 # ---------------------------------------------------------------------------
@@ -303,4 +284,31 @@ macro(medkit_target_dependencies target)
     unset(_mtd_private_deps)
     unset(_mtd_interface_deps)
   endif()
+
+  # MODULE plugins use gateway symbols provided by the host process; Apple's ld needs
+  # dynamic_lookup to leave them for load time (GNU ld allows it by default).
+  get_target_property(_mtd_target_type ${target} TYPE)
+  if(APPLE AND "${_mtd_target_type}" STREQUAL "MODULE_LIBRARY")
+    target_link_options(${target} PRIVATE "SHELL:-undefined dynamic_lookup")
+  endif()
+  unset(_mtd_target_type)
 endmacro()
+
+# ---------------------------------------------------------------------------
+# medkit_link_std_filesystem(target)
+# ---------------------------------------------------------------------------
+# GCC before 9.1 keeps std::filesystem in a separate static libstdc++fs.
+# Humble on RHEL 8 builds with GCC 8.5. Call this on every target whose own
+# sources use std::filesystem.
+#
+# The library goes to both LINK_LIBRARIES and INTERFACE_LINK_LIBRARIES, so a
+# static library passes it on to the targets that link it, after itself on
+# the link line. Setting the properties directly works with both the plain and
+# the keyword signature of target_link_libraries already used on the target.
+# ---------------------------------------------------------------------------
+function(medkit_link_std_filesystem target)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.1")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_LIBRARIES stdc++fs)
+    set_property(TARGET ${target} APPEND PROPERTY INTERFACE_LINK_LIBRARIES stdc++fs)
+  endif()
+endfunction()
