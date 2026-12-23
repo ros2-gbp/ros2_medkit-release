@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #include "action_msgs/msg/goal_status.hpp"
@@ -44,6 +45,9 @@ constexpr size_t kMaxStatusSuffix = 9;
 // How long a first report waits for the action server's node name to resolve
 // before it falls back to the action name as source.
 constexpr std::chrono::seconds kSourceResolveGrace{5};
+
+// Longest wait of the graph watch thread for a graph change, and so the longest it delays shutdown.
+constexpr std::chrono::milliseconds kGraphWatchPeriod{100};
 
 bool contains_substr(const std::vector<std::string> & list, const std::string & value) {
   for (const auto & item : list) {
@@ -114,17 +118,30 @@ ActionStatusBridgeNode::ActionStatusBridgeNode(const rclcpp::NodeOptions & optio
     });
   });
 
+  pre_shutdown_handle_ = get_node_base_interface()->get_context()->add_pre_shutdown_callback([this]() {
+    std::lock_guard<std::mutex> lock(graph_event_mutex_);
+    context_shutting_down_ = true;
+  });
+  graph_watch_thread_ = std::thread([this]() {
+    watch_graph();
+  });
+
   RCLCPP_INFO(get_logger(), "ActionStatusBridge started (prefix=%s, aborted_severity=%u, rescan=%.1fs, retry=%.0fms)",
               code_prefix_.c_str(), static_cast<unsigned>(aborted_severity_), rescan_period_sec_,
               retry_period_sec_ * 1000.0);
 }
 
 ActionStatusBridgeNode::~ActionStatusBridgeNode() {
-  // Stop the rescan timer first so no new subscription is created during
-  // teardown, then drop all status subscriptions. Their callbacks capture
+  // Stop the graph watch and the rescan timer first so no new subscription is created
+  // during teardown, then drop all status subscriptions. Their callbacks capture
   // `this`; letting them fire on a partially destroyed node causes SIGABRT
   // (subscription destructor pattern). subs_ is only mutated from the (now
   // stopped) rescan path, so no lock is needed here.
+  stop_graph_watch_ = true;
+  if (graph_watch_thread_.joinable()) {
+    graph_watch_thread_.join();
+  }
+  get_node_base_interface()->get_context()->remove_pre_shutdown_callback(pre_shutdown_handle_);
   rescan_timer_.reset();
   retry_timer_.reset();
   subs_.clear();
@@ -235,7 +252,10 @@ void ActionStatusBridgeNode::rescan_actions() {
           });
         },
         sub_options);
-    subs_.emplace(topic, sub);
+    {
+      std::lock_guard<std::mutex> lock(subs_mutex_);
+      subs_.emplace(topic, sub);
+    }
     RCLCPP_INFO(get_logger(), "Watching action '%s' (topic %s)", action_name.c_str(), topic.c_str());
   }
 
@@ -250,12 +270,17 @@ void ActionStatusBridgeNode::rescan_actions() {
 
 void ActionStatusBridgeNode::prune_vanished(const std::map<std::string, std::string> & present_topics) {
   for (auto it = subs_.begin(); it != subs_.end();) {
-    const std::string & topic = it->first;
+    const std::string topic = it->first;
     if (present_topics.find(topic) != present_topics.end()) {
       ++it;
       continue;
     }
     const std::string action_name = action_name_from_status_topic(topic);
+    // Out of subs_ before shared_sources_ is cleared, so the graph watch cannot record it again.
+    {
+      std::lock_guard<std::mutex> lock(subs_mutex_);
+      it = subs_.erase(it);
+    }
 
     bool was_failed = false;
     {
@@ -290,14 +315,15 @@ void ActionStatusBridgeNode::prune_vanished(const std::map<std::string, std::str
       }
       reporters_.erase(action_name);
       source_wait_since_.erase(action_name);
+      shared_sources_.erase(action_name);
     }
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       last_reported_state_.erase(action_name);
       desired_state_.erase(action_name);
+      seen_terminal_.erase(action_name);
     }
     RCLCPP_INFO(get_logger(), "Action '%s' vanished; dropped (topic %s)", action_name.c_str(), topic.c_str());
-    it = subs_.erase(it);
   }
 }
 
@@ -320,26 +346,69 @@ ActionStatusBridgeNode::ActionState ActionStatusBridgeNode::derive_state(const a
   return any_terminal ? ActionState::kHealthy : ActionState::kUnknown;
 }
 
+namespace {
+bool is_terminal(int8_t status) {
+  using GoalStatus = action_msgs::msg::GoalStatus;
+  return status == GoalStatus::STATUS_SUCCEEDED || status == GoalStatus::STATUS_ABORTED ||
+         status == GoalStatus::STATUS_CANCELED;
+}
+}  // namespace
+
+action_msgs::msg::GoalStatusArray
+ActionStatusBridgeNode::new_terminal_goals(const action_msgs::msg::GoalStatusArray & msg,
+                                           const std::unordered_set<std::string> & seen_terminal) {
+  action_msgs::msg::GoalStatusArray out;
+  for (const auto & gs : msg.status_list) {
+    if (!is_terminal(gs.status)) {
+      continue;
+    }
+    std::array<uint8_t, 16> uuid{};
+    std::copy(gs.goal_info.goal_id.uuid.begin(), gs.goal_info.goal_id.uuid.end(), uuid.begin());
+    if (seen_terminal.count(uuid_to_hex(uuid)) == 0) {
+      out.status_list.push_back(gs);
+    }
+  }
+  return out;
+}
+
 ActionStatusBridgeNode::ActionState
 ActionStatusBridgeNode::record_desired(const std::string & action_name, const action_msgs::msg::GoalStatusArray & msg) {
-  const ActionState net = derive_state(msg, canceled_is_fault_);
+  // Judge only the goals that finished since the last message. A goal already
+  // judged stays in the server's array for its result_timeout and must not vote
+  // again, or one abort keeps the action failed through every later success.
+  // The first message of an action (the latched array) has nothing seen yet, so
+  // a goal that aborted before the bridge started is still reported.
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  auto & seen = seen_terminal_[action_name];
+  const action_msgs::msg::GoalStatusArray fresh = new_terminal_goals(msg, seen);
+  // Remember exactly the terminal goals of this message. A goal leaves the
+  // server's array only once (after its result_timeout) and never comes back,
+  // so the set is bounded by what the server keeps and needs no capacity.
+  std::unordered_set<std::string> terminal_now;
+  for (const auto & gs : msg.status_list) {
+    if (is_terminal(gs.status)) {
+      std::array<uint8_t, 16> uuid{};
+      std::copy(gs.goal_info.goal_id.uuid.begin(), gs.goal_info.goal_id.uuid.end(), uuid.begin());
+      terminal_now.insert(uuid_to_hex(uuid));
+    }
+  }
+  seen = std::move(terminal_now);
+
+  const ActionState net = derive_state(fresh, canceled_is_fault_);
   if (net == ActionState::kUnknown) {
-    return ActionState::kUnknown;  // no terminal verdict in this message
+    return ActionState::kUnknown;  // no goal finished since the last message
   }
 
   // Record the latest observed action-level state as the desired state, then
   // reconcile it against what the FaultManager was last told. A SUCCEEDED while
   // healing is disabled leaves the desired state untouched, so a prior failure
   // stays failed (the no-heal contract).
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    auto & desired = desired_state_[action_name];
-    if (net == ActionState::kFailed) {
-      desired.net = ActionState::kFailed;
-      desired.canceled = describe_failure_is_cancel(msg, canceled_is_fault_);
-    } else if (heal_on_succeeded_) {  // net == kHealthy
-      desired.net = ActionState::kHealthy;
-    }
+  auto & desired = desired_state_[action_name];
+  if (net == ActionState::kFailed) {
+    desired.net = ActionState::kFailed;
+    desired.canceled = describe_failure_is_cancel(fresh, canceled_is_fault_);
+  } else if (heal_on_succeeded_) {  // net == kHealthy
+    desired.net = ActionState::kHealthy;
   }
   return net;
 }
@@ -514,11 +583,19 @@ bool ActionStatusBridgeNode::source_pending(const std::string & action_name) {
       return false;
     }
   }
-  if (!server_fqn_for_action(action_name).empty()) {
+  bool shared = false;
+  if (!server_fqn_for_action(action_name, shared).empty()) {
     return false;
   }
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(reporters_mutex_);
+  // Two publishers: no later read can name the sender, so the report goes now, on the action name.
+  if (shared) {
+    shared_sources_.insert(action_name);
+  }
+  if (shared_sources_.count(action_name) > 0) {
+    return false;
+  }
   const auto since = source_wait_since_.emplace(action_name, now).first->second;
   return now - since < kSourceResolveGrace;
 }
@@ -540,13 +617,93 @@ ros2_medkit_fault_reporter::FaultReporter * ActionStatusBridgeNode::reporter_for
   // provisional action-name source cannot be swapped for the FQN afterwards.
   // Correct attribution for the slow-discovery case is a separate concern (it
   // needs a way to supersede a provisional source).
-  const std::string fqn = server_fqn_for_action(action_name);
+  bool shared = false;
+  std::string fqn = server_fqn_for_action(action_name, shared);
+  if (shared_sources_.erase(action_name) > 0 || shared) {
+    fqn.clear();
+  }
   const std::string & source_id = fqn.empty() ? action_name : fqn;
+  if (fqn.empty()) {
+    RCLCPP_WARN(get_logger(),
+                "Action %s: the status topic has no single resolved publisher node; faults use the action name "
+                "as source",
+                action_name.c_str());
+  }
   auto reporter = std::make_unique<ros2_medkit_fault_reporter::FaultReporter>(this->shared_from_this(), source_id);
   auto * raw = reporter.get();
   reporters_[action_name] = std::move(reporter);
   source_wait_since_.erase(action_name);
   return raw;
+}
+
+bool ActionStatusBridgeNode::has_subscription(const std::string & topic) {
+  std::lock_guard<std::mutex> lock(subs_mutex_);
+  return subs_.find(topic) != subs_.end();
+}
+
+void ActionStatusBridgeNode::watch_graph() {
+  const auto graph = get_node_graph_interface();
+  // One event for the life of the thread: it stays set until read, so no change is missed.
+  // The first call starts rclcpp's graph listener, which needs a valid context.
+  rclcpp::Event::SharedPtr event;
+  {
+    std::lock_guard<std::mutex> lock(graph_event_mutex_);
+    if (!context_shutting_down_) {
+      run_unless_shutdown([&]() {
+        event = graph->get_graph_event();
+      });
+    }
+  }
+  if (!event) {
+    return;
+  }
+  bool check = true;
+  while (!stop_graph_watch_ && rclcpp::ok()) {
+    if (check) {
+      run_unless_shutdown([this]() {
+        note_shared_publishers();
+      });
+    }
+    try {
+      graph->wait_for_graph_change(event, kGraphWatchPeriod);
+    } catch (const std::exception &) {
+      if (rclcpp::ok()) {
+        throw;
+      }
+    }
+    check = event->check_and_clear();
+  }
+}
+
+void ActionStatusBridgeNode::note_shared_publishers() {
+  std::vector<std::string> topics;
+  {
+    std::lock_guard<std::mutex> lock(subs_mutex_);
+    for (const auto & entry : subs_) {
+      topics.push_back(entry.first);
+    }
+  }
+  for (const auto & topic : topics) {
+    const std::string action_name = action_name_from_status_topic(topic);
+    {
+      std::lock_guard<std::mutex> lock(reporters_mutex_);
+      if (reporters_.find(action_name) != reporters_.end() || shared_sources_.count(action_name) > 0) {
+        continue;
+      }
+    }
+    bool shared = false;
+    server_fqn_for_action(action_name, shared);
+    if (!shared) {
+      continue;
+    }
+    std::lock_guard<std::mutex> lock(reporters_mutex_);
+    if (reporters_.find(action_name) == reporters_.end() && has_subscription(topic) &&
+        shared_sources_.insert(action_name).second) {
+      RCLCPP_INFO(get_logger(),
+                  "Action %s: more than one publisher on the status topic; faults use the action name as source",
+                  action_name.c_str());
+    }
+  }
 }
 
 std::string ActionStatusBridgeNode::server_fqn_from_endpoint(const std::string & node_name,
@@ -562,17 +719,39 @@ std::string ActionStatusBridgeNode::server_fqn_from_endpoint(const std::string &
   return (node_namespace.empty() || node_namespace == "/") ? "/" + node_name : node_namespace + "/" + node_name;
 }
 
-std::string ActionStatusBridgeNode::server_fqn_for_action(const std::string & action_name) {
+std::string ActionStatusBridgeNode::server_fqn_for_action(const std::string & action_name, bool & shared) {
   // The action server publishes <action>/_action/status, so its node FQN is the
-  // publisher's. Returns "" until discovery resolves a real node name.
-  const auto pubs = get_publishers_info_by_topic(action_name + "/_action/status");
-  for (const auto & p : pubs) {
-    const std::string fqn = server_fqn_from_endpoint(p.node_name(), p.node_namespace());
-    if (!fqn.empty()) {
-      return fqn;
+  // publisher's. A message does not say which publisher sent it (CycloneDDS
+  // reports no graph GID for the sender). A departing node can stay listed
+  // without its name for a moment, and a joining one can be matched before the
+  // graph lists it, so the matched count is read next to the graph.
+  const std::string topic = action_name + kStatusSuffix;
+  const auto pubs = get_publishers_info_by_topic(topic);
+  rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr sub;
+  {
+    std::lock_guard<std::mutex> lock(subs_mutex_);
+    const auto it = subs_.find(topic);
+    if (it != subs_.end()) {
+      sub = it->second;
     }
   }
-  return "";  // unresolved; caller falls back and re-resolves on a later message
+  const size_t matched = sub ? sub->get_publisher_count() : 0;
+  std::string server;
+  bool one_node = true;
+  bool unresolved = false;
+  for (const auto & p : pubs) {
+    const std::string fqn = server_fqn_from_endpoint(p.node_name(), p.node_namespace());
+    if (fqn.empty()) {
+      unresolved = true;
+    } else if (server.empty()) {
+      server = fqn;
+    } else if (fqn != server) {
+      one_node = false;
+    }
+  }
+  const bool all_listed = pubs.size() >= matched;
+  shared = (pubs.size() > 1 || matched > 1) && (!one_node || unresolved || !all_listed);
+  return (shared || unresolved || !one_node || !all_listed) ? "" : server;
 }
 
 bool ActionStatusBridgeNode::mark_logged(const std::string & goal_status_key) {
@@ -678,7 +857,11 @@ std::string ActionStatusBridgeNode::fault_code_for(const std::string & action_na
 
 void ActionStatusBridgeTestAccess::add_watched(const std::string & action_name) {
   // nullptr subscription is sufficient: prune keys off the topic name only.
-  node_->subs_.emplace(action_name + kStatusSuffix, nullptr);
+  // Under subs_mutex_ like every other write: the graph watch thread reads subs_.
+  {
+    std::lock_guard<std::mutex> subs_lock(node_->subs_mutex_);
+    node_->subs_.emplace(action_name + kStatusSuffix, nullptr);
+  }
   std::lock_guard<std::mutex> lock(node_->state_mutex_);
   node_->last_reported_state_[action_name] = ActionStatusBridgeNode::ActionState::kFailed;
 }
@@ -692,12 +875,20 @@ void ActionStatusBridgeTestAccess::prune_to(const std::vector<std::string> & pre
 }
 
 bool ActionStatusBridgeTestAccess::is_watched(const std::string & action_name) const {
+  // Under subs_mutex_: the executor thread writes subs_ while a test reads it here.
+  std::lock_guard<std::mutex> subs_lock(node_->subs_mutex_);
   return node_->subs_.find(action_name + kStatusSuffix) != node_->subs_.end();
 }
 
 bool ActionStatusBridgeTestAccess::has_state(const std::string & action_name) const {
   std::lock_guard<std::mutex> lock(node_->state_mutex_);
   return node_->last_reported_state_.find(action_name) != node_->last_reported_state_.end();
+}
+
+size_t ActionStatusBridgeTestAccess::seen_terminal_count(const std::string & action_name) const {
+  std::lock_guard<std::mutex> lock(node_->state_mutex_);
+  auto it = node_->seen_terminal_.find(action_name);
+  return it == node_->seen_terminal_.end() ? 0 : it->second.size();
 }
 
 bool ActionStatusBridgeTestAccess::reported_failed(const std::string & action_name) const {
