@@ -31,24 +31,37 @@ generically, by observing the goal-status topic.
 - `fault_code` is `<PREFIX>_<ACTION>_ABORTED` (or `_CANCELED`), e.g.
   `ACTION_NAVIGATE_TO_POSE_ABORTED`. `source_id` is the action **server's node
   FQN** (resolved from the status topic's publisher, e.g. `/bt_navigator`), so
-  the fault associates with that node's SOVD entity. The first report waits up to
-  5 s for that name to resolve; it falls back to the action name only after that.
+  the fault associates with that node's SOVD entity. The name counts only when
+  every publisher of the status topic belongs to that one node. While a node
+  name is not discovered yet, the first report waits up to 5 s and then falls
+  back to the action name. When a second publisher is on the status topic, the
+  first report uses the action name at once, and keeps it if one of them
+  leaves. A watch thread records that second publisher when the graph changes,
+  so a message the executor takes after the sender left still counts.
 
 ## Per-action state, not per-goal
 
-The fault is a property of the **action**, not of an individual goal. On every
-status message the whole `GoalStatusArray` is scanned for the net state:
+The fault is a property of the **action**, not of an individual goal. An action
+server keeps finished goals in its `GoalStatusArray` for its `result_timeout`
+(15 minutes by default in `rclcpp_action`), so every status message repeats goals
+that were already judged. The bridge therefore judges each message by the goals
+that reached a terminal state since the last message (goal ids it has not seen
+terminal before):
 
-- if **any** goal is `ABORTED` (or `CANCELED` when `canceled_is_fault`), the
-  action is **failed** (order of goals in the array does not matter);
-- otherwise, if the array has terminal goals and none are failing, the action is
-  **healthy**.
+- if **any** of them is `ABORTED` (or `CANCELED` when `canceled_is_fault`), the
+  action is **failed** (goals that finished between two messages cannot be
+  ordered, so a failing one wins);
+- otherwise, if any of them is a non-failing terminal, the action is **healthy**;
+- a message with no newly finished goal changes nothing.
 
 A fault is raised only on the `healthy -> failed` transition and healed only on
-`failed -> healthy`. This means one failed goal cannot heal an action while
-another goal is still failed, and a dropped terminal message cannot leave a
-fault stuck. Per-goal dedup (keyed on `goal_id:status`) only suppresses
-duplicate log lines; it never gates the transition.
+`failed -> healthy`. A goal that succeeds after an abort heals the action even
+while the aborted goal is still in the array, and that retained abort does not
+fail the action again. The first message of an action (the latched array) has no
+goal seen yet, so a goal that aborted before the bridge started is reported. Per
+action, the bridge keeps the ids of the terminal goals in the last message only:
+a goal leaves the server's array once and does not come back, so this is never
+more than the server itself keeps. It is dropped with the action.
 
 The bridge tracks the latest observed state (the *desired* state) separately
 from what the FaultManager was actually told. The transition is committed only
@@ -150,9 +163,8 @@ the default), with a warning.
   FaultReporter local filter if needed.
 - **No per-code throttle**: every action-level transition is forwarded.
 - **CANCELED heal semantics**: with `canceled_is_fault`, a canceled action heals
-  on the next non-failing terminal (a later SUCCEEDED), or when the canceled goal
-  ages out of the action server's retained status array and a non-failed terminal
-  remains. It is not healed by an explicit "uncancel" because none exists.
+  on the next goal that finishes without failing (a later SUCCEEDED). It is not
+  healed by an explicit "uncancel" because none exists.
 - **QoS**: the bridge requests the standard action status QoS (reliable +
   transient_local). A non-standard server (volatile/best-effort) is logged with
   an incompatible-QoS warning rather than silently yielding zero faults.
