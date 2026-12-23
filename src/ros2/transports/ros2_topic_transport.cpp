@@ -23,6 +23,7 @@
 
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
 #include "ros2_medkit_gateway/core/exceptions.hpp"
+#include "ros2_medkit_gateway/ros2/transports/field_errors_json.hpp"
 #include "ros2_medkit_serialization/serialization_error.hpp"
 
 namespace ros2_medkit_gateway::ros2 {
@@ -47,7 +48,7 @@ Ros2TopicTransport::Ros2TopicTransport(rclcpp::Node * node, double default_sampl
 }
 
 void Ros2TopicTransport::set_data_provider(TopicDataProvider * provider) {
-  data_provider_ = provider;
+  data_provider_.store(provider, std::memory_order_release);
 }
 
 rclcpp::GenericPublisher::SharedPtr Ros2TopicTransport::get_or_create_publisher(const std::string & topic_path,
@@ -84,8 +85,9 @@ rclcpp::GenericPublisher::SharedPtr Ros2TopicTransport::get_or_create_publisher(
 json Ros2TopicTransport::publish(const std::string & topic_path, const std::string & msg_type, const json & data,
                                  std::chrono::duration<double> /* timeout */) {
   try {
-    auto publisher = get_or_create_publisher(topic_path, msg_type);
+    // Serialized first: data that does not fit the type creates no publisher.
     rclcpp::SerializedMessage serialized_msg = serializer_->serialize(msg_type, data);
+    auto publisher = get_or_create_publisher(topic_path, msg_type);
     publisher->publish(serialized_msg);
 
     RCLCPP_INFO(node_->get_logger(), "Published to topic '%s' with type '%s' (native)", topic_path.c_str(),
@@ -97,6 +99,11 @@ json Ros2TopicTransport::publish(const std::string & topic_path, const std::stri
                 {"timestamp", std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count()}};
+
+  } catch (const ros2_medkit_serialization::InvalidMessageError & e) {
+    // The client's data, not a gateway failure: nothing was published.
+    RCLCPP_WARN(node_->get_logger(), "Not publishing to '%s': %s", topic_path.c_str(), e.what());
+    throw InvalidMessageDataException(e.what(), field_errors_json(e.errors()));
 
   } catch (const ros2_medkit_serialization::TypeNotFoundError & e) {
     RCLCPP_ERROR(node_->get_logger(), "Unknown message type '%s': %s", msg_type.c_str(), e.what());
@@ -116,7 +123,8 @@ TopicSample Ros2TopicTransport::sample(const std::string & topic_name, std::chro
   TopicSample out;
   out.topic = topic_name;
 
-  if (!data_provider_) {
+  auto * provider = data_provider_.load(std::memory_order_acquire);
+  if (provider == nullptr) {
     RCLCPP_ERROR(node_->get_logger(), "TopicDataProvider not configured - sampling '%s' is unavailable",
                  topic_name.c_str());
     throw TopicNotAvailableException(topic_name);
@@ -125,7 +133,7 @@ TopicSample Ros2TopicTransport::sample(const std::string & topic_name, std::chro
   const double timeout_sec = (timeout.count() > 0.0) ? timeout.count() : default_sample_timeout_sec_;
   const auto timeout_ms = std::chrono::milliseconds{static_cast<std::int64_t>(std::max(timeout_sec, 0.0) * 1000.0)};
 
-  auto r = data_provider_->sample(topic_name, timeout_ms);
+  auto r = provider->sample(topic_name, timeout_ms);
   if (!r) {
     const auto & err = r.error();
     RCLCPP_WARN(node_->get_logger(), "TopicDataProvider::sample('%s') failed: %s [%d]", topic_name.c_str(),
