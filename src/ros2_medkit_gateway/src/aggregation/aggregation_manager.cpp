@@ -16,9 +16,16 @@
 #include "ros2_medkit_gateway/core/logging.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <future>
+#include <initializer_list>
+#include <iterator>
+#include <optional>
 #include <random>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -27,11 +34,33 @@
 #include <netdb.h>
 
 #include "ros2_medkit_gateway/core/aggregation/entity_merger.hpp"
+#include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/http/fan_out_helpers.hpp"
 
 namespace ros2_medkit_gateway {
 
 namespace {
+
+/// The most entries one peer's partial answer adds to a fan-out's
+/// failed_peers: the peers that peer could not reach itself. The list comes
+/// from a body the peer writes, so without this bound only the size limit on
+/// that body would limit the entries, and the answer built from them.
+constexpr size_t kMaxNestedPeerFailures = 1024;
+
+/// The longest failed-peer name read from a peer's partial answer. A longer
+/// one is not listed, and the answer stays partial.
+constexpr size_t kMaxNestedPeerNameLength = 1024;
+
+/// The longest reason read from a peer's `peer_failures`. The reasons a
+/// gateway gives are short words (peer_failure_reason); a longer one is read
+/// as `unreachable`, what a peer that gives no reason means.
+constexpr size_t kMaxNestedPeerReasonLength = 64;
+
+/// The most bytes of names and reasons one peer's partial answer adds to a
+/// fan-out. Each entry copies its reason, so without it a peer naming the
+/// same failed peer many times with one long reason multiplies its body.
+constexpr size_t kMaxNestedPeerFailureBytes = 64 * 1024;
 
 std::string make_instance_id() {
   static constexpr char kHex[] = "0123456789abcdef";
@@ -227,6 +256,14 @@ AggregationManager::AggregationManager(const AggregationConfig & config, const l
       }
     }
 
+    // The name is the prefix of a colliding entity's ID, so it has to be a valid ID segment.
+    if (const auto valid = validate_entity_id(peer_cfg.name); !valid) {
+      MEDKIT_LOG_WARN(logger_,
+                      "Aggregation: peer name '%s' is not a valid entity ID (%s). Entities of this peer whose ID "
+                      "collides cannot be served; use only A-Z, a-z, 0-9, '_' and '-'",
+                      peer_cfg.name.c_str(), valid.error().c_str());
+    }
+
     peers_.push_back(std::make_shared<PeerClient>(peer_cfg.url, peer_cfg.name, config_.peer_timeouts(),
                                                   config_.forward_auth, config_.peer_auth_header));
   }
@@ -284,25 +321,109 @@ void AggregationManager::add_discovered_peer(const std::string & url, const std:
     return;
   }
 
+  // A discovered peer takes the place it was first added in, also after an
+  // expiry or a goodbye removed it: the peer order decides which peer keeps a
+  // colliding bare ID, and a peer that comes back keeps the IDs it held. With
+  // every slot taken a new name takes the newest slot no listed peer holds, so
+  // the names seen first keep theirs whatever names the link announces later.
+  auto placed = discovered_place_.find(name);
+  if (placed == discovered_place_.end()) {
+    if (discovered_place_.size() >= config_.max_discovered_peer_slots) {
+      forget_newest_unlisted_place();
+    }
+    placed = discovered_place_.emplace(name, next_discovered_place_++).first;
+    discovered_place_order_.emplace(placed->second, &placed->first);
+  }
+  const size_t place = placed->second;
+  const auto position = std::find_if(peers_.begin() + static_cast<ptrdiff_t>(static_peer_count_), peers_.end(),
+                                     [this, place](const std::shared_ptr<PeerClient> & peer) {
+                                       return discovered_place_.at(peer->name()) > place;
+                                     });
+
   // A DISCOVERED peer gets no credential. peer_auth_header is presented to
   // peers the operator named in the configuration; a peer that announced
   // itself over mDNS is not one of those, and handing it this gateway's
   // credential is the leak forward_auth already refuses to risk. A discovered
   // peer that requires authentication therefore stays unreachable, which is
   // the safe way round.
-  peers_.push_back(std::make_shared<PeerClient>(url, name, config_.peer_timeouts(), config_.forward_auth, ""));
+  std::shared_ptr<PeerClient> peer;
+  try {
+    peer = std::make_shared<PeerClient>(url, name, config_.peer_timeouts(), config_.forward_auth, "");
+  } catch (const std::system_error & e) {
+    // The client's reaper thread could not start. This runs on the mDNS browse
+    // thread, where an escaping exception ends the gateway.
+    MEDKIT_LOG_WARN(logger_,
+                    "Aggregation: discovered peer '%s' at %s not added - no thread could start for its client "
+                    "(%s); its next announcement tries again",
+                    name.c_str(), url.c_str(), e.what());
+    return;
+  }
+  peers_.insert(position, std::move(peer));
 }
 
 void AggregationManager::remove_discovered_peer(const std::string & name) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
+  erase_discovered_peer(name);
+}
 
+bool AggregationManager::erase_discovered_peer(const std::string & name) {
   // Only iterate discovered peers [static_peer_count_, end) to protect
   // static peers from removal by mDNS goodbye messages or other dynamic events.
+  // A name that matches no discovered peer removes nothing, a static peer's
+  // retained declaration included.
   auto discovered_begin = peers_.begin() + static_cast<ptrdiff_t>(static_peer_count_);
   auto it = std::remove_if(discovered_begin, peers_.end(), [&name](const std::shared_ptr<PeerClient> & peer) {
     return peer->name() == name;
   });
+  if (it == peers_.end()) {
+    return false;
+  }
   peers_.erase(it, peers_.end());
+  retained_peer_entities_.erase(name);
+  discovered_unhealthy_since_.erase(name);
+  return true;
+}
+
+void AggregationManager::forget_newest_unlisted_place() {
+  std::unordered_set<std::string_view> listed;
+  for (size_t i = static_peer_count_; i < peers_.size(); ++i) {
+    listed.insert(peers_[i]->name());
+  }
+  // At most max_discovered_peers listed names are passed over.
+  for (auto it = discovered_place_order_.rbegin(); it != discovered_place_order_.rend(); ++it) {
+    if (listed.count(*it->second) == 0) {
+      const auto victim = discovered_place_.find(*it->second);
+      discovered_place_order_.erase(std::next(it).base());
+      discovered_place_.erase(victim);
+      return;
+    }
+  }
+}
+
+void AggregationManager::expire_discovered_peers() {
+  const auto now = std::chrono::steady_clock::now();
+  const auto bound = std::chrono::milliseconds(config_.discovered_peer_expiry_ms);
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  std::vector<std::string> expired;
+  for (size_t i = static_peer_count_; i < peers_.size(); ++i) {
+    const auto & peer = peers_[i];
+    if (peer->is_healthy()) {
+      discovered_unhealthy_since_.erase(peer->name());
+      continue;
+    }
+    const auto since = discovered_unhealthy_since_.try_emplace(peer->name(), now).first->second;
+    if (now - since >= bound) {
+      expired.push_back(peer->name());
+    }
+  }
+  for (const auto & name : expired) {
+    if (erase_discovered_peer(name)) {
+      MEDKIT_LOG_WARN(logger_,
+                      "Aggregation: discovered peer '%s' unhealthy for %d ms or more, removed with its retained "
+                      "declaration",
+                      name.c_str(), config_.discovered_peer_expiry_ms);
+    }
+  }
 }
 
 void AggregationManager::check_all_health() {
@@ -355,12 +476,15 @@ bool is_declared(const Entity & entity) {
   return entity.declared_source == "manifest";
 }
 
-/// Availability belongs to an entity a request can be addressed to. A grouping
-/// entity has none of its own: it is a view over its members, and the members
-/// carry the flag, so retaining one says nothing about what can be reached.
-void mark_unreachable(Area & /*area*/) {
+/// A replayed declaration describes what sits behind a link that is down, so
+/// every entity of it is marked: the tree shows it and says it cannot be
+/// reached. A grouping entity a live gateway also contributes is available
+/// again once merged (EntityMerger keeps any contributor's availability).
+void mark_unreachable(Area & area) {
+  area.available = false;
 }
-void mark_unreachable(Function & /*function*/) {
+void mark_unreachable(Function & function) {
+  function.available = false;
 }
 void mark_unreachable(App & app) {
   app.available = false;
@@ -400,9 +524,23 @@ void mark_all_unreachable(std::vector<Entity> & entities) {
   }
 }
 
+/// `parts` joined into one string, built in a single pass.
+std::string concat(std::initializer_list<std::string_view> parts) {
+  size_t size = 0;
+  for (auto part : parts) {
+    size += part.size();
+  }
+  std::string out;
+  out.reserve(size);
+  for (auto part : parts) {
+    out += part;
+  }
+  return out;
+}
+
 }  // namespace
 
-void AggregationManager::remember_declaration(const std::string & peer_name, const PeerEntities & entities) {
+void AggregationManager::remember_declaration(const PeerClient & peer, const PeerEntities & entities) {
   PeerEntities declared;
   declared.areas = declared_only(entities.areas);
   declared.components = declared_only(entities.components);
@@ -410,7 +548,22 @@ void AggregationManager::remember_declaration(const std::string & peer_name, con
   declared.functions = declared_only(entities.functions);
 
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  retained_peer_entities_[peer_name] = std::move(declared);
+  // A peer removed while it was being read has had its declaration erased; a
+  // peer added since under the same name is another PeerClient.
+  if (find_peer(peer.name()) != &peer) {
+    return;
+  }
+  retained_peer_entities_[peer.name()] = std::move(declared);
+}
+
+void AggregationManager::start_expiry_clock(const PeerClient & peer, std::chrono::steady_clock::time_point since) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  for (size_t i = static_peer_count_; i < peers_.size(); ++i) {
+    if (peers_[i].get() == &peer) {
+      discovered_unhealthy_since_.try_emplace(peer.name(), since);
+      return;
+    }
+  }
 }
 
 PeerEntities AggregationManager::replay_declaration(const std::string & peer_name, Reachability reachability) const {
@@ -470,9 +623,12 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     std::string reason;
   };
   std::vector<UnreadPeer> unread_peers;
+  // Position of each peer in the configured order.
+  std::unordered_map<std::string, size_t> peer_order;
   {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     for (const auto & peer : peers_) {
+      peer_order.emplace(peer->name(), peer_order.size());
       if (peer->is_healthy()) {
         snapshot.push_back(peer);
       } else {
@@ -490,6 +646,10 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     /// what separates a peer that died mid-refresh from one that is answering
     /// but could not be read in full.
     Reachability reachability{Reachability::kReachable};
+    /// When the health check after a failed fetch ran.
+    std::chrono::steady_clock::time_point rechecked_at;
+    /// The peer read, held so its identity stays its own until the result is recorded.
+    std::shared_ptr<PeerClient> client;
     PeerEntities entities;
   };
 
@@ -501,6 +661,7 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     futures.push_back(std::async(std::launch::async, [peer, max_entities_per_peer]() {
       PeerFetchResult pfr;
       pfr.peer_name = peer->name();
+      pfr.client = peer;
 
       // Re-checking health only on the failure path answers the one question the
       // caller needs and costs nothing on the path that succeeded: the flag from
@@ -511,6 +672,7 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
         pfr.error = std::move(reason);
         peer->check_health();
         pfr.reachability = peer->is_healthy() ? Reachability::kReachable : Reachability::kUnreachable;
+        pfr.rechecked_at = std::chrono::steady_clock::now();
         return pfr;
       };
 
@@ -552,6 +714,11 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
       }
       unread_peers.push_back({pfr.peer_name, pfr.reachability,
                               pfr.reachability == Reachability::kReachable ? "refresh incomplete" : "not answering"});
+      // Found unhealthy after the expiry pass of this refresh ran: its bound
+      // starts now, as it would have at that pass's health check.
+      if (pfr.reachability == Reachability::kUnreachable) {
+        start_expiry_clock(*pfr.client, pfr.rechecked_at);
+      }
       continue;
     }
     if (logger && !pfr.entities.absent_routes.empty()) {
@@ -562,13 +729,20 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
       MEDKIT_LOG_WARN(*logger, "Peer '%s' does not expose %s; aggregating without the members those routes carry",
                       pfr.peer_name.c_str(), routes.c_str());
     }
-    remember_declaration(pfr.peer_name, pfr.entities);
+    remember_declaration(*pfr.client, pfr.entities);
     to_merge.push_back(std::move(pfr));
   }
 
   // A peer this cycle could not describe still contributes what it declared.
-  // Merged after the peers that did answer, so a live declaration always wins
-  // over a retained one carrying the same id.
+  // Merged after the peers that did answer. The ID an entity is served under
+  // does not depend on that order: see `reserved` below. A Component a live
+  // peer serves stays routed to it (EntityMerger::set_replay). A peer that can
+  // still be reached is replayed before one that cannot, so an entity both
+  // declare is routed to the reachable one.
+  std::stable_partition(unread_peers.begin(), unread_peers.end(), [](const UnreadPeer & peer) {
+    return peer.reachability == Reachability::kReachable;
+  });
+  std::unordered_set<std::string> silent_replays;
   for (const auto & peer : unread_peers) {
     auto retained = replay_declaration(peer.name, peer.reachability);
     if (retained.areas.empty() && retained.components.empty() && retained.apps.empty() && retained.functions.empty()) {
@@ -590,58 +764,158 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     replayed.success = true;
     replayed.entities = std::move(retained);
     to_merge.push_back(std::move(replayed));
+    if (peer.reachability == Reachability::kUnreachable) {
+      silent_replays.insert(peer.name);
+    }
   }
 
-  for (auto & pfr : to_merge) {
+  // The peers whose entities this refresh can reach: a retained declaration of
+  // a silent peer yields a Component one of them contributes (EntityMerger::set_replay).
+  std::unordered_set<std::string> live_sources;
+  for (const auto & pfr : to_merge) {
+    if (silent_replays.count(pfr.peer_name) == 0u) {
+      live_sources.insert("peer:" + pfr.peer_name);
+    }
+  }
+
+  // Every collision met this pass: a stable key and the line that reports it.
+  std::vector<std::pair<std::string, std::string>> collisions;
+
+  auto order_of = [&peer_order](const std::string & name) {
+    auto it = peer_order.find(name);
+    return it != peer_order.end() ? it->second : peer_order.size();
+  };
+
+  // The IDs each merge entry adds to the merged set when the entries are merged
+  // in configured order: bare or prefixed, with their type. An ID it merges into
+  // is not among them; the local side or an earlier peer adds it. Computed only
+  // when an entry is merged before one configured earlier.
+  std::vector<EntityMerger::LocalIds> served_ids(to_merge.size());
+  bool out_of_order = false;
+  for (size_t i = 1; i < to_merge.size() && !out_of_order; ++i) {
+    out_of_order = order_of(to_merge[i].peer_name) < order_of(to_merge[i - 1].peer_name);
+  }
+  if (out_of_order) {
+    std::vector<size_t> configured(to_merge.size());
+    for (size_t i = 0; i < configured.size(); ++i) {
+      configured[i] = i;
+    }
+    std::stable_sort(configured.begin(), configured.end(), [&](size_t lhs, size_t rhs) {
+      return order_of(to_merge[lhs].peer_name) < order_of(to_merge[rhs].peer_name);
+    });
+    auto areas = local_areas;
+    auto components = local_components;
+    auto apps = local_apps;
+    auto functions = local_functions;
+    auto added = [](const std::unordered_set<std::string> & old_ids, const std::unordered_set<std::string> & new_ids,
+                    std::unordered_set<std::string> & out) {
+      for (const auto & id : new_ids) {
+        if (old_ids.count(id) == 0u) {
+          out.insert(id);
+        }
+      }
+    };
+    auto before = EntityMerger::collect_ids(areas, components, apps, functions);
+    for (auto index : configured) {
+      const auto & entities = to_merge[index].entities;
+      EntityMerger merger(
+          to_merge[index].peer_name, before,
+          EntityMerger::collect_ids(entities.areas, entities.components, entities.apps, entities.functions));
+      areas = merger.merge_areas(areas, entities.areas);
+      components = merger.merge_components(components, entities.components);
+      apps = merger.merge_apps(apps, entities.apps);
+      functions = merger.merge_functions(functions, entities.functions);
+      auto after = EntityMerger::collect_ids(areas, components, apps, functions);
+      auto & served = served_ids[index];
+      added(before.areas, after.areas, served.areas);
+      added(before.components, after.components, served.components);
+      added(before.apps, after.apps, served.apps);
+      added(before.functions, after.functions, served.functions);
+      added(before.generated, after.generated, served.generated);
+      before = std::move(after);
+    }
+  }
+
+  for (size_t merge_index = 0; merge_index < to_merge.size(); ++merge_index) {
+    auto & pfr = to_merge[merge_index];
+    // Every entity keeps the ID the configured order gives it, even while a peer
+    // configured earlier is merged after this one because it was not read this
+    // pass: the IDs that peer's entities are served under are reserved here.
+    EntityMerger::LocalIds reserved;
+    for (size_t later = merge_index + 1; later < to_merge.size(); ++later) {
+      if (order_of(to_merge[later].peer_name) < order_of(pfr.peer_name)) {
+        const auto & ids = served_ids[later];
+        reserved.areas.insert(ids.areas.begin(), ids.areas.end());
+        reserved.components.insert(ids.components.begin(), ids.components.end());
+        reserved.apps.insert(ids.apps.begin(), ids.apps.end());
+        reserved.functions.insert(ids.functions.begin(), ids.functions.end());
+        reserved.generated.insert(ids.generated.begin(), ids.generated.end());
+      }
+    }
+    // Every ID already in the merged set, whatever its type, before this peer is
+    // folded in. The merger keeps the peer's entities out of those IDs unless the
+    // two are the same entity merged by design. The peer's own IDs are passed too,
+    // so an ID generated for one of its entities is never one it declares.
+    EntityMerger merger(pfr.peer_name,
+                        EntityMerger::collect_ids(merged.areas, merged.components, merged.apps, merged.functions),
+                        EntityMerger::collect_ids(pfr.entities.areas, pfr.entities.components, pfr.entities.apps,
+                                                  pfr.entities.functions));
+    merger.reserve_ids(std::move(reserved));
+    if (silent_replays.count(pfr.peer_name) > 0u) {
+      merger.set_replay(live_sources);
+    }
+    // Areas, then Components, then Apps, then Functions: each step reads the
+    // renames of the ones before it to keep the peer's references pointing at
+    // the IDs its entities are served under.
+    merged.areas = merger.merge_areas(merged.areas, pfr.entities.areas);
+    merged.components = merger.merge_components(merged.components, pfr.entities.components);
+    merged.apps = merger.merge_apps(merged.apps, pfr.entities.apps);
+    merged.functions = merger.merge_functions(merged.functions, pfr.entities.functions);
+
+    // The Components this peer claims, by the IDs they are served under, so the
+    // classification below routes a prefixed Component under its prefixed ID.
     PeerClaim claim;
     claim.peer_name = pfr.peer_name;
+    const auto & renamed_components = merger.get_renames().components;
     for (const auto & c : pfr.entities.components) {
-      claim.claimed_entity_ids.insert(c.id);
+      auto renamed = renamed_components.find(c.id);
+      const std::string & served_id = renamed != renamed_components.end() ? renamed->second : c.id;
+      if (merger.get_routing_table().count(served_id) > 0u) {
+        claim.claimed_entity_ids.insert(served_id);
+      }
     }
     peer_component_claims.push_back(std::move(claim));
 
-    EntityMerger merger(pfr.peer_name);
-    merged.areas = merger.merge_areas(merged.areas, pfr.entities.areas);
-    merged.components = merger.merge_components(merged.components, pfr.entities.components);
-    // Merge apps BEFORE functions so that collision-prefixed App IDs are known
-    // when we need to remap Function hosts below.
-    merged.apps = merger.merge_apps(merged.apps, pfr.entities.apps);
-
-    // Build a map of original remote App IDs to their (possibly prefixed) final IDs.
-    // When merge_apps prefixes a remote App (e.g., "camera_driver" -> "peer_b__camera_driver"),
-    // Function hosts referencing the original ID need to be updated to the prefixed ID.
-    std::unordered_map<std::string, std::string> app_id_remap;
-    for (const auto & [routed_id, peer_name_val] : merger.get_routing_table()) {
-      // Check if this is a prefixed App ID (contains SEPARATOR)
-      std::string sep = EntityMerger::SEPARATOR;
-      auto sep_pos = routed_id.find(sep);
-      if (sep_pos != std::string::npos) {
-        std::string original_id = routed_id.substr(sep_pos + sep.size());
-        app_id_remap[original_id] = routed_id;
-      }
-    }
-
-    // Remap Function hosts from original remote App IDs to their prefixed IDs
-    // before merging functions.
-    for (auto & func : pfr.entities.functions) {
-      for (auto & host : func.hosts) {
-        auto remap_it = app_id_remap.find(host);
-        if (remap_it != app_id_remap.end()) {
-          host = remap_it->second;
-        }
-      }
-    }
-
-    merged.functions = merger.merge_functions(merged.functions, pfr.entities.functions);
-
     for (const auto & [id, name] : merger.get_routing_table()) {
       merged.routing_table[id] = name;
-      // Log collision-prefixed entities to help operators diagnose naming conflicts
-      if (id.find(EntityMerger::SEPARATOR) != std::string::npos) {
-        if (logger) {
-          MEDKIT_LOG_WARN(*logger, "Entity ID collision: '%s' prefixed for peer '%s'", id.c_str(), name.c_str());
-        }
+    }
+    // Collision-prefixed and dropped entities, logged to help operators
+    // diagnose naming conflicts - once each, see `collisions` below.
+    const auto & renames = merger.get_renames();
+    const std::pair<const char *, const std::unordered_map<std::string, std::string> *> renamed_by_type[] = {
+        {"Area", &renames.areas},
+        {"Component", &renames.components},
+        {"App", &renames.apps},
+        {"Function", &renames.functions}};
+    for (const auto & [type_name, renamed] : renamed_by_type) {
+      for (const auto & [original_id, served_id] : *renamed) {
+        collisions.emplace_back(concat({pfr.peer_name, "\n", type_name, "\n", original_id}),
+                                concat({"Entity ID collision: ", type_name, " '", original_id, "' from peer '",
+                                        pfr.peer_name, "' prefixed to '", served_id, "'"}));
       }
+    }
+    if (const auto & drops = merger.get_drops();
+        !drops.areas.empty() || !drops.components.empty() || !drops.apps.empty() || !drops.functions.empty()) {
+      auto & recorded = merged.drops[pfr.peer_name];
+      recorded.areas.insert(drops.areas.begin(), drops.areas.end());
+      recorded.components.insert(drops.components.begin(), drops.components.end());
+      recorded.apps.insert(drops.apps.begin(), drops.apps.end());
+      recorded.functions.insert(drops.functions.begin(), drops.functions.end());
+    }
+    for (const auto & dropped : merger.get_dropped()) {
+      collisions.emplace_back(concat({pfr.peer_name, "\n", dropped}),
+                              concat({"Entity ID collision: ", dropped, " from peer '", pfr.peer_name,
+                                      "' not served, and the peer's references to it are removed"}));
     }
   }
 
@@ -668,29 +942,99 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
   }
   merged.leaf_warnings = std::move(classified.leaf_warnings);
 
+  for (const auto & w : merged.leaf_warnings) {
+    std::string peers_str;
+    for (size_t i = 0; i < w.peer_names.size(); ++i) {
+      if (i > 0u) {
+        peers_str += ", ";
+      }
+      peers_str += w.peer_names[i];
+    }
+    collisions.emplace_back(concat({"leaf\n", w.entity_id, "\n", peers_str}),
+                            concat({"Leaf Component '", w.entity_id, "' announced by multiple peers: ", peers_str,
+                                    ". Routing uses last-writer-wins."}));
+  }
+
+  // A collision is a standing property of the peers' declarations and is met
+  // again on every refresh, so it is logged when it first appears and not
+  // again until it has gone away and come back. The current set replaces the
+  // remembered one, which is what re-arms a collision that went away.
+  std::vector<const std::string *> new_collisions;
+  {
+    std::lock_guard<std::mutex> lock(logged_collisions_mutex_);
+    std::unordered_set<std::string> current;
+    for (const auto & [key, message] : collisions) {
+      if (current.insert(key).second && logged_collisions_.count(key) == 0u) {
+        new_collisions.push_back(&message);
+      }
+    }
+    logged_collisions_ = std::move(current);
+  }
+
   if (logger) {
     for (const auto & msg : classified.malformed_parent_warnings) {
       MEDKIT_LOG_WARN(*logger, "Aggregation: %s", msg.c_str());
     }
-    for (const auto & w : merged.leaf_warnings) {
-      std::string peers_str;
-      for (size_t i = 0; i < w.peer_names.size(); ++i) {
-        if (i > 0u) {
-          peers_str += ", ";
-        }
-        peers_str += w.peer_names[i];
-      }
-      MEDKIT_LOG_WARN(*logger, "Leaf Component '%s' announced by multiple peers: %s. Routing uses last-writer-wins.",
-                      w.entity_id.c_str(), peers_str.c_str());
+    for (const auto * message : new_collisions) {
+      MEDKIT_LOG_WARN(*logger, "%s", message->c_str());
     }
   }
 
-  return merged;
-}
+  // Each entity carries its own routing decision, so a request reads it off
+  // the entity it found, from the same cache generation, and never off a table
+  // a later merge has already replaced. An entry is the entity's only when the
+  // entity is that peer's: an Area, App or Function is routed when the peer
+  // declared it alone (its `source`), a Component also when the peer is merged
+  // into it - the classification above leaves Component entries only for
+  // Components. Set on every entity, so nothing from a previous merge survives.
+  //
+  // An entity routed to a peer this refresh found unreachable cannot be served:
+  // its requests go to that peer. It is marked so, whatever else contributes it
+  // - a Component merged from this gateway and a silent peer is that peer's to
+  // serve, and forwarding there would only fail.
+  std::unordered_set<std::string> unreachable_peers;
+  for (const auto & peer : unread_peers) {
+    if (peer.reachability == Reachability::kUnreachable) {
+      unreachable_peers.insert(peer.name);
+    }
+  }
+  auto stamp_routes = [&merged, &unreachable_peers](auto & entities, bool merged_contributor_routes) {
+    for (auto & entity : entities) {
+      entity.routed_to.clear();
+      auto it = merged.routing_table.find(entity.id);
+      if (it == merged.routing_table.end()) {
+        continue;
+      }
+      const std::string tag = "peer:" + it->second;
+      const bool own = entity.source == tag ||
+                       (merged_contributor_routes && std::find(entity.contributors.begin(), entity.contributors.end(),
+                                                               tag) != entity.contributors.end());
+      if (own) {
+        entity.routed_to = it->second;
+        if (unreachable_peers.count(it->second) > 0u) {
+          mark_unreachable(entity);
+        }
+      }
+    }
+  };
+  // An entity this gateway contributes and serves itself is reachable here,
+  // whatever a peer merged into it reported: a Component the classification
+  // made a parent is served from the merged view, not by the peer.
+  auto serve_here = [](auto & entities) {
+    for (auto & entity : entities) {
+      if (entity.routed_to.empty() &&
+          std::find(entity.contributors.begin(), entity.contributors.end(), "local") != entity.contributors.end()) {
+        entity.available = true;
+      }
+    }
+  };
+  stamp_routes(merged.areas, false);
+  stamp_routes(merged.components, true);
+  stamp_routes(merged.apps, false);
+  stamp_routes(merged.functions, false);
+  serve_here(merged.components);
 
-void AggregationManager::update_routing_table(const std::unordered_map<std::string, std::string> & table) {
-  std::unique_lock<std::shared_mutex> lock(mutex_);
-  routing_table_ = table;
+  return merged;
 }
 
 void AggregationManager::set_leaf_warnings(std::vector<LeafCollisionWarning> warnings) {
@@ -701,72 +1045,6 @@ void AggregationManager::set_leaf_warnings(std::vector<LeafCollisionWarning> war
 std::vector<LeafCollisionWarning> AggregationManager::get_leaf_warnings() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   return leaf_warnings_;
-}
-
-std::optional<std::string> AggregationManager::find_peer_for_entity(const std::string & entity_id) const {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  auto it = routing_table_.find(entity_id);
-  if (it != routing_table_.end()) {
-    return it->second;
-  }
-  return std::nullopt;
-}
-
-std::string AggregationManager::local_member_id(const std::string & peer_name, const std::string & member_id) const {
-  if (peer_name.empty() || member_id.empty()) {
-    return member_id;
-  }
-  const std::string prefixed = peer_name + EntityMerger::SEPARATOR + member_id;
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  auto it = routing_table_.find(prefixed);
-  // The routing entry has to belong to THIS peer. Another peer can own an
-  // entity whose id happens to read like this peer's prefix, and answering with
-  // it would re-address the item to a gateway that never sent it.
-  return (it != routing_table_.end() && it->second == peer_name) ? prefixed : member_id;
-}
-
-void AggregationManager::update_peer_contributors(
-    std::unordered_map<std::string, std::vector<std::string>> contributors) {
-  // Drop entries with empty contributor lists - they would be indistinguishable
-  // from "local-only" lookups and only waste space.
-  for (auto it = contributors.begin(); it != contributors.end();) {
-    if (it->second.empty()) {
-      it = contributors.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  std::unique_lock<std::shared_mutex> lock(mutex_);
-  peer_contributors_by_entity_ = std::move(contributors);
-}
-
-bool AggregationManager::has_peer_contributors(const std::string & entity_id) const {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  if (routing_table_.count(entity_id) > 0u) {
-    return true;
-  }
-  auto it = peer_contributors_by_entity_.find(entity_id);
-  return it != peer_contributors_by_entity_.end() && !it->second.empty();
-}
-
-std::vector<std::string> AggregationManager::get_peer_contributors(const std::string & entity_id) const {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  std::vector<std::string> result;
-  // Routed-leaf entry wins ordering: it always reflects the authoritative
-  // owner of the entity's runtime state.
-  auto rt_it = routing_table_.find(entity_id);
-  if (rt_it != routing_table_.end()) {
-    result.push_back(rt_it->second);
-  }
-  auto pc_it = peer_contributors_by_entity_.find(entity_id);
-  if (pc_it != peer_contributors_by_entity_.end()) {
-    for (const auto & name : pc_it->second) {
-      if (std::find(result.begin(), result.end(), name) == result.end()) {
-        result.push_back(name);
-      }
-    }
-  }
-  return result;
 }
 
 std::string AggregationManager::get_peer_url(const std::string & peer_name) const {
@@ -818,21 +1096,58 @@ void AggregationManager::forward_request(const std::string & peer_name, const ht
     return;
   }
 
-  // Strip peer prefix from entity ID in the path if present.
-  // When entity ID collision causes renaming (e.g., camera_driver -> peer_b__camera_driver),
-  // the peer only knows the entity by its original ID (camera_driver), so we must strip
-  // the prefix before forwarding.
-  // Anchor to path segment boundary: the prefix must appear right after '/' to avoid
-  // false matches inside other path segments (e.g., "v1" matching "/api/v1/").
-  std::string forwarded_path = target_path;
-  std::string prefix = peer_name + EntityMerger::SEPARATOR;
-  auto prefix_pos = forwarded_path.find(prefix);
-  if (prefix_pos != std::string::npos && prefix_pos > 0 && forwarded_path[prefix_pos - 1] == '/') {
-    forwarded_path.erase(prefix_pos, prefix.size());
+  // A forward carries the instance ids of the gateways it passed through. One
+  // that reaches this gateway again, or would go to a peer it passed through,
+  // went round a cycle of gateways that aggregate each other; sent on, it would
+  // bounce until every worker of the gateways on the cycle waits on another. It
+  // ends here. The peer is checked before sending: its workers may all wait on
+  // this gateway, and a request queued there would wait until the forward timeout.
+  auto visited = split_fan_out_visited(req.get_header_value(kFanOutVisitedHeader));
+  const auto on_path = [&visited](const std::string & id) {
+    return !id.empty() && std::find(visited.begin(), visited.end(), id) != visited.end();
+  };
+  const bool came_back = on_path(instance_id_);
+  const bool peer_on_path = on_path(peer->instance_id());
+  const bool too_long =
+      visited.size() >= kMaxFanOutVisited || std::any_of(visited.begin(), visited.end(), [](const std::string & id) {
+        return id.size() > kMaxFanOutVisitedIdLength;
+      });
+  if (came_back || peer_on_path || too_long) {
+    const std::string why = came_back      ? "came back to this gateway"
+                            : peer_on_path ? "already passed through peer '" + peer_name + "'"
+                                           : "passed through too many gateways";
+    if (!loop_warned_.exchange(true)) {
+      MEDKIT_LOG_WARN(logger_,
+                      "Aggregation: a request for %s %s and is not forwarded to peer '%s'. Gateways that aggregate "
+                      "each other are a configuration error.",
+                      target_path.c_str(), why.c_str(), peer_name.c_str());
+    } else {
+      MEDKIT_LOG_DEBUG(logger_, "Aggregation: a request for %s %s and is not forwarded to peer '%s'",
+                       target_path.c_str(), why.c_str(), peer_name.c_str());
+    }
+    res.status = 508;
+    nlohmann::json error_body;
+    error_body["error_code"] = ERR_VENDOR_ERROR;
+    error_body["vendor_code"] = ERR_X_MEDKIT_PEER_LOOP;
+    error_body["message"] = "Request for " + target_path + " " + why + "; the gateways aggregate each other";
+    res.set_content(error_body.dump(), "application/json");
+    return;
+  }
+  visited.push_back(instance_id_);
+  std::string visited_value;
+  for (const auto & id : visited) {
+    visited_value += visited_value.empty() ? id : "," + id;
   }
 
+  // The path is sent as given. A caller that forwards a request for an entity
+  // this gateway renamed on collision names it by the id the peer knows it by,
+  // which only the rename the merge recorded on the entity can say: reading
+  // `<peer>__` off the path would also strip it from a peer's own entity whose
+  // id merely starts that way.
   httplib::Request modified_req = req;
-  modified_req.path = forwarded_path;
+  modified_req.path = target_path;
+  modified_req.headers.erase(kFanOutVisitedHeader);
+  modified_req.set_header(kFanOutVisitedHeader, visited_value);
 
   peer->forward_request(modified_req, res);
 }
@@ -850,6 +1165,8 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
     /// fan-out failure indistinguishable on the wire.
     std::string failure_reason;
     nlohmann::json items = nlohmann::json::array();
+    /// The `x-medkit` object of the answer, when it has one.
+    std::shared_ptr<const nlohmann::json> x_medkit;
     /// What the peer itself could not reach, when it fanned out further.
     std::vector<dto::PeerFailure> nested_failures;
   };
@@ -869,15 +1186,15 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
     visited = split_fan_out_visited(it->second);
   }
 
-  // Snapshot healthy peers under lock, release before network I/O.
+  // Snapshot the peers to ask under lock, release before network I/O.
   // When target_peers is non-null, restrict the snapshot to matching peers.
   std::vector<std::shared_ptr<PeerClient>> snapshot;
+  // Peers this request should reach that are marked unhealthy. They are not
+  // asked, and each is a failed peer: the answer must not look complete.
+  std::vector<std::string> unhealthy;
   {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     for (const auto & peer : peers_) {
-      if (!peer->is_healthy()) {
-        continue;
-      }
       if (target_peers != nullptr &&
           std::find(target_peers->begin(), target_peers->end(), peer->name()) == target_peers->end()) {
         continue;
@@ -890,6 +1207,10 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
         if (!peer_id.empty() && std::find(visited.begin(), visited.end(), peer_id) != visited.end()) {
           continue;
         }
+      }
+      if (!peer->is_healthy()) {
+        unhealthy.push_back(peer->name());
+        continue;
       }
       snapshot.push_back(peer);
     }
@@ -907,6 +1228,15 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
       pr.peer_name = peer->name();
 
       auto result = peer->forward_and_get_json("GET", path, auth_header, headers);
+      if (!result.has_value() && (result.error().kind == PeerFailureKind::kEntityNotFound ||
+                                  result.error().kind == PeerFailureKind::kResourceNotSupported)) {
+        // The peer holds nothing by the id in the path, or does not serve the
+        // resource at all, so it has nothing to add. That is an answer, not a
+        // failed peer: counting it as one marks a complete result partial and
+        // names a healthy peer as failed.
+        pr.success = true;
+        return pr;
+      }
       if (!result.has_value()) {
         pr.success = false;
         pr.failure_reason = peer_failure_reason(result.error().kind);
@@ -914,7 +1244,7 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
       }
 
       pr.success = true;
-      const auto & response_json = result.value();
+      auto & response_json = result.value();
       if (response_json.contains("items") && response_json["items"].is_array()) {
         pr.items = response_json["items"];
       }
@@ -925,39 +1255,69 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
                                 x_medkit->contains("partial") && (*x_medkit)["partial"].is_boolean() &&
                                 (*x_medkit)["partial"].get<bool>();
       if (peer_partial) {
+        // The failed peers the peer names, each once and up to
+        // kMaxNestedPeerFailures of them, then the reason it gives for each,
+        // read in one pass over peer_failures: matching every name against
+        // every entry is quadratic in what the peer chose to send. The first
+        // entry naming a peer is its reason. A peer that predates
+        // peer_failures names no reason; its partial flag meant a peer call
+        // that failed, which is what unreachable says.
         std::vector<std::string> nested_names;
+        std::unordered_map<std::string, std::optional<std::string>> reasons;
         if (auto names = x_medkit->find("failed_peers"); names != x_medkit->end() && names->is_array()) {
           for (const auto & name : *names) {
-            if (name.is_string()) {
+            if (nested_names.size() == kMaxNestedPeerFailures) {
+              break;
+            }
+            if (name.is_string() && name.get_ref<const std::string &>().size() <= kMaxNestedPeerNameLength &&
+                reasons.emplace(name.get<std::string>(), std::nullopt).second) {
               nested_names.push_back(name.get<std::string>());
             }
           }
         }
-        for (const auto & name : nested_names) {
-          // A peer that predates peer_failures names no reason. Its partial
-          // flag meant a peer call that failed, which is what unreachable says.
-          std::string reason = "unreachable";
-          if (auto failures = x_medkit->find("peer_failures"); failures != x_medkit->end() && failures->is_array()) {
-            for (const auto & failure : *failures) {
-              if (!failure.is_object()) {
-                continue;
-              }
-              const auto named = failure.find("peer");
-              const auto why = failure.find("reason");
-              if (named != failure.end() && named->is_string() && named->get<std::string>() == name) {
-                if (why != failure.end() && why->is_string()) {
-                  reason = why->get<std::string>();
-                }
-                break;
-              }
+        size_t unsettled = reasons.size();
+        if (auto failures = x_medkit->find("peer_failures"); failures != x_medkit->end() && failures->is_array()) {
+          for (const auto & failure : *failures) {
+            if (unsettled == 0) {
+              break;
             }
+            if (!failure.is_object()) {
+              continue;
+            }
+            const auto named = failure.find("peer");
+            if (named == failure.end() || !named->is_string()) {
+              continue;
+            }
+            auto reason = reasons.find(named->get_ref<const std::string &>());
+            if (reason == reasons.end() || reason->second.has_value()) {
+              continue;
+            }
+            const auto why = failure.find("reason");
+            const bool readable = why != failure.end() && why->is_string() &&
+                                  why->get_ref<const std::string &>().size() <= kMaxNestedPeerReasonLength;
+            reason->second = readable ? why->get<std::string>() : "unreachable";
+            --unsettled;
           }
-          pr.nested_failures.push_back(dto::PeerFailure{pr.peer_name + "/" + name, std::move(reason)});
+        }
+        // Listed in the order the peer named them until the next entry would
+        // take the answer past kMaxNestedPeerFailureBytes. The names left out
+        // keep the answer partial all the same.
+        size_t added_bytes = 0;
+        for (const auto & name : nested_names) {
+          auto failure = dto::PeerFailure{pr.peer_name + "/" + name, reasons[name].value_or("unreachable")};
+          added_bytes += failure.peer.size() + failure.reason.size();
+          if (added_bytes > kMaxNestedPeerFailureBytes) {
+            break;
+          }
+          pr.nested_failures.push_back(std::move(failure));
         }
         // Partial with nobody named breaks the contract this route promises.
         if (pr.nested_failures.empty()) {
           pr.nested_failures.push_back(dto::PeerFailure{pr.peer_name, "invalid-response"});
         }
+      }
+      if (x_medkit != response_json.end() && x_medkit->is_object()) {
+        pr.x_medkit = std::make_shared<const nlohmann::json>(std::move(*x_medkit));
       }
       return pr;
     }));
@@ -966,6 +1326,11 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
   // Merge results from all peers
   FanOutResult fan_out_result;
   fan_out_result.merged_items = nlohmann::json::array();
+  for (auto & name : unhealthy) {
+    fan_out_result.is_partial = true;
+    fan_out_result.peer_failures.push_back(dto::PeerFailure{name, peer_failure_reason(PeerFailureKind::kUnreachable)});
+    fan_out_result.failed_peers.push_back(std::move(name));
+  }
   for (auto & f : futures) {
     auto pr = f.get();
     if (!pr.success) {
@@ -977,6 +1342,7 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
     for (auto & item : pr.items) {
       fan_out_result.merged_items.push_back(std::move(item));
       fan_out_result.item_peers.push_back(pr.peer_name);
+      fan_out_result.item_x_medkit.push_back(pr.x_medkit);
     }
     for (auto & failure : pr.nested_failures) {
       fan_out_result.is_partial = true;
@@ -1020,6 +1386,21 @@ PeerClient * AggregationManager::find_peer(const std::string & name) const {
     }
   }
   return nullptr;
+}
+
+tl::expected<nlohmann::json, PeerError> AggregationManager::get_json_from_peer(const std::string & peer_name,
+                                                                               const std::string & path,
+                                                                               const std::string & auth_header) const {
+  std::shared_ptr<PeerClient> peer;
+  {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    peer = find_peer_shared(peer_name);
+  }
+  if (!peer) {
+    return tl::unexpected(
+        PeerError{PeerFailureKind::kUnreachable, "Peer '" + peer_name + "' is not known to this gateway"});
+  }
+  return peer->forward_and_get_json("GET", path, auth_header, httplib::Headers{{"X-Medkit-No-Fan-Out", "1"}});
 }
 
 std::shared_ptr<PeerClient> AggregationManager::find_peer_shared(const std::string & name) const {
