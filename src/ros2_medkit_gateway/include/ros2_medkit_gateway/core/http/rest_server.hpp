@@ -16,6 +16,7 @@
 
 #include <httplib.h>
 
+#include <atomic>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -29,6 +30,7 @@
 #include "ros2_medkit_gateway/core/http/handlers/handlers.hpp"
 #include "ros2_medkit_gateway/core/http/http_server.hpp"
 #include "ros2_medkit_gateway/core/http/rate_limiter.hpp"
+#include "ros2_medkit_gateway/core/http/request_audit.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 
 // Forward declare RouteRegistry to avoid pulling in full header
@@ -64,7 +66,7 @@ class RESTServer {
   RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStateReader> lifecycle_reader,
              const std::string & host, int port, const CorsConfig & cors_config, const AuthConfig & auth_config,
              const RateLimitConfig & rate_limit_config, const RestConfig & rest_config,
-             const TlsConfig & tls_config = TlsConfig{});
+             const TlsConfig & tls_config = TlsConfig{}, std::unique_ptr<RequestAuditSink> audit_sink = nullptr);
   ~RESTServer();
 
   RESTServer(const RESTServer &) = delete;
@@ -72,8 +74,18 @@ class RESTServer {
   RESTServer(RESTServer &&) = delete;
   RESTServer & operator=(RESTServer &&) = delete;
 
+  /// Bind the listening socket in the calling thread; kFailed, with the reason in `error`, when it
+  /// cannot. Call before start() to learn the outcome; GatewayNode does.
+  BindResult bind(std::string & error);
+  /// Serve; blocks until stop(). Binds first, as bind() does, when the socket is not bound yet; a
+  /// failed bind is logged and start() returns.
   void start();
   void stop();
+
+  /// The port the socket is bound to: the configured port, or the one the kernel picked for port 0. 0 until bound.
+  int bound_port() const {
+    return bound_port_.load();
+  }
 
   /// Set trigger handlers (called by GatewayNode after TriggerManager is created).
   /// Creates TriggerHandlers using the existing handler context and SSE client tracker.
@@ -94,6 +106,14 @@ class RESTServer {
   bool is_running() const {
     return http_server_ && http_server_->is_running();
   }
+
+  /// The manager holding clients and refresh records, or nullptr while authentication is off. Owned here.
+  AuthManager * auth_manager() const {
+    return auth_manager_.get();
+  }
+
+  std::size_t audit_dropped_writes() const;
+  bool audit_healthy() const;
 
  private:
   void setup_routes();
@@ -117,12 +137,17 @@ class RESTServer {
   GatewayServices & services_;
   std::string host_;
   int port_;
+  int64_t bind_wait_sec_{70};
+  bool bound_{false};
+  std::atomic<int> bound_port_{0};
   CorsConfig cors_config_;
   AuthConfig auth_config_;
   TlsConfig tls_config_;
   std::unique_ptr<AuthManager> auth_manager_;
   std::unique_ptr<AuthMiddleware> auth_middleware_;
   std::unique_ptr<RateLimiter> rate_limiter_;
+  const RequestAuditFilter audit_filter_;
+  std::unique_ptr<AsyncRequestAudit> request_audit_;
 
   // HTTP/HTTPS server manager
   std::unique_ptr<HttpServerManager> http_server_;

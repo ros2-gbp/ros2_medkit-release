@@ -40,11 +40,30 @@ launch arguments:
    * - ``params_file``
      - ``config/bringup_params.yaml``
      - Parameter file applied to the fault_manager (healing + black-box rosbag).
-       Point this at your own file to override. The gateway and bridges run with
-       their own configs; tune those via their launch args.
+       Point this at your own file to override. The bridges run with their own
+       configs; tune those via their launch args.
+   * - ``gateway_config_file``
+     - ``config_file`` if given, else ``config/gateway_params.yaml``
+     - Parameter file applied to the gateway, over its defaults (plugins and
+       their settings, for example). One file can hold a ``fault_manager`` and
+       a ``ros2_medkit_gateway`` section and be passed as both
+       ``params_file`` and ``gateway_config_file``. With a file other than the
+       shipped one, the default ``cors_allowed_origins`` is not applied: the
+       file's ``cors.allowed_origins`` is, and without it CORS is off (pass
+       ``cors_allowed_origins`` to set it). The launch file always sets
+       ``server.host``, ``server.port``, ``refresh_interval_ms`` (30000) and
+       ``server.allow_unauthenticated_remote`` from its arguments, over the same
+       keys in the file (unless the file's section comes after a ``/**``
+       section; see :doc:`plugin-system`, "Loading the plugin").
    * - ``server_host``
      - ``127.0.0.1``
-     - Host to bind the gateway REST server (use ``0.0.0.0`` to expose it).
+     - Host to bind the gateway REST server (use ``0.0.0.0`` to expose it; see
+       ``allow_unauthenticated_remote``).
+   * - ``allow_unauthenticated_remote``
+     - ``false``
+     - Let the gateway bind a non-loopback ``server_host`` with authentication
+       off. Without it, and without ``MEDKIT_JWT_SECRET``, such a gateway
+       refuses to start.
    * - ``server_port``
      - ``8080``
      - Gateway REST API port.
@@ -69,10 +88,16 @@ launch arguments:
 
 .. note::
 
+   The launch ends when the gateway exits, with a non-zero exit code when the
+   gateway failed (for example, when it refuses a non-loopback ``server_host``
+   without authentication).
+
+.. note::
+
    In a container without ``--network host``, ``127.0.0.1`` is the container's
    own loopback: the published port answers with ``Connection reset by peer``
-   or an empty reply. Run ``bringup.launch.py server_host:=0.0.0.0`` and publish
-   the port as ``-p 127.0.0.1:8080:8080`` to keep the API (no authentication by
+   or an empty reply. Run ``bringup.launch.py server_host:=0.0.0.0 allow_unauthenticated_remote:=true``
+   and publish the port as ``-p 127.0.0.1:8080:8080`` to keep the API (no authentication by
    default) off the LAN.
 
 Verify
@@ -98,8 +123,32 @@ Then query the gateway and the black-box:
      "{fault_code: 'DEMO_FAULT'}"
 
 With ``healing_enabled`` on, a recovery signal (e.g. an action transitioning to
-SUCCEEDED) clears the fault automatically. Log faults have no recovery signal, so
-``LOG_*`` faults do not auto-clear.
+SUCCEEDED) clears the fault automatically. A log line has no recovery signal, so
+a ``LOG_*`` fault does not auto-clear by default. To heal one, set the log
+bridge's ``heal_after_sec`` and list its code in ``heal_codes``: the bridge
+reports one PASSED once the line has not been logged for that long, and this
+preset's fault manager settings heal the fault on it. List only lines that
+repeat while their problem lasts; see :doc:`../config/log-bridge` (Healing).
+
+Bringup starts the log bridge with its installed ``config/log_bridge.yaml``
+only: ``log_bridge.launch.py`` takes no parameters file, and the bridge reads
+its parameters once at startup, so ``ros2 param set`` changes nothing. To set
+the two parameters, turn the bridge off in bringup and start it yourself with
+the installed file plus your values:
+
+.. code-block:: bash
+
+   ros2 launch ros2_medkit_gateway bringup.launch.py enable_log_bridge:=false
+
+   # in a second terminal
+   ros2 run ros2_medkit_log_bridge log_bridge_node --ros-args \
+     -r __node:=log_bridge \
+     --params-file $(ros2 pkg prefix ros2_medkit_log_bridge)/share/ros2_medkit_log_bridge/config/log_bridge.yaml \
+     -p heal_after_sec:=30.0 \
+     -p "heal_codes:=['LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_*']"
+
+Editing the installed ``log_bridge.yaml`` works too, but a rebuild or a package
+update overwrites it.
 
 Bridge runtime cost and tuning
 ------------------------------

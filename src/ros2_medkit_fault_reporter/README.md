@@ -101,6 +101,22 @@ Report that a fault condition has cleared. PASSED events are filtered by the sam
 reporter_->report_passed("MOTOR_OVERHEAT");
 ```
 
+### `report_passed_unfiltered(fault_code)` (Advanced)
+
+Send one PASSED event now, past the local filter, and clear the filter's FAILED and PASSED
+counts for that code, so its next occurrence is counted from zero. For a caller that decides
+itself when a condition has cleared and wants exactly one PASSED for it, such as the log
+bridge healing a log line that stopped. Like every report, it is dropped while the
+FaultManager service is not ready, or when `max_pending` reports of this reporter already
+wait. It returns `true` only when the PASSED was queued, so a caller that sees `false` keeps
+its condition and tries again later.
+
+```cpp
+if (!reporter_->report_passed_unfiltered("LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_a1b2c3d4")) {
+  // Dropped: try again on the next check.
+}
+```
+
 ## Local Filtering
 
 The reporter includes optional local filtering to reduce noise from repeated fault occurrences.
@@ -134,7 +150,7 @@ is NaN, infinite or not positive becomes 1.0. These last two are not logged.
 
 ## Delivery
 
-`report()` and `report_passed()` return at once. The reporter keeps each request until the
+`report()`, `report_passed()` and `report_passed_unfiltered()` return at once. The reporter keeps each request until the
 FaultManager answers it, and sends it again when no response comes within `ack_timeout_sec`. After
 `max_attempts` requests it logs a warning that names the fault code and drops the report. A client
 can see the service as ready before the server has matched it, and a request sent then is lost. This
@@ -230,7 +246,7 @@ void check_sensor() {
 }
 ```
 
-See [ros2_medkit_fault_manager README](../ros2_medkit_fault_manager/README.md) for debounce configuration details.
+See [ros2_medkit_fault_manager README](https://github.com/selfpatch/ros2_medkit/blob/main/src/ros2_medkit_fault_manager/README.md) for debounce configuration details.
 
 ## Building
 
