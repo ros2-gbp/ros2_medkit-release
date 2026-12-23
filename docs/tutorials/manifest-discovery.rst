@@ -237,7 +237,10 @@ via the health endpoint (``GET /health``). The report includes:
 - Layer names and ordering
 - Total entity count, enrichment count
 - Conflict details (which layers disagreed on which field groups)
-- Cross-type ID collision warnings
+- For each id held by entities of more than one type, one count (``id_collisions``)
+  for every type past the first: an id held by an Area, a Component and an App
+  adds 2. Such ids are legitimate, since every route names the entity type, and
+  each pair of types is logged once at INFO when it appears
 - Gap-fill filtering statistics
 
 In hybrid mode, the ``GET /health`` response includes full discovery diagnostics:
@@ -248,6 +251,7 @@ In hybrid mode, the ``GET /health`` response includes full discovery diagnostics
      "discovery": {
        "mode": "hybrid",
        "strategy": "hybrid",
+       "refresh": {"passes": 12, "pending": false},
        "pipeline": {
          "layers": ["manifest", "runtime"],
          "total_entities": 12,
@@ -279,14 +283,18 @@ Runtime Linking
 
    **Trigger entity resolution in hybrid mode**
 
-   In hybrid mode, fault and log triggers are delivered using the manifest entity
-   ID rather than the raw ROS node FQN. The runtime linker builds a node-to-app
-   mapping during the linking phase (step 4 above), and the fault manager and log
-   manager use this mapping to resolve incoming trigger events to the correct
-   manifest entity. This means fault codes, log subscriptions, and SSE events
-   reference stable manifest IDs (e.g., ``lidar-driver``) instead of the
-   ephemeral node FQN (e.g., ``/sensors/velodyne_driver``), even when nodes
+   In hybrid mode, fault triggers are delivered using the manifest entity ID
+   rather than the raw ROS node FQN. The runtime linker builds a node-to-app
+   mapping during the linking phase (step 4 above), and fault trigger events are
+   resolved through it to the correct manifest entity. This means fault codes and
+   SSE events reference stable manifest IDs (e.g., ``lidar-driver``) instead of
+   the ephemeral node FQN (e.g., ``/sensors/velodyne_driver``), even when nodes
    restart and re-bind.
+
+   Log triggers do not use this mapping. A trigger on ``/{entity}/logs`` checks
+   each entry's logger name against the entity's log sources, the rule
+   ``GET /{entity}/logs`` lists by, in every discovery mode. The ``logs``
+   collection in :doc:`/api/rest` lists the limits of that check.
 
 ROS Binding Configuration
 ~~~~~~~~~~~~~~~~~~~~~~~~~
