@@ -19,11 +19,13 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
 #include "rcl_interfaces/msg/log.hpp"
 #include "ros2_medkit_fault_reporter/fault_reporter.hpp"
+#include "ros2_medkit_log_bridge/node_name_resolver.hpp"
 
 namespace ros2_medkit_log_bridge {
 
@@ -51,11 +53,15 @@ class LogBridgeNode : public rclcpp::Node {
   /// Auto-generate a stable fault code from the originating node's FQN and the
   /// log message. Numbers/hex/paths in the message are normalized away so the
   /// same logical message maps to the same code across occurrences.
-  /// Format: <PREFIX>_<NODE>_<HASH>, clamped to medkit's [A-Z0-9_] / 64-char rule.
+  /// Format: <PREFIX>_<NODE>_<WORDS>_<HASH>, clamped to medkit's [A-Z0-9_] / 64-char rule.
+  /// <WORDS> are the leading ASCII words of the message, normalized like the
+  /// template but with contractions joined, in what room the node leaves (none
+  /// with readable_codes false, or when none fit). The hash is of the template.
   std::string generate_fault_code(const std::string & source_id, const std::string & message) const;
 
-  /// Normalize a log message into a stable template (lowercased, digit/hex/path
-  /// runs stripped, whitespace collapsed, isolated single-letter tokens dropped).
+  /// Normalize a log message into a stable template (ASCII lowercased, digit/hex/path
+  /// runs stripped, whitespace collapsed, isolated single ASCII letters dropped).
+  /// Non-ASCII UTF-8 characters are kept as word characters.
   /// Exposed for unit testing.
   static std::string normalize_message(const std::string & message);
 
@@ -81,6 +87,23 @@ class LogBridgeNode : public rclcpp::Node {
   /// the entity in the SOVD tree. Exposed for unit testing.
   static std::string node_source_id(const std::string & log_name);
 
+  /// The source_id the bridge reports a log line under. With
+  /// resolve_namespaced_nodes on, a logger name that matches a node in the ROS
+  /// graph resolves to that node's FQN ("robot1.planner_server" ->
+  /// "/robot1/planner_server"); otherwise, and on no match, node_source_id().
+  /// Exposed for unit testing.
+  std::string source_id_for(const std::string & log_name);
+
+  /// Remove an apostrophe (' or U+2019) that has an ASCII letter after it and at
+  /// least two before it, so a contraction stays one word in the code ("can't" -> "cant"). Used for the
+  /// code's words only, never for the hash. Exposed for unit testing.
+  static std::string join_contractions(const std::string & message);
+
+  /// Upper-snake the leading words of a normalized template into at most
+  /// max_len characters: whole words only, in order; words that are not all
+  /// ASCII letters are skipped. Exposed for unit testing.
+  static std::string code_words(const std::string & templ, size_t max_len);
+
   /// FNV-1a 32-bit hash, fixed spec, emitted as 8 lowercase hex chars. Exposed
   /// for unit testing so a known input asserts a known constant.
   static std::string fnv1a_hex(const std::string & in);
@@ -93,11 +116,41 @@ class LogBridgeNode : public rclcpp::Node {
 
   /// Fetch (or lazily create) the per-source FaultReporter for an originating
   /// node, so the fault's source_id is the node that logged, not the bridge.
-  /// Bounded by max_tracked_nodes_ with LRU eviction. Exposed for unit testing.
-  ros2_medkit_fault_reporter::FaultReporter * reporter_for(const std::string & source_id);
+  /// Bounded by max_tracked_nodes_ with LRU eviction. With `touch` false (the
+  /// heal timer, which has no new line from the node) a tracked reporter keeps
+  /// its place in the LRU order, and a missing one is created at the
+  /// least-recently-used end without evicting any other: a heal never costs a
+  /// node that still logs its LocalFilter counts. Exposed for unit testing.
+  ros2_medkit_fault_reporter::FaultReporter * reporter_for(const std::string & source_id, bool touch = true);
 
   /// Number of currently tracked per-node reporters. Exposed for unit testing.
   size_t tracked_reporter_count();
+
+  /// Whether a fault code matches a heal_codes entry: an exact code, or a
+  /// pattern where each '*' stands for any run of characters (none included).
+  static bool code_matches(const std::string & pattern, const std::string & fault_code);
+
+  /// Whether this bridge heals the code: heal_after_sec above 0 and the code
+  /// matches an entry of heal_codes.
+  bool heals(const std::string & fault_code) const;
+
+  /// Record that a fault code occurred now, from this source. No-op for a code
+  /// this bridge does not heal. Exposed for unit testing.
+  void note_seen(const std::string & fault_code, const std::string & source_id, const rclcpp::Time & now);
+
+  /// The (fault_code, source_id) pairs not seen for heal_after_sec, left in
+  /// place. Exposed for unit testing.
+  std::vector<std::pair<std::string, std::string>> quiet_codes(const rclcpp::Time & now);
+
+  /// Send one PASSED for every code not seen for heal_after_sec, through its
+  /// source's reporter, and forget the code. A code whose reporter does not
+  /// see the fault manager service yet is kept, so the next call sends it.
+  /// Returns how many PASSED were sent. Called by the heal timer; exposed for
+  /// unit testing.
+  size_t heal_quiet_codes(const rclcpp::Time & now);
+
+  /// Number of codes waiting to heal. Exposed for unit testing.
+  size_t tracked_seen_count();
 
  private:
   void log_callback(const rcl_interfaces::msg::Log::ConstSharedPtr & msg);
@@ -122,6 +175,20 @@ class LogBridgeNode : public rclcpp::Node {
   std::unordered_map<std::string, rclcpp::Time> last_forward_;
   std::mutex cooldown_mutex_;
 
+  // Codes this bridge heals: when each was last logged and by whom. An entry
+  // leaves when its PASSED is sent, so the map holds only codes seen in the
+  // last heal_after_sec, and codes waiting for the fault manager service.
+  struct SeenCode {
+    std::string source_id;
+    rclcpp::Time last_seen;
+  };
+  std::unordered_map<std::string, SeenCode> seen_;
+  /// Whether a code last seen at `last_seen` is quiet at `now`: the one window
+  /// check of quiet_codes and heal_quiet_codes.
+  bool is_quiet(const rclcpp::Time & last_seen, const rclcpp::Time & now) const;
+  std::mutex seen_mutex_;
+  rclcpp::TimerBase::SharedPtr heal_timer_;
+
   // Configuration
   std::string rosout_topic_;
   uint8_t severity_floor_;
@@ -130,11 +197,21 @@ class LogBridgeNode : public rclcpp::Node {
   std::vector<std::string> include_only_nodes_;
   int max_tracked_nodes_;
   double report_cooldown_sec_;
+  // Seconds a code must stay out of /rosout before the bridge reports it
+  // PASSED; 0 (default) never reports PASSED.
+  double heal_after_sec_;
+  // Codes (or '*' patterns) that may heal; empty means none does.
+  std::vector<std::string> heal_codes_;
   std::string own_node_name_;
   // When true (default), never promote logs from the medkit stack's own
   // infrastructure nodes (fault_manager, gateway, the other bridges) - else
   // their /rosout lines feed back into faults about medkit itself.
   bool exclude_medkit_stack_;
+  // When true (default), put the leading words of the message in the fault code.
+  bool readable_codes_;
+  // Set only when resolve_namespaced_nodes is true (default); null keeps the
+  // old first-segment rule for every log line.
+  std::unique_ptr<NodeNameResolver> resolver_;
 };
 
 }  // namespace ros2_medkit_log_bridge
