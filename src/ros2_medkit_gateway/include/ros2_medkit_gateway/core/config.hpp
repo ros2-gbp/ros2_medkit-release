@@ -14,11 +14,15 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
+
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -32,6 +36,16 @@ struct ServerIdentity {
   std::string server_version{kGatewayVersion};
 };
 
+inline constexpr std::size_t kDefaultAuditByteBudget = 8 * 1024 * 1024;
+
+struct AuditConfig {
+  bool enabled{false};
+  AuthRequirement record_for{AuthRequirement::WRITE};
+  std::vector<std::string> exclude_paths;
+  /// C++ configuration only. Bounds retained audit entries, including the active write.
+  std::size_t byte_budget{kDefaultAuditByteBudget};
+};
+
 /// Raw configuration values the REST layer reads. Clamping happens where the value is used.
 /// A program that hosts the core sets the `ServerIdentity` fields to its own values.
 struct RestConfig : ServerIdentity {
@@ -40,10 +54,15 @@ struct RestConfig : ServerIdentity {
   int64_t sse_keepalive_interval_sec{30};
   int64_t sse_max_duration_sec{3600};
   bool docs_enabled{true};
+  /// The resources this gateway does not serve (see ResourceSwitches).
+  ResourceSwitches resources;
   std::string server_host{"localhost"};
   int64_t server_port{8080};
+  /// Longest wait for closing connections of an earlier process to release the bind address; 0 = none.
+  int64_t bind_wait_sec{70};
   /// Logger name the REST server reports its warnings under.
   std::string logger_name{"rest_server"};
+  AuditConfig audit;
 };
 
 /// Where uploaded bulk data goes and what a host accepts. The defaults are the node's `bulk_data.*` defaults.
@@ -72,8 +91,11 @@ struct TlsConfig {
   /// Path to PEM-encoded private key file
   std::string key_file;
 
-  /// Optional: Path to CA certificate file for client verification (mutual TLS)
+  /// Path to the CA bundle client certificates are checked against. Used only with require_client_cert.
   std::string ca_file;
+
+  /// Require a client certificate signed by ca_file (mutual TLS). Default: false.
+  bool require_client_cert{false};
 
   /// Minimum TLS version: "1.2" or "1.3" (default: "1.2")
   std::string min_version{"1.2"};
@@ -102,6 +124,7 @@ class TlsConfigBuilder {
   TlsConfigBuilder & with_cert_file(const std::string & cert_file);
   TlsConfigBuilder & with_key_file(const std::string & key_file);
   TlsConfigBuilder & with_ca_file(const std::string & ca_file);
+  TlsConfigBuilder & with_require_client_cert(bool require_client_cert);
   TlsConfigBuilder & with_min_version(const std::string & min_version);
 
   /// Build and validate the configuration
