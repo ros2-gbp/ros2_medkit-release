@@ -38,6 +38,7 @@ find_package(ros2_medkit_fault_reporter REQUIRED)
 # Library target (for testing)
 add_library(log_bridge_lib SHARED
   src/log_bridge_node.cpp
+  src/node_name_resolver.cpp
 )
 
 target_include_directories(log_bridge_lib PUBLIC
@@ -96,11 +97,20 @@ if(BUILD_TESTING)
   target_link_libraries(test_log_bridge log_bridge_lib)
   medkit_target_dependencies(test_log_bridge rclcpp rcl_interfaces ros2_medkit_msgs)
 
+  medkit_add_gtest(test_node_name_resolver test/test_node_name_resolver.cpp)
+  target_link_libraries(test_node_name_resolver log_bridge_lib)
+
   # Integration test (launch_testing): fault_manager + bridge + synthetic /rosout
   install(DIRECTORY test
     DESTINATION share/${PROJECT_NAME}
   )
-  medkit_add_launch_test(test_integration test/test_integration.test.py TIMEOUT 90)
+  # TIMEOUT is above the worst case, every wait in the file running out, so a
+  # stuck wait fails with its own message instead of a CTest kill: params check
+  # 2 x 30 s, setUpClass 10 + 15 s, test_01 25 s, test_02 15 + 5 + 12 s,
+  # test_03 15 + 5 s, test_04 25 s, test_05 25 s, one 5 s list_faults call past
+  # each deadline (8 x 5 s), shutdown 30 + 15 s: about 300 s.
+  medkit_add_launch_test(test_integration test/test_integration.test.py TIMEOUT 320)
+  medkit_add_launch_test(test_heal_quiet test/test_heal_quiet.test.py TIMEOUT 150)
 
   ros2_medkit_relax_vendor_warnings()
 endif()
