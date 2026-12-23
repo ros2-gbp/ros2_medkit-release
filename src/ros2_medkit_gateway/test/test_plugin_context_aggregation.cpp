@@ -17,13 +17,11 @@
 //   - list_all_faults (peers queried via /api/v1/faults)
 //   - get_entity_snapshot (peer entities already in cache from discovery refresh)
 
-#include <arpa/inet.h>
 #include <gtest/gtest.h>
 #include <httplib.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -48,31 +46,26 @@ using ros2_medkit_gateway::GatewayNode;
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Port / temp manifest helpers (same pattern as test_plugin_notify_integration)
-// ---------------------------------------------------------------------------
-
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    ADD_FAILURE() << "socket() failed: " << std::strerror(errno);
-    return 0;
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    ADD_FAILURE() << "bind() failed: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-  socklen_t len = sizeof(addr);
-  getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len);
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
+/// Run the node's first peer merge. The gateway reads its peers from the
+/// executor once startup is done, so a node no executor spins has only its
+/// local entities.
+void run_first_peer_merge(const std::shared_ptr<GatewayNode> & node) {
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  executor.spin_some();
+  executor.remove_node(node);
 }
+
+/// True once the merge has named `peer` a contributor of Function braking.
+bool peer_contributes_braking(const GatewayNode & node, const std::string & peer) {
+  const auto braking = node.get_thread_safe_cache().get_function("braking");
+  return braking && std::find(braking->contributors.begin(), braking->contributors.end(), "peer:" + peer) !=
+                        braking->contributors.end();
+}
+
+// ---------------------------------------------------------------------------
+// Temp manifest helper
+// ---------------------------------------------------------------------------
 
 // Write a temp manifest file; returns the path.
 std::string write_temp_manifest(const std::string & contents) {
@@ -179,19 +172,22 @@ class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
                                              const std::string & /*source_id*/) override {
     return {false, json::object(), "not implemented"};
   }
-  ros2_medkit_gateway::FaultResult clear_fault(const std::string & /*fault_code*/,
+  ros2_medkit_gateway::FaultResult clear_fault(const std::string & /*fault_code*/, const std::string & /*source_id*/,
                                                bool /*skip_correlation_auto_clear*/) override {
     return {false, json::object(), "not implemented"};
   }
-  ros2_medkit_gateway::FaultResult get_snapshots(const std::string & /*fault_code*/,
+  ros2_medkit_gateway::FaultResult get_snapshots(const std::string & /*fault_code*/, const std::string & /*source_id*/,
                                                  const std::string & /*topic*/) override {
     return {false, json::object(), "not implemented"};
   }
-  ros2_medkit_gateway::FaultResult get_rosbag(const std::string & /*fault_code*/) override {
+  ros2_medkit_gateway::FaultResult get_rosbag(const std::string & /*id*/, const std::string & /*source_id*/) override {
     return {false, json::object(), "not implemented"};
   }
-  ros2_medkit_gateway::FaultResult list_rosbags(const std::string & /*entity_fqn*/) override {
+  ros2_medkit_gateway::FaultResult list_rosbags(const std::string & /*entity_fqn*/, bool /*all_recordings*/) override {
     return {false, json::object(), "not implemented"};
+  }
+  std::string fault_manager_fqn() const override {
+    return "/fault_manager";
   }
   bool wait_for_services(std::chrono::duration<double> /*timeout*/) override {
     return true;
@@ -269,9 +265,6 @@ class PluginContextNoAggTest : public ::testing::Test {
     manifest_path_ = write_temp_manifest(kManifest);
     ASSERT_FALSE(manifest_path_.empty());
 
-    const int port = reserve_local_port();
-    ASSERT_GT(port, 0);
-
     rclcpp::NodeOptions opts;
     opts.parameter_overrides({
         {"discovery.mode", "manifest_only"},
@@ -280,7 +273,7 @@ class PluginContextNoAggTest : public ::testing::Test {
         {"discovery.runtime.enabled", false},
         {"discovery.runtime.default_component.enabled", false},
         {"server.host", std::string("127.0.0.1")},
-        {"server.port", port},
+        {"server.port", 0},
         // No aggregation.enabled -> get_aggregation_manager() returns nullptr
     });
     node_ = std::make_shared<GatewayNode>(opts);
@@ -325,8 +318,10 @@ class PluginContextWithPeerTest : public ::testing::Test {
       res.set_content(R"({"status":"healthy"})", "application/json");
     });
 
-    // /api/v1/apps/brakes/faults - returns a PROTECTIVE_STOP fault
-    mock_.server().Get(R"(/api/v1/apps/brakes/faults)", [](const httplib::Request &, httplib::Response & res) {
+    // /api/v1/functions/braking/faults - returns a PROTECTIVE_STOP fault. The
+    // peer declares Function "braking" too (below), so the merged Function
+    // names it as a contributor and the fan-out asks it.
+    mock_.server().Get(R"(/api/v1/functions/braking/faults)", [](const httplib::Request &, httplib::Response & res) {
       json item = {
           {"fault_code", "PROTECTIVE_STOP"}, {"description", "Emergency stop triggered"}, {"status", "ACTIVE"}};
       res.set_content(json({{"items", json::array({item})}}).dump(), "application/json");
@@ -338,7 +333,8 @@ class PluginContextWithPeerTest : public ::testing::Test {
       res.set_content(json({{"items", json::array({item})}}).dump(), "application/json");
     });
 
-    // Discovery endpoints (empty) - needed during GatewayNode startup discovery refresh
+    // Discovery endpoints - needed during GatewayNode startup discovery refresh.
+    // The peer declares the Function "braking" the local manifest declares.
     mock_.server().Get("/api/v1/components", [](const httplib::Request &, httplib::Response & res) {
       res.set_content(R"({"items":[]})", "application/json");
     });
@@ -349,15 +345,15 @@ class PluginContextWithPeerTest : public ::testing::Test {
       res.set_content(R"({"items":[]})", "application/json");
     });
     mock_.server().Get("/api/v1/functions", [](const httplib::Request &, httplib::Response & res) {
-      res.set_content(R"({"items":[]})", "application/json");
+      res.set_content(R"({"items":[{"id":"braking","name":"Braking"}]})", "application/json");
+    });
+    mock_.server().Get("/api/v1/functions/braking", [](const httplib::Request &, httplib::Response & res) {
+      res.set_content(R"({"id":"braking","name":"Braking","x-medkit":{"hosts":["brakes"]}})", "application/json");
     });
 
     int peer_port = mock_.start();
     ASSERT_GT(peer_port, 0);
     peer_url_ = mock_.url();
-
-    const int gw_port = reserve_local_port();
-    ASSERT_GT(gw_port, 0);
 
     // Configure the GatewayNode with aggregation pointing at the mock peer.
     // Static peers use parallel arrays: aggregation.peer_urls / aggregation.peer_names.
@@ -369,7 +365,7 @@ class PluginContextWithPeerTest : public ::testing::Test {
         {"discovery.runtime.enabled", false},
         {"discovery.runtime.default_component.enabled", false},
         {"server.host", std::string("127.0.0.1")},
-        {"server.port", gw_port},
+        {"server.port", 0},
         {"aggregation.enabled", true},
         {"aggregation.timeout_ms", static_cast<int64_t>(5000)},
         {"aggregation.peer_urls", std::vector<std::string>{peer_url_}},
@@ -382,6 +378,8 @@ class PluginContextWithPeerTest : public ::testing::Test {
     ASSERT_NE(agg, nullptr) << "AggregationManager must be non-null when aggregation.enabled=true";
     agg->check_all_health();
     ASSERT_EQ(agg->healthy_peer_count(), 1u) << "mock peer must be healthy for fan-out to work";
+    run_first_peer_merge(node_);
+    ASSERT_TRUE(peer_contributes_braking(*node_, "mock_peer")) << "the first peer merge must have run";
   }
 
   void TearDown() override {
@@ -430,24 +428,27 @@ class PluginContextFailingPeerTest : public ::testing::Test {
       res.status = 503;
       res.set_content(R"({"error":"unavailable"})", "application/json");
     };
-    mock_.server().Get(R"(/api/v1/apps/brakes/faults)", fail);
+    mock_.server().Get(R"(/api/v1/functions/braking/faults)", fail);
     mock_.server().Get("/api/v1/faults", fail);
 
-    // Discovery endpoints (empty) - needed during GatewayNode startup discovery refresh
+    // Discovery endpoints - needed during GatewayNode startup discovery refresh.
+    // The peer contributes Function "braking", so its fault query is asked.
     auto empty_items = [](const httplib::Request &, httplib::Response & res) {
       res.set_content(R"({"items":[]})", "application/json");
     };
     mock_.server().Get("/api/v1/components", empty_items);
     mock_.server().Get("/api/v1/areas", empty_items);
     mock_.server().Get("/api/v1/apps", empty_items);
-    mock_.server().Get("/api/v1/functions", empty_items);
+    mock_.server().Get("/api/v1/functions", [](const httplib::Request &, httplib::Response & res) {
+      res.set_content(R"({"items":[{"id":"braking","name":"Braking"}]})", "application/json");
+    });
+    mock_.server().Get("/api/v1/functions/braking", [](const httplib::Request &, httplib::Response & res) {
+      res.set_content(R"({"id":"braking","name":"Braking","x-medkit":{"hosts":["brakes"]}})", "application/json");
+    });
 
     int peer_port = mock_.start();
     ASSERT_GT(peer_port, 0);
     peer_url_ = mock_.url();
-
-    const int gw_port = reserve_local_port();
-    ASSERT_GT(gw_port, 0);
 
     rclcpp::NodeOptions opts;
     opts.parameter_overrides({
@@ -457,7 +458,7 @@ class PluginContextFailingPeerTest : public ::testing::Test {
         {"discovery.runtime.enabled", false},
         {"discovery.runtime.default_component.enabled", false},
         {"server.host", std::string("127.0.0.1")},
-        {"server.port", gw_port},
+        {"server.port", 0},
         {"aggregation.enabled", true},
         {"aggregation.timeout_ms", static_cast<int64_t>(5000)},
         {"aggregation.peer_urls", std::vector<std::string>{peer_url_}},
@@ -469,6 +470,8 @@ class PluginContextFailingPeerTest : public ::testing::Test {
     ASSERT_NE(agg, nullptr);
     agg->check_all_health();
     ASSERT_EQ(agg->healthy_peer_count(), 1u) << "peer must pass /health so the fault request reaches it and 503s";
+    run_first_peer_merge(node_);
+    ASSERT_TRUE(peer_contributes_braking(*node_, "failing_peer")) << "the first peer merge must have run";
   }
 
   void TearDown() override {
@@ -495,7 +498,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaultsNoAgg_ReturnsEmptyArrayWithoutFau
   auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), nullptr, nullptr);
   ASSERT_NE(ctx, nullptr);
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("brakes");
+#pragma GCC diagnostic pop
   EXPECT_TRUE(faults.is_array());
   EXPECT_EQ(faults.size(), 0u);
 }
@@ -546,7 +552,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaultsNoAgg_UnknownEntityReturnsEmpty) 
   ASSERT_NE(ctx, nullptr);
 
   // "nonexistent" is not in the manifest -> empty array
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("nonexistent");
+#pragma GCC diagnostic pop
   EXPECT_TRUE(faults.is_array());
   EXPECT_EQ(faults.size(), 0u);
 }
@@ -560,9 +569,13 @@ TEST_F(PluginContextWithPeerTest, ListEntityFaults_IncludesPeerFault) {
   auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), nullptr, nullptr);
   ASSERT_NE(ctx, nullptr);
 
-  // "brakes" is in the local manifest. No local fault manager (null), but the
-  // peer returns a PROTECTIVE_STOP fault via /api/v1/apps/brakes/faults.
-  auto faults = ctx->list_entity_faults("brakes");
+  // "braking" is in the local manifest and the peer declares it too. No local
+  // fault manager (null), but the peer returns a PROTECTIVE_STOP fault via
+  // /api/v1/functions/braking/faults.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
 
   ASSERT_TRUE(faults.is_array());
   ASSERT_GE(faults.size(), 1u) << "peer fault should be included in the result";
@@ -642,7 +655,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaults_LocalFaultManager_IncludesScoped
 
   // App "brakes" resolves to /vehicle/brakes. The local fault reported by that
   // node must be present; the out-of-scope /other/sensor fault must NOT be.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("brakes");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "local fault for app 'brakes' must be returned (regression guard for the .data shape bug)";
@@ -658,7 +674,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaults_AreaResolvesToDescendantApps) {
 
   // Area "vehicle" -> component "brakes_ecu" -> app "brakes" (/vehicle/brakes).
   // The brakes fault must surface for the area; /other/sensor must not leak in.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("vehicle");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "area 'vehicle' must aggregate faults from its descendant app 'brakes'";
@@ -672,8 +691,13 @@ TEST_F(PluginContextWithPeerTest, ListEntityFaults_MergesLocalAndPeerFaults) {
   auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
   ASSERT_NE(ctx, nullptr);
 
-  // Local /vehicle/brakes fault AND the peer's PROTECTIVE_STOP must both appear.
-  auto faults = ctx->list_entity_faults("brakes");
+  // Function "braking" hosts the local app "brakes" and is contributed by the
+  // peer: the local /vehicle/brakes fault AND the peer's PROTECTIVE_STOP must
+  // both appear.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT")) << "local fault missing from merged result";
   EXPECT_TRUE(contains_fault_code(faults, "PROTECTIVE_STOP")) << "peer fault missing from merged result";
@@ -708,7 +732,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaults_FunctionResolvesToHostAppFaults)
 
   // Function "braking" hosts app "brakes" (/vehicle/brakes); its fault must
   // surface, and the unrelated /other/sensor fault must not.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "function must aggregate faults from its host app 'brakes'";
@@ -722,9 +749,13 @@ TEST_F(PluginContextFailingPeerTest, ListEntityFaults_FailingPeerPreservesLocalF
   auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
   ASSERT_NE(ctx, nullptr);
 
-  // The peer 503s on the fault query (partial fan-out), so it contributes
-  // nothing - but the local fault must still be returned, not silently lost.
-  auto faults = ctx->list_entity_faults("brakes");
+  // The peer contributes "braking" but 503s on its fault query (partial
+  // fan-out), so it adds nothing - but the local fault of the host app must
+  // still be returned, not silently lost.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "local faults must survive when a peer fails the fan-out";
