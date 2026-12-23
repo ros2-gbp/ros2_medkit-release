@@ -15,10 +15,12 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
-#include <vector>
+
+#include <rcl/time.h>
 
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <nlohmann/json.hpp>
@@ -28,6 +30,7 @@
 #include "ros2_medkit_topic_beacon/topic_beacon_plugin.hpp"
 
 using ros2_medkit_beacon::BeaconHint;
+using ros2_medkit_beacon::BeaconHintStore;
 using ros2_medkit_gateway::App;
 using ros2_medkit_gateway::GatewayPlugin;
 using ros2_medkit_gateway::IntrospectionInput;
@@ -187,6 +190,21 @@ class TopicBeaconPluginTest : public ::testing::Test {
     node_.reset();
   }
 
+  /// Spin until a predicate becomes true or timeout expires.
+  /// More robust than fixed spin_for() under CPU contention.
+  bool spin_until(const std::function<bool()> & predicate,
+                  std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+    auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < timeout) {
+      rclcpp::spin_some(node_);
+      if (predicate()) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return predicate();
+  }
+
   /// Spin the node for the given duration to process callbacks
   void spin_for(std::chrono::milliseconds duration) {
     auto start = std::chrono::steady_clock::now();
@@ -229,6 +247,51 @@ TEST_F(TopicBeaconPluginTest, MessageCallbackUpdatesStore) {
   EXPECT_EQ(stored->hint.stable_id, "stable-engine_temp_sensor");
   EXPECT_EQ(stored->hint.transport_type, "nitros_zero_copy");
   EXPECT_EQ(stored->hint.process_id, 1234u);
+}
+
+TEST_F(TopicBeaconPluginTest, SimTimeStampIsAgedAgainstNodeClock) {
+  // What use_sim_time does to the node clock, without a /clock publisher
+  auto * clock = node_->get_clock()->get_clock_handle();
+  ASSERT_EQ(rcl_enable_ros_time_override(clock), RCL_RET_OK);
+  ASSERT_EQ(rcl_set_ros_time_override(clock, RCL_S_TO_NS(100)), RCL_RET_OK);
+
+  auto fresh = make_hint("sim_fresh");
+  fresh.stamp.sec = 100;
+  publisher_->publish(fresh);
+  auto old = make_hint("sim_old");
+  old.stamp.sec = 80;  // 20 s old: past the 10 s TTL, before the 300 s expiry
+  publisher_->publish(old);
+  ASSERT_TRUE(spin_until([this] {
+    return plugin_->store().get("sim_fresh").has_value() && plugin_->store().get("sim_old").has_value();
+  }));
+
+  auto stored_fresh = plugin_->store().get("sim_fresh");
+  ASSERT_TRUE(stored_fresh.has_value());
+  EXPECT_EQ(stored_fresh->status, BeaconHintStore::HintStatus::ACTIVE);
+  auto stored_old = plugin_->store().get("sim_old");
+  ASSERT_TRUE(stored_old.has_value());
+  EXPECT_EQ(stored_old->status, BeaconHintStore::HintStatus::STALE);
+}
+
+TEST_F(TopicBeaconPluginTest, SystemTimeStampIsAgedAgainstNodeClock) {
+  auto now = rclcpp::Clock(RCL_SYSTEM_TIME).now();
+
+  auto fresh = make_hint("system_fresh");
+  fresh.stamp = now;
+  publisher_->publish(fresh);
+  auto old = make_hint("system_old");
+  old.stamp = now - rclcpp::Duration::from_seconds(20.0);
+  publisher_->publish(old);
+  ASSERT_TRUE(spin_until([this] {
+    return plugin_->store().get("system_fresh").has_value() && plugin_->store().get("system_old").has_value();
+  }));
+
+  auto stored_fresh = plugin_->store().get("system_fresh");
+  ASSERT_TRUE(stored_fresh.has_value());
+  EXPECT_EQ(stored_fresh->status, BeaconHintStore::HintStatus::ACTIVE);
+  auto stored_old = plugin_->store().get("system_old");
+  ASSERT_TRUE(stored_old.has_value());
+  EXPECT_EQ(stored_old->status, BeaconHintStore::HintStatus::STALE);
 }
 
 TEST_F(TopicBeaconPluginTest, IntrospectReturnsCorrectResult) {
