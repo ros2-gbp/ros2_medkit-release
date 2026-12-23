@@ -670,10 +670,11 @@ Further ``RouteEntry`` knobs shape the published operation:
   payload sent to a gated-off route therefore still answers 400, not the gate's
   status.
 
-  Feature gates the registration cannot see - a handler that answers 501
-  because its own backend is unconfigured, e.g. ``LockHandlers`` without a lock
-  manager - are declared with plain ``errors({501})`` until a handler-level
-  seam exists.
+  A feature whose absence is known at start - no lock manager, trigger
+  manager, update or script backend, fault-trigger engine, or a resource
+  turned off with ``<resource>.enabled`` - is not gated: it is not supported,
+  and ``RouteRegistry::turn_off_resources`` answers its routes with 404
+  ``x-medkit-resource-not-supported`` and leaves them out of the document.
 - ``lock_guarded()`` - this route takes part in entity locking. One call
   publishes all three halves of that contract: the ``X-Client-Id`` request
   header the handler reads, the 409 it answers when the entity's collection is
@@ -1031,18 +1032,22 @@ remain compile-time-checked at their boundary.
        - Built by
        - Shape
      * - ``TriggerEventFrame``
-       - ``TriggerManager``
-       - ``{timestamp, payload}``; no error branch, because a frame exists only
-         when the condition fired
+       - ``TriggerManager``, ``TriggerManager::events_lost_frame``
+       - ``{timestamp, payload | error}``; ``error`` (vendor_code
+         ``x-medkit-events-lost``) only reports lost events, since a payload
+         frame exists only when the condition fired
      * - ``SubscriptionEventFrame``
        - ``SubscriptionTransportProvider::make_sse_stream``
        - ``{timestamp, payload | error}``; a failed sample reports and the
          stream stays open
      * - ``FaultStreamEvent``
-       - ``SSEFaultHandler::format_sse_event``
-       - ``{event_type, fault, timestamp, x-medkit?}``; no ``payload`` key at
-         all, and ``timestamp`` is epoch seconds where the other two send an
-         ISO 8601 string
+       - ``SSEFaultHandler::format_sse_event``,
+         ``SSEFaultHandler::format_reset_frame``
+       - ``{event_type, fault, timestamp, x-medkit?, reason?}``; no ``payload``
+         key at all, and ``timestamp`` is epoch seconds where the other two
+         send an ISO 8601 string. ``reason`` (``id_unknown`` or
+         ``events_evicted``) only on a ``stream_reset``, whose ``fault`` is
+         empty
 
   A schema against ``text/event-stream`` is legitimate because a ``data:``
   field *is* a JSON document. ``response()`` decides that per media type
@@ -1511,7 +1516,10 @@ registration rather than in a table beside it:
   plugin's ``OperationDesc::requires_role`` emits.
   ``CapabilityGenerator::generate_impl()`` strips every per-operation
   requirement again when ``auth.enabled`` is false, once, over the assembled
-  document.
+  document. With ``auth.enabled`` true, the projection onto the policy keeps
+  ``security: [{basic: []}, {}]``, which ``basic_client_authentication()``
+  puts on the three ``/auth/*`` routes: the handler, not the middleware,
+  checks those client credentials.
 
 Two translations happen inside ``route_permissions()``:
 
@@ -1545,7 +1553,7 @@ endpoints (areas, components, apps, functions) use the default
 ``XMedkitCollection`` x-medkit; the domain collection endpoints specialise
 ``XMedkitT`` to their richer per-domain shape (``FaultListXMedkit``,
 ``FaultListAggXMedkit``, ``ConfigListXMedkit``, ``DataListXMedkit``,
-``LogListXMedkit``). For the config and log list routes the published schema
+``LogListXMedkit``, ``BulkDataListXMedkit``). For the config and log list routes the published schema
 references the actual collection x-medkit struct directly, so generated clients
 see the exact aggregation, peer-provenance, and ``peer_dropped_items`` fields
 that appear on the wire.

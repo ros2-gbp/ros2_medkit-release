@@ -17,11 +17,14 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "ros2_medkit_gateway/core/data/polling_data_item_source.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
+#include "ros2_medkit_gateway/core/logs/log_scope.hpp"
 #include "ros2_medkit_gateway/core/sqlite_trigger_store.hpp"
 
 namespace ros2_medkit_gateway {
@@ -50,6 +53,61 @@ std::vector<std::string> apps_under(const ThreadSafeEntityCache & cache, const s
   return {};
 }
 
+/// Entity type of a trigger, which stores it as its route segment ("apps", ...).
+SovdEntityType entity_type_from_collection_segment(const std::string & segment) {
+  if (segment == "apps") {
+    return SovdEntityType::APP;
+  }
+  if (segment == "components") {
+    return SovdEntityType::COMPONENT;
+  }
+  if (segment == "areas") {
+    return SovdEntityType::AREA;
+  }
+  if (segment == "functions") {
+    return SovdEntityType::FUNCTION;
+  }
+  return SovdEntityType::UNKNOWN;
+}
+
+/// The data of the entity of `entity_type` ("apps", "components", "areas",
+/// "functions") and `entity_id`. Ids are unique per type only, so the lookup is
+/// by both: by id alone, a trigger on a Function read the topics of the Area
+/// that shares its id.
+AggregatedData data_of(const ThreadSafeEntityCache & cache, const std::string & entity_id,
+                       const std::string & entity_type) {
+  if (entity_type == "apps") {
+    return cache.get_app_data(entity_id);
+  }
+  if (entity_type == "components") {
+    return cache.get_component_data(entity_id);
+  }
+  if (entity_type == "areas") {
+    return cache.get_area_data(entity_id);
+  }
+  if (entity_type == "functions") {
+    return cache.get_function_data(entity_id);
+  }
+  return {};
+}
+
+/// True when the entity of `entity_type` and `entity_id` is in the cache.
+bool entity_exists(const ThreadSafeEntityCache & cache, const std::string & entity_id,
+                   const std::string & entity_type) {
+  if (entity_type == "apps") {
+    return cache.has_app(entity_id);
+  }
+  if (entity_type == "components") {
+    return cache.has_component(entity_id);
+  }
+  if (entity_type == "areas") {
+    return cache.has_area(entity_id);
+  }
+  if (entity_type == "functions") {
+    return cache.has_function(entity_id);
+  }
+  return false;
+}
 }  // namespace
 
 void register_builtin_conditions(ConditionRegistry & conditions) {
@@ -59,19 +117,18 @@ void register_builtin_conditions(ConditionRegistry & conditions) {
   conditions.register_condition("LeaveRange", std::make_shared<LeaveRangeEvaluator>());
 }
 
-std::string resolve_trigger_entity(const ThreadSafeEntityCache & cache, const std::string & node_fqn) {
-  auto entity_id = cache.resolve_node_to_app(node_fqn);
-  if (entity_id.empty() && !node_fqn.empty() && node_fqn[0] == '/') {
-    entity_id = cache.resolve_node_to_app(node_fqn.substr(1));
-  }
-  return entity_id;
+TriggerFaultFeed::FaultOwnerFn make_fault_owner_resolver(const ThreadSafeEntityCache & cache) {
+  auto owners = std::make_shared<faults::AppSourceIndex>();
+  return [&cache, owners](const std::string & owner) {
+    return owners->find_owner(cache, owner);
+  };
 }
 
 std::string resolve_trigger_topic(const ThreadSafeEntityCache & cache, const std::string & entity_id,
-                                  const std::string & resource_path) {
+                                  const std::string & entity_type, const std::string & resource_path) {
   // "//x" is the separator slash followed by the item "/x", whose topic path is "/x".
   const std::string path = resource_path.rfind("//", 0) == 0 ? resource_path.substr(1) : resource_path;
-  for (const auto & topic : cache.get_entity_data(entity_id).topics) {
+  for (const auto & topic : data_of(cache, entity_id, entity_type).topics) {
     if (topic.name == path || (topic.name.size() > path.size() &&
                                topic.name.compare(topic.name.size() - path.size(), path.size(), path) == 0)) {
       return topic.name;
@@ -109,6 +166,7 @@ TriggerHost make_trigger_host(const TriggerHostConfig & config, ResourceChangeNo
     trigger_config.max_triggers = static_cast<int>(config.max_triggers);
   }
   trigger_config.on_restart_behavior = config.on_restart_behavior;
+  trigger_config.off_collections = config.off_collections;
   host.max_triggers = trigger_config.max_triggers;
 
   host.data_poll_interval_ms = std::clamp(config.data_poll_interval_ms, kMinPollIntervalMs, kMaxPollIntervalMs);
@@ -126,23 +184,86 @@ TriggerHost make_trigger_host(const TriggerHostConfig & config, ResourceChangeNo
   host.manager->set_entity_children_fn([cache](const std::string & entity_id, const std::string & entity_type) {
     return apps_under(*cache, entity_id, entity_type);
   });
-  host.manager->set_entity_exists_fn([cache](const std::string & entity_id, const std::string & /*entity_type*/) {
-    return cache->find_entity(entity_id).has_value();
+  // By type and id: a Function whose namesake Area is still discovered has
+  // gone all the same, and its trigger is orphaned.
+  host.manager->set_entity_exists_fn([cache](const std::string & entity_id, const std::string & entity_type) {
+    return entity_exists(*cache, entity_id, entity_type);
   });
-  host.manager->set_resolve_topic_fn([cache](const std::string & entity_id, const std::string & resource_path) {
-    return resolve_trigger_topic(*cache, entity_id, resource_path);
-  });
+  host.manager->set_resolve_topic_fn(
+      [cache](const std::string & entity_id, const std::string & entity_type, const std::string & resource_path) {
+        return resolve_trigger_topic(*cache, entity_id, entity_type, resource_path);
+      });
   host.manager->set_warn_log_fn(warn);
   host.manager->set_unresolved_timeout(wiring.unresolved_timeout);
-  if (wiring.log_manager != nullptr) {
-    host.manager->set_log_manager(wiring.log_manager);
+  LogManager * log_manager = wiring.log_manager;
+  if (log_manager != nullptr) {
+    host.manager->set_log_manager(log_manager);
   }
+  // A fault event matches an entity when its scope holds the record's owner, the rule of
+  // GET /{entity}/faults?status=all. Clear and heal events included. A bare id (a source without '/')
+  // names entities by id: the entities of any type that hold it, and those above an app that holds it. An id
+  // no entity holds yet matches by id alone, so a trigger restored before discovery fires for it.
+  host.manager->set_collection_scope_fn(
+      "faults", [cache](const std::string & entity_type, const std::string & entity_id, const nlohmann::json & fault) {
+        const auto type = entity_type_from_collection_segment(entity_type);
+        if (faults::fault_in_source_scope(fault, faults::resolve_entity_source_fqns(*cache, type, entity_id))) {
+          return true;
+        }
+        const auto sources = fault.find("reporting_sources");
+        if (sources == fault.end() || !sources->is_array()) {
+          return false;
+        }
+        const auto under = apps_under(*cache, entity_id, entity_type);
+        return std::any_of(sources->begin(), sources->end(), [&](const nlohmann::json & src) {
+          if (!src.is_string()) {
+            return false;
+          }
+          const auto & id = src.get_ref<const std::string &>();
+          if (id.empty() || id.find('/') != std::string::npos) {
+            return false;
+          }
+          if (std::find(under.begin(), under.end(), id) != under.end()) {
+            return true;
+          }
+          if (id != entity_id) {
+            return false;
+          }
+          const SovdEntityType all[] = {SovdEntityType::APP, SovdEntityType::COMPONENT, SovdEntityType::AREA,
+                                        SovdEntityType::FUNCTION};
+          const bool held = std::any_of(std::begin(all), std::end(all), [&](SovdEntityType t) {
+            return cache->has_entity(t, id);
+          });
+          return !held || cache->has_entity(type, id);
+        });
+      });
+  // A log trigger checks each entry by the rule GET /{entity}/logs lists by: the entity's log scope and
+  // severity_filter, read at dispatch, against the logger name and level the entry carries.
+  host.manager->set_collection_scope_fn("logs", [cache, log_manager](const std::string & entity_type,
+                                                                     const std::string & entity_id,
+                                                                     const nlohmann::json & entry) {
+    return log_manager != nullptr &&
+           logs::entity_lists_log_change(*log_manager, *cache, entity_type_from_collection_segment(entity_type),
+                                         entity_id, entry);
+  });
+  // A restored log trigger may wait for its entity's discovery while the entity logs. Once the entity is in the cache
+  // the trigger replays what GET /{entity}/logs lists, less trigger markers, so those entries reach it too. Set before
+  // the restore below.
+  host.manager->set_restore_replay_fn(
+      "logs",
+      [cache, log_manager](const std::string & entity_type,
+                           const std::string & entity_id) -> std::optional<std::vector<nlohmann::json>> {
+        if (log_manager == nullptr) {
+          return std::vector<nlohmann::json>{};
+        }
+        return logs::restore_replay_entries(*log_manager, *cache, entity_type_from_collection_segment(entity_type),
+                                            entity_id);
+      });
   host.restored = host.manager->load_persistent_triggers();
 
   if (wiring.fault_events != nullptr) {
-    host.fault_feed =
-        std::make_unique<TriggerFaultFeed>(*wiring.fault_events, notifier, [cache](const std::string & node_fqn) {
-          return resolve_trigger_entity(*cache, node_fqn);
+    host.fault_feed = std::make_unique<TriggerFaultFeed>(
+        *wiring.fault_events, notifier, make_fault_owner_resolver(*cache), [cache](const std::string & id) {
+          return cache->entity_types_of(id);
         });
   }
   return host;

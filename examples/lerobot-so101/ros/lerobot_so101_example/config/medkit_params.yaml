@@ -1,0 +1,15 @@
+# What the example adds to ros2_medkit_lerobot's config/lerobot_params.yaml
+# (laid over it by lerobot.launch.py, extra_params_file): the image topics to
+# record. The fault manager leaves topics named like a sensor stream out of its
+# recordings; these are the ones to keep.
+fault_manager:
+  ros__parameters:
+    snapshots.rosbag.include_topics:
+      # The simulation's cameras, JPEG (its raw images stay out).
+      - /so101/so101_sim/camera/wrist/image_raw/compressed
+      - /so101/so101_sim/camera/overhead/image_raw/compressed
+      # The images as the policy got them, from lerobot-medkit, under the namespace
+      # config/lerobot_medkit.yaml sets (topics.namespace): fixed, so the list holds
+      # for any ROBOT_ID.
+      - /lerobot/example/observation/images/wrist
+      - /lerobot/example/observation/images/overhead
