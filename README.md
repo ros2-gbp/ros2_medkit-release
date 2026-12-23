@@ -13,6 +13,19 @@ Gateway plugin exposing medkit entity data via ROS 2 services. Enables ROS 2 nod
 
 Service prefix is configurable via `plugins.sovd_service_interface.service_prefix` parameter (default: `/medkit`).
 
+`list_entity_faults` answers one `Fault` per fault record in the entity's scope. Each carries the record's `owner` as the fault manager sets it: the reporting source of a `per_source` record, `*` for a shared one. Pass it as `source_id` to the fault manager's single-record services.
+
+The three entity-scoped services (`list_entity_faults`, `get_entity_data`, `get_capabilities`) take an `entity_id`
+alone: their requests carry no entity type. An id is unique within its entity type only, so an id held by more than
+one entity (an app and a component sharing it, say) is refused: `success` is false and `error_message` names the
+types holding it. An id one entity holds is answered for that entity.
+
+A manifest cannot declare one id under two types: the manifest validator refuses it. An id is shared when
+runtime, plugin or peer entities mix with the manifest's, for example an undeclared node named like a manifest
+component. Runtime discovery alone shares one too: a node named like the first segment of its namespace
+(`/powertrain/powertrain`) gives an app and a function of one id. The REST API names the entity type in its routes (`/apps/{id}/faults`, `/components/{id}/faults`), so a
+client reaches each of those entities there.
+
 ## Usage
 
 Load as a gateway plugin:
