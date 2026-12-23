@@ -1,3 +1,50 @@
+## ros2_medkit (jazzy) - 0.8.0-1
+
+The packages in the `ros2_medkit` repository were released into the `jazzy` distro by running `/private/tmp/claude-501/-Users-michal-selfpatch/096cfd19-3eeb-4cec-acc8-10d9cc26b4ca/scratchpad/rel/bvenv/bin/bloom-release ros2_medkit --rosdistro jazzy --track jazzy -y --no-pull-request` on `Wed, 23 Dec 2026 19:51:51 -0000`
+
+These packages were released:
+- `ros2_medkit_action_status_bridge`
+- `ros2_medkit_beacon_common`
+- `ros2_medkit_cmake`
+- `ros2_medkit_diagnostic_bridge`
+- `ros2_medkit_fault_detection`
+- `ros2_medkit_fault_manager`
+- `ros2_medkit_fault_reporter`
+- `ros2_medkit_gateway`
+- `ros2_medkit_graph_provider`
+- `ros2_medkit_husarion_ugv`
+- `ros2_medkit_integration_tests`
+- `ros2_medkit_lerobot`
+- `ros2_medkit_linux_introspection`
+- `ros2_medkit_log_bridge`
+- `ros2_medkit_msgs`
+- `ros2_medkit_param_beacon`
+- `ros2_medkit_serialization`
+- `ros2_medkit_sovd_service_interface`
+- `ros2_medkit_topic_beacon`
+
+These packages were explicitly ignored:
+- `ros2_medkit_opcua`
+- `ros2_medkit_graph_watchdog`
+- `lerobot_so101_example`
+
+Version of package(s) in repository `ros2_medkit`:
+
+- upstream repository: https://github.com/selfpatch/ros2_medkit.git
+- release repository: https://github.com/ros2-gbp/ros2_medkit-release.git
+- rosdistro version: `0.7.2-1`
+- old version: `0.7.2-1`
+- new version: `0.8.0-1`
+
+Versions of tools used:
+
+- bloom version: `0.14.4`
+- catkin_pkg version: `1.1.1`
+- rosdep version: `0.27.0`
+- rosdistro version: `1.1.0`
+- vcstools version: `0.1.42`
+
+
 ## ros2_medkit (humble) - 0.8.0-1
 
 The packages in the `ros2_medkit` repository were released into the `humble` distro by running `/private/tmp/claude-501/-Users-michal-selfpatch/096cfd19-3eeb-4cec-acc8-10d9cc26b4ca/scratchpad/rel/bvenv/bin/bloom-release ros2_medkit --rosdistro humble --track humble -y --no-pull-request` on `Wed, 23 Dec 2026 19:40:01 -0000`
